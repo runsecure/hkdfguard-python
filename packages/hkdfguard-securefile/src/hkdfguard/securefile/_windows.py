@@ -134,6 +134,13 @@ class WindowsKeyFileChecks:
     parent), write extended attributes, or take over the ACL. Generic bits are listed too, since an ACE
     can carry them unmapped."""
 
+    WRITE_ATTRIBUTES: Final = 0x0100  # FILE_WRITE_ATTRIBUTES
+
+    GUARDED_FILE_RIGHTS: Final = GUARDED_RIGHTS | WRITE_ATTRIBUTES
+    """On the file itself, also the right to set its timestamps: a key file's age - when it stops
+    encrypting - is its modification time, which no one but a trusted principal may move. A folder's
+    timestamps decide nothing, so the folders above are held to :attr:`GUARDED_RIGHTS`."""
+
     GUARDED_ROOT_RIGHTS: Final = DELETE_SUBDIRECTORIES_AND_FILES | CHANGE_PERMISSIONS | TAKE_OWNERSHIP | GENERIC_ALL
     """On the drive root, only what lets a principal rename or delete an entry directly beneath it."""
 

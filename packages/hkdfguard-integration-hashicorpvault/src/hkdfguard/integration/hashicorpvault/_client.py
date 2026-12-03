@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from types import TracebackType
 from typing import Any, ClassVar, Final, Protocol, Self, overload
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from hkdfguard.abstractions import ArrayUtility, DataProtector
 from hkdfguard.integration.hashicorpvault._connection import is_loopback, parse_address
@@ -411,9 +411,12 @@ class VaultClient(VaultApis):
     def read(self, path: str, options: VaultRequestOptions | None = None) -> VaultResponse[JsonDict] | None:
         """Reads the value at ``path`` (GET /v1/path).
 
-        :param path: the path under /v1/, with or without that prefix
+        :param path: the path under /v1/, with or without that prefix. Sent as it is, so it is yours
+            to build: every generic request refuses one holding ``?`` or ``#`` (query parameters go
+            in ``options``) or a ``.`` or ``..`` segment
         :param options: Settings for this request; ``None`` for none.
         :returns: Vault's response; ``None`` if it has no body
+        :raises ValueError: ``path`` holds ``?``, ``#``, or a ``.`` or ``..`` segment
         """
         return send(self, "GET", v1_path(_require_str(path, "path")), None, query_parameters(options), options, JsonValue.read_json_dict)
 
@@ -607,9 +610,11 @@ class VaultClient(VaultApis):
                 with SecureBuffer(length or 0) as content:
                     content.read_from(body_stream.readinto, self.MAX_RESPONSE_LENGTH)
                     # sys/health answers 429, 472, 473, 501 and 503 with the health status itself.
+                    # Only 2xx is success: a 3xx that isn't a redirect to follow or refuse (303, 304,
+                    # 308 - a proxy's, Vault sends none) would otherwise read as a write that was made.
                     status = sent.response.status
                     with content.view() as view:
-                        if not 200 <= status <= 399 and path != _HEALTH_PATH:
+                        if not 200 <= status <= 299 and path != _HEALTH_PATH:
                             raise response_error(status, view, sent.request.method, sent.request.url)
                         return read_response(view, self._token_protector, reader)
             finally:
@@ -625,6 +630,7 @@ class VaultClient(VaultApis):
         # callbacks. The body of the response it returns is unread; the caller closes it.
         if self._closed[0]:
             raise RuntimeError("This Vault client has been closed.")
+        require_request_path(path)
         target = _Target(self._https, self._host, self._port, self._prefix + path + query_string(query))
 
         limiter = self._options.rate_limiter
@@ -920,6 +926,22 @@ def v1_path(path: str) -> str:
     if path.startswith("/"):
         return "/v1" + path
     return "/v1/" + path
+
+
+def require_request_path(path: str) -> None:
+    """Refuses a request path that would not reach the endpoint it names: one holding ``?`` or
+    ``#``, which would start a query or fragment of the caller's making, or a ``.`` or ``..``
+    segment - written as it is or percent-encoded, alone or inside an escaped parameter
+    (``a%2F..%2Fb``) - which Vault's server resolves, so a name taken from elsewhere could climb
+    out of its mount. Checked before anything is sent. The path isn't quoted: it may not be the
+    caller's own.
+
+    :raises ValueError: ``path`` holds one
+    """
+    if "?" in path or "#" in path:
+        raise ValueError("A Vault request path can't hold '?' or '#': give query parameters in VaultRequestOptions.query_parameters.")
+    if any(segment in {".", ".."} for segment in unquote(path).split("/")):
+        raise ValueError("A Vault request path can't hold a '.' or '..' segment, in a path parameter either.")
 
 
 # --- Internals -----------------------------------------------------------------------------------

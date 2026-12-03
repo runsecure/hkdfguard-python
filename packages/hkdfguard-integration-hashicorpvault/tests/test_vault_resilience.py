@@ -19,6 +19,7 @@ from hkdfguard.integration.hashicorpvault import (
     VaultJsonError,
     VaultRateLimiter,
     VaultRedirectError,
+    VaultRequestOptions,
     VaultResponseError,
     VaultRetryOptions,
     VaultTlsOptions,
@@ -87,7 +88,7 @@ def test_a_custom_retry_policy_and_backoff_are_used(vault: FakeVault, make_clien
 def test_retries_are_logged_without_the_query(vault: FakeVault, make_client: MakeClient, caplog: pytest.LogCaptureFixture) -> None:
     vault.then(503)
     with caplog.at_level(logging.WARNING, "hkdfguard.integration.hashicorpvault"):
-        make_client().read("secret/a?secret=hidden")
+        make_client().read("secret/a", VaultRequestOptions(query_parameters=[("secret", "hidden")]))
     assert len(caplog.records) == 1
     message = caplog.records[0].getMessage()
     assert "/v1/secret/a" in message and "hidden" not in message and "retry 1 of 2" in message

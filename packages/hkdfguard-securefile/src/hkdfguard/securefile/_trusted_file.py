@@ -177,7 +177,7 @@ class TrustedFile:
 
             # The file through its own handle; the folders by path, which the final-path check ties to
             # the folders it was opened through, and which no untrusted principal can then change.
-            WindowsKeyFileChecks.verify_trusted_only(file.security_descriptor(), full, full, WindowsKeyFileChecks.GUARDED_RIGHTS, trusted,
+            WindowsKeyFileChecks.verify_trusted_only(file.security_descriptor(), full, full, WindowsKeyFileChecks.GUARDED_FILE_RIGHTS, trusted,
                                                      account_name=_win32.account_name)
             folder = PureWindowsPath(full).parent
             while True:

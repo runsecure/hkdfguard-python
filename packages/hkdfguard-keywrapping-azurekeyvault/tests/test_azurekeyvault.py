@@ -266,7 +266,8 @@ def test_the_constructor_refuses_missing_or_invalid_arguments(vault: FakeKeyVaul
     with pytest.raises(TypeError):
         AzureKeyVaultKeyWrapper(WRAPPING_KEY_ID, SIGNING_KEY_ID, credential, client_options=[("retry_total", 0)])  # type: ignore[arg-type]
     for option in ("key", "credential", "logging_enable", "logging_policy", "http_logging_policy", "raw_request_hook", "raw_response_hook",
-                   "custom_hook_policy", "per_call_policies", "per_retry_policies", "authentication_policy", "policies", "generated_client"):
+                   "custom_hook_policy", "per_call_policies", "per_retry_policies", "authentication_policy", "retry_policy", "redirect_policy",
+                   "proxy_policy", "headers_policy", "user_agent_policy", "policies", "generated_client"):
         with pytest.raises(ValueError, match=f"must not name {option}"):
             AzureKeyVaultKeyWrapper(WRAPPING_KEY_ID, SIGNING_KEY_ID, credential, client_options={option: True})
     # Saying what is already the default is allowed.

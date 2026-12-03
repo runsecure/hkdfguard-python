@@ -129,6 +129,16 @@ def test_a_tpm_handle_or_a_relative_key_is_refused_on_linux_as_ssl_reads_only_a_
     assert len(valid("windows", CertificateOptions(linux=LinuxOpenSslProviderOptions(key_uri="handle:1", certificate_file=CERTIFICATE)))) == 1
 
 
+def test_a_pkcs11_key_uri_holding_the_pin_is_refused_without_repeating_it_and_never_shown() -> None:
+    with_pin = LinuxOpenSslProviderOptions("pkcs11", "pkcs11:token=t;object=k?module-name=m&pin-value=4321", CERTIFICATE)
+    problems = valid("linux", CertificateOptions(linux=with_pin))
+    assert len(problems) == 1
+    assert "pin-value" in problems[0] and "pin-source=file:" in problems[0] and "4321" not in problems[0]
+    assert "4321" not in repr(with_pin) and "4321" not in repr(CertificateOptions(linux=with_pin))
+    from_file = LinuxOpenSslProviderOptions("pkcs11", "pkcs11:token=t;object=pin-value?pin-source=file:/etc/myapp/pin", CERTIFICATE)
+    assert valid("linux", CertificateOptions(linux=from_file)) == []
+
+
 @pytest.mark.parametrize(("path", "failure"), [
     (None, "File.Path is required."),
     ("  ", "File.Path is required."),
