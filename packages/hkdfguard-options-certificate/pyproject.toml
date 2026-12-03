@@ -1,6 +1,6 @@
 [project]
 name = "hkdfguard-options-certificate"
-version = "0.9.1"
+version = "0.9.2"
 description = "Plain-data, validated options naming one X.509 certificate - in the Windows store, a macOS keychain, an OpenSSL provider or a password-protected file - and the loader that opens it without exporting an OS-held key."
 license = "MPL-2.0"
 readme = "README.md"

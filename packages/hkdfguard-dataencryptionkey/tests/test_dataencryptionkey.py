@@ -230,6 +230,7 @@ def test_format_parse_and_max_length_work_with_sensitive_logging(sensitive: None
 @pytest.mark.parametrize("text", ["", "no-delimiters-at-all", "enc::onlyonepart", "wrong::v1::AAAA", "enc::1::AAAA", "enc::vNotANumber::AAAA",
                                   "enc::v1::not-valid-base64!!!", "enc::v+1::AQID", "enc::v 1::AQID", "enc::v1 ::AQID", "enc::v~1::AQID",
                                   "enc::v::AQID", "enc::v-::AQID", "enc::v١::AQID", "enc::v1_0::AQID", "enc::v99999999999::AQID",
+                                  "enc::v007::AQID", "enc::v00::AQID", "enc::v-0::AQID", "enc::v-01::AQID",
                                   "enc::v1::AQID    ", "enc::v1::AQ ID", "enc::v1::AQID\t", "enc::v1::AQID\r\n", "enc::v1:: AQID"])
 def test_anything_but_the_canonical_form_is_malformed(text: str) -> None:
     with pytest.raises(EncryptedFormatError):

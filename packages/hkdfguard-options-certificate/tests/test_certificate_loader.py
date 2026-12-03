@@ -306,6 +306,29 @@ def test_a_pfx_needs_its_password_even_for_the_certificate_alone(tmp_path: Path)
     assert len(passwords.buffers) == 1
 
 
+def test_a_pfx_only_to_be_trusted_drops_its_key_and_pins_its_certificate(tmp_path: Path) -> None:
+    certificate = self_signed(rsa_key())
+    path = pfx(tmp_path, rsa_key(), certificate)
+    with loader(FakePasswords()).load(pfx_options(path)) as server, \
+            loader(FakePasswords()).load(pfx_options(path, require_private_key=False)) as trusted:
+        assert trusted.certificate == certificate
+        assert not trusted.has_private_key
+        # The certificate alone is trusted, in place of the system's roots, and none is presented.
+        client = trusted.create_ssl_context(ssl.Purpose.SERVER_AUTH)
+        assert client.cert_store_stats()["x509"] == 1
+        assert handshake(server.create_ssl_context(ssl.Purpose.CLIENT_AUTH), client) == trusted.der
+    assert leftover_directories() == []
+
+
+def test_an_unprotected_pfx_only_to_be_trusted_never_loads_its_key() -> None:
+    leaf = fixture_certificate("rsa.crt")
+    now = leaf.not_valid_before_utc + timedelta(hours=1)
+    # No password and no AllowUnprotectedPrivateKey: valid only because the key is never kept.
+    with loader(None, now=now).load(pfx_options(fixture("openssl-nopass.pfx"), None, require_private_key=False)) as loaded:
+        assert loaded.certificate == leaf
+        assert not loaded.has_private_key
+
+
 def test_a_pfx_chain_keeps_its_other_certificates_after_the_one_with_the_key(tmp_path: Path) -> None:
     leaf = self_signed(rsa_key(), "CN=api.example.com")
     issuer = self_signed(rsa_key(1), "CN=Contoso CA")

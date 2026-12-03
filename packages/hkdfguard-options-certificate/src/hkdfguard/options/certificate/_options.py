@@ -7,7 +7,7 @@ import enum
 import os
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Self
 
 _INTEGER: re.Pattern[str] = re.compile(r"[+-]?\d+")
@@ -111,8 +111,9 @@ class LinuxOpenSslProviderOptions:
     provider: str = "tpm2"
     """The OpenSSL provider that holds the key: ``"tpm2"`` (the default) or ``"pkcs11"``."""
 
-    key_uri: str | None = None
-    """The key, as the provider names it: a ``pkcs11:`` URI, or the path to a TPM key blob."""
+    key_uri: str | None = field(default=None, repr=False)
+    """The key, as the provider names it: a ``pkcs11:`` URI, or the path to a TPM key blob. Left out
+    of ``repr``, and refused with a ``pin-value``: name the PIN's file with ``pin-source=file:...``."""
 
     certificate_file: str | None = None
     """The certificate, PEM- or DER-encoded, without its key; absolute."""

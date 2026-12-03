@@ -146,6 +146,10 @@ def provider_key_problem(key_uri: str) -> str | None:
     """Why a Linux ``KeyUri`` can't be given to Python's ``ssl`` module through a provider's decoder;
     ``None`` for one that can: a ``pkcs11:`` URI, or an absolute path (optionally ``file:``-prefixed)."""
     if key_uri.startswith("pkcs11:"):
+        # The message leaves the URI out: it holds the PIN.
+        if any(attribute.partition("=")[0].strip().lower() == "pin-value" for attribute in key_uri.partition("?")[2].split("&")):
+            return ("Linux.KeyUri holds the token's PIN (pin-value), which doesn't belong in configuration. Name a file only the service can "
+                    "read with pin-source=file:/path/to/pin instead, or set the PIN in the provider's own configuration.")
         return None
     if key_uri.startswith("handle:"):
         return (f"Linux.KeyUri '{key_uri}' is a persistent TPM handle, which Python's ssl module can't open: it reads a key only from a "

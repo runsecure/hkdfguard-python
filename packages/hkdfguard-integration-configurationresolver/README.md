@@ -53,17 +53,19 @@ resolving reads only from memory instead of blocking on a fetch.
 ## Keep templates in the caches themselves
 
 `ResolvingProtectedCacheCollection` is a `ProtectedReadOnlyCache` over several sources, checked in
-order. A value holding items is resolved on its first lookup, from those same sources (then any
-value providers added with `add_value_provider`), encrypted under the key ring, and kept until
-`invalidate(name)` or `clear()`. A value without items is answered by its source.
+order. A value holding items, found in a source added with `templates=True`, is resolved on its
+first lookup, from every source (then any value providers added with `add_value_provider`),
+encrypted under the key ring, and kept until `invalidate(name)` or `clear()`. A value without
+items, or from any other source, is answered by its source.
 
 ```python
 from hkdfguard.integration.configurationresolver import ResolvingProtectedCacheCollection
 
-secrets = ResolvingProtectedCacheCollection(ring).add(local).add(vault)
+secrets = ResolvingProtectedCacheCollection(ring).add(local, templates=True).add(vault)
 max_length = await secrets.find_max_decrypted_length_async("orders.connection-string")
 ```
 
-Any value in any source that holds `${...}` is a template, and a template can name any value in any
-source: add only sources you trust as much as the secrets they can reach. Items are resolved one
+A template can name any value in any source, so only a value from a source added with
+`templates=True` is read as one: pass it only for a source whose every value your deployment
+writes. (.NET's collection reads every source's values as templates.) Items are resolved one
 level deep, names match exactly, and resolved values are capped at `max_resolved_length` bytes.

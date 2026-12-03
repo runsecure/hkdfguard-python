@@ -1,6 +1,6 @@
 [project]
 name = "hkdfguard-pipeline-awssecretsmanager"
-version = "0.9.1"
+version = "0.9.2"
 description = "The end of a provisioning pipeline over AWS Secrets Manager: pulls a fixed list of secrets, taking each out of the response before botocore can make it a str, encrypts it at once with a pipeline data protector and writes one encrypted file per secret."
 license = "MPL-2.0"
 readme = "README.md"

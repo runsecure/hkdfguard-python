@@ -236,6 +236,9 @@ On **macOS** the per-user location is used only when there is no system install.
 comes from the account database (`pwd.getpwuid`), never `$HOME`, so setting the environment can't
 move it. Either install must be version 0.9.0 or later - the library's `LC_ID_DYLIB` current
 version, which its signature covers - so an older signed release can't be planted in its place.
+The library and its install folders must also be unchanged from those checks to the moment it is
+loaded, or it is unloaded and refused; a per-user install is still only as safe as the user's own
+account, which can write to it.
 On **Windows** the same 0.9.0 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL
 with none is refused.
 
@@ -846,8 +849,8 @@ written = resolver.resolve(template, destination)  # UTF-8 into a bytearray, zer
 
 Each value is decrypted straight into the destination, or into a `bytearray` that is zeroed, and
 never becomes a `str`. `ResolvingProtectedCacheCollection` is a `ProtectedReadOnlyCache` over several
-sources that resolves a value holding items on its first lookup, from those same sources, and keeps
-the result encrypted under the key ring until `invalidate` or `clear`. See
+sources that resolves a value holding items, from a source added with `templates=True`, on its first
+lookup, from every source, and keeps the result encrypted under the key ring until `invalidate` or `clear`. See
 [Resolve configuration templates from protected caches](docs/how-to/resolve-configuration-templates.md).
 
 ## Building
