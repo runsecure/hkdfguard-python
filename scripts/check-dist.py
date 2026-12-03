@@ -8,7 +8,10 @@ Refuses to pass unless, for the twenty-five hkdfguard-* distributions:
 * each has exactly one wheel and one sdist, and nothing else is in the directory;
 * every one has the same version, and with ``--tag`` that version is the tag without its ``v``;
 * every wheel carries the licence text and a README as its description, and its dependencies on
-  sibling distributions resolve to a distribution that is being published;
+  sibling distributions resolve to a distribution that is being published, pinned to exactly the
+  version being published (``hkdfguard-x==<version>``): the distributions are tested and released
+  together, and an installer must never mix two releases;
+* every wheel names its author, its maintainer and its GitHub repository;
 * no wheel installs a top-level ``hkdfguard/__init__.py`` (it would turn the shared namespace into a
   regular package and break every sibling), and no two wheels install the same file.
 
@@ -53,6 +56,7 @@ EXPECTED = {
     "hkdfguard-pipeline-hashicorpvault",
     "hkdfguard-securefile",
 }
+REPOSITORY = "https://github.com/runsecure/hkdfguard-python"
 WHEEL = re.compile(r"^(?P<name>[A-Za-z0-9_]+)-(?P<version>[^-]+)-py3-none-any\.whl$")
 SDIST = re.compile(r"^(?P<name>[A-Za-z0-9_]+)-(?P<version>.+)\.tar\.gz$")
 
@@ -97,6 +101,18 @@ def check_completeness(wheels: Found, sdists: Found, tag: str | None, problems: 
         problems.append(f"tag {tag} requires version {tag.removeprefix('v')}; the build has {', '.join(sorted(versions)) or 'none'}.")
 
 
+def check_requirement(path: Path, requirement: str, version: str, problems: list[str]) -> None:
+    """A dependency on a sibling distribution must be on one being published, pinned to this release."""
+    dependency = normalize(re.split(r"[ ;<>=!~(\[]", requirement, maxsplit=1)[0])
+    if not dependency.startswith("hkdfguard-"):
+        return
+    pinned = f"{dependency}=={version}"
+    if dependency not in EXPECTED:
+        problems.append(f"{path.name}: requires {dependency}, which this project does not publish.")
+    elif requirement.replace(" ", "") != pinned:
+        problems.append(f"{path.name}: requires '{requirement}'; a sibling must be pinned to this release, {pinned}.")
+
+
 def check_wheel(path: Path, installed: dict[str, list[str]], problems: list[str]) -> None:
     with zipfile.ZipFile(path) as wheel:
         names = wheel.namelist()
@@ -114,9 +130,12 @@ def check_wheel(path: Path, installed: dict[str, list[str]], problems: list[str]
         problems.append(f"{path.name}: License-Expression is {metadata['License-Expression']!r}, not 'MPL-2.0'.")
 
     for requirement in metadata.get_all("Requires-Dist") or []:
-        dependency = normalize(re.split(r"[ ;<>=!~(\[]", requirement, maxsplit=1)[0])
-        if dependency.startswith("hkdfguard-") and dependency not in EXPECTED:
-            problems.append(f"{path.name}: requires {dependency}, which this project does not publish.")
+        check_requirement(path, requirement, metadata["Version"], problems)
+
+    if not metadata["Author"] or not metadata["Maintainer"]:
+        problems.append(f"{path.name}: no author or no maintainer.")
+    if not any(url.replace(" ", "") == f"Repository,{REPOSITORY}" for url in metadata.get_all("Project-URL") or []):
+        problems.append(f"{path.name}: its Repository URL is not {REPOSITORY}.")
 
     for member in names:
         if ".dist-info/" in member:

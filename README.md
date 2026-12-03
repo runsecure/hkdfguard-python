@@ -869,13 +869,20 @@ uv build --all-packages --build-constraints build-constraints.txt --require-hash
 
 `.github/workflows/ci.yml` tests every push and pull request on Linux, Windows and macOS with Python
 3.12 to 3.14, lints, and builds and checks the packages. `.github/workflows/release.yml` publishes all
-twenty-five distributions together as a GitHub Release, with Sigstore-signed build provenance and no stored
-token. Nothing is published to PyPI yet.
+twenty-five distributions together: as a GitHub Release, with Sigstore-signed build provenance, and then to
+PyPI by [Trusted Publishing](https://docs.pypi.org/trusted-publishers/), with no stored token.
 
-To release: set the same version in every `packages/*/pyproject.toml`, merge to `main`, then push a tag
-`v<version>` (for example `v1.0.0`). The workflow refuses a tag that is not on `main` or that differs
-from any package's version. Running it by hand from the Actions tab builds and checks only.
-Verify a downloaded file with `gh attestation verify <file> --repo runsecure/hkdfguard-python`.
+To release: set the same version in every `packages/*/pyproject.toml` - the package's own `version`
+and the `==<version>` pin on each `hkdfguard-*` dependency, since the distributions are tested and
+released together and an installer must never mix two releases - run `uv lock`, merge to `main`, then
+push a tag `v<version>` (for example `v1.0.0`). The workflow refuses a tag that is not on `main` or
+that differs from any package's version. Running it by hand from the Actions tab builds and checks
+only; ticking **Publish to TestPyPI** there also uploads the build to test.pypi.org, to rehearse a
+release. Verify a downloaded file with `gh attestation verify <file> --repo runsecure/hkdfguard-python`.
+
+A PyPI upload is permanent: a version can be removed or yanked, never replaced or uploaded again, on
+TestPyPI too. If the upload stops part-way through the fifty files, re-run the failed job; it skips
+the files PyPI already has.
 
 `python scripts/check-dist.py dist --tag v1.0.0` runs the same checks locally after the `uv build` above.
 
@@ -887,8 +894,15 @@ header says how to regenerate it for a newer hatchling.
 
 One-time setup, before the first release:
 
-In the GitHub repository settings, create the environment `github-release`. Add required reviewers, so
-a pushed tag still waits for a person before the release is created.
+1. In the GitHub repository settings, create the environments `github-release` and `pypi` (and
+   `testpypi`, to rehearse). Add required reviewers to the first two, so a pushed tag still waits for
+   a person before the release is created and again before anything reaches PyPI, and limit `pypi`'s
+   deployment tags to `v*`.
+2. On PyPI, from the account or organization that is to own the projects, add a *pending publisher*
+   (Account settings > Publishing) for each of the twenty-five project names in `packages/`: owner
+   `runsecure`, repository `hkdfguard-python`, workflow `release.yml`, environment `pypi`. The first
+   release creates each project; a name stays free for anyone else to take until then. Do the same
+   on test.pypi.org with the environment `testpypi`.
 
 ## Native integration tests
 

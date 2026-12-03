@@ -5,18 +5,29 @@ description = "Resolves the ${name} items in a template - a connection string, a
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
+authors = [{ name = "Torin Blair" }]
+maintainers = [{ name = "runsecure" }]
+keywords = ["hkdfguard", "encryption", "secrets", "key-management", "aes-gcm", "tpm", "secure-enclave", "kms", "security"]
 dependencies = [
-    "hkdfguard-abstractions",
-    "hkdfguard-diagnostics",
+    "hkdfguard-abstractions==0.9.2",
+    "hkdfguard-diagnostics==0.9.2",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Security :: Cryptography",
     "Typing :: Typed",
 ]
 
 [project.urls]
+Homepage = "https://github.com/runsecure/hkdfguard-python"
 Repository = "https://github.com/runsecure/hkdfguard-python"
+Issues = "https://github.com/runsecure/hkdfguard-python/issues"
+Changelog = "https://github.com/runsecure/hkdfguard-python/releases"
+Organization = "https://github.com/runsecure"
 
 [build-system]
 requires = ["hatchling>=1.27"]
