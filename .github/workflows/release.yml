@@ -2,12 +2,12 @@ name: Release
 
 # Publishes the twenty-five hkdfguard-* distributions together.
 #
-#   * Push a tag "vX.Y.Z" that is on main: tests, builds, checks, and creates a GitHub Release with
-#     the wheels and sdists attached, signed with Sigstore build provenance.
+#   * Push a tag "vX.Y.Z" that is on main: tests, builds, checks, creates a GitHub Release with
+#     signed provenance, and publishes the wheels and sdists to PyPI using trusted publishing.
 #     The tag must equal the version in every packages/*/pyproject.toml.
 #   * Run manually (Actions > Release > Run workflow): tests, builds and checks only; nothing is published.
 #
-# Nothing is published to PyPI or TestPyPI. Nothing here holds a token.
+# No PyPI API token is stored in this workflow.
 
 on:
   push:
@@ -64,7 +64,7 @@ jobs:
 
   github-release:
     name: GitHub release with signed provenance
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs: build
     runs-on: ubuntu-latest
     environment:
@@ -95,3 +95,20 @@ jobs:
           if [[ "${TAG}" =~ (dev|a|b|rc)[0-9]*$ ]]; then prerelease="--prerelease"; fi
           gh release create "${TAG}" dist/*.whl dist/*.tar.gz \
             --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" --generate-notes ${prerelease}
+
+  pypi-publish:
+    name: Publish to PyPI
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: github-release
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/
+    permissions:
+      id-token: write # exchange the GitHub OIDC identity for a short-lived PyPI token
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

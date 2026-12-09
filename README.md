@@ -868,9 +868,9 @@ uv build --all-packages --build-constraints build-constraints.txt --require-hash
 ## Releasing
 
 `.github/workflows/ci.yml` tests every push and pull request on Linux, Windows and macOS with Python
-3.12 to 3.14, lints, and builds and checks the packages. `.github/workflows/release.yml` publishes all
-twenty-five distributions together as a GitHub Release, with Sigstore-signed build provenance and no stored
-token. Nothing is published to PyPI yet.
+3.12 to 3.14, lints, and builds and checks the packages. `.github/workflows/release.yml` creates a
+GitHub Release with Sigstore-signed build provenance, then publishes all twenty-five distributions
+to PyPI using trusted publishing, without a stored PyPI token.
 
 To release: set the same version in every `packages/*/pyproject.toml`, merge to `main`, then push a tag
 `v<version>` (for example `v1.0.0`). The workflow refuses a tag that is not on `main` or that differs
@@ -889,6 +889,15 @@ One-time setup, before the first release:
 
 In the GitHub repository settings, create the environment `github-release`. Add required reviewers, so
 a pushed tag still waits for a person before the release is created.
+
+Create a GitHub environment named `pypi` and configure its protection rules as needed. For each of the
+twenty-five projects, configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
+(or a pending publisher for a new project) with owner `runsecure`, repository `hkdfguard-python`,
+workflow `release.yml`, and environment `pypi`. Every project must authorize this publisher.
+
+PyPI uploads are not atomic: if publishing fails, the GitHub Release and some PyPI files may already
+exist. Inspect the PyPI projects and workflow logs before recovering; existing files cannot be
+overwritten, and rerunning the whole workflow may fail because the GitHub Release already exists.
 
 ## Native integration tests
 
