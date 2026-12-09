@@ -41,7 +41,8 @@ class VaultRequestError(Exception):
 
 class VaultResponseError(VaultRequestError):
     """Vault answered a :class:`~hkdfguard.integration.hashicorpvault.VaultClient` request with a
-    status outside 200-399 - vault-client-go's ResponseError. A request that gets no answer (Vault
+    status outside 200-299 - vault-client-go's ResponseError, which lets 3xx pass; here a 3xx that
+    isn't a redirect to follow or refuse is an error too. A request that gets no answer (Vault
     unreachable, say) fails with the ``OSError`` the connection raised instead."""
 
     def __init__(self, message: str, status_code: int, errors: list[str], raw_response_bytes: bytes | None, request_method: str,  # noqa: PLR0917 - mirrors the other ports

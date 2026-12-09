@@ -709,8 +709,15 @@ def test_parse_listing_returns_every_file_skipping_the_vdso() -> None:
         "/lib/x86_64-linux-gnu/libtss2-esys.so.0", "/usr/lib/libpreloaded.so", "/lib/x86_64-linux-gnu/libc.so.6", "/lib64/ld-linux-x86-64.so.2"]
 
 
+def test_parse_listing_skips_a_nameless_vdso() -> None:
+    # A kernel whose vDSO has no soname: the linker prints its address alone.
+    assert Loader.parse_listing("lib", "\t(0x00007d9da9d6c000)\n\tlibc.so.6 => /lib/libc.so.6 (0x1000)\n") == ["/lib/libc.so.6"]
+
+
 @pytest.mark.parametrize(("output", "reason"), [
     ("\tlibmissing.so.1 => not found\n", "can't find 'libmissing.so.1'"),
+    ("\tlibx.so(0x1000)\n", "doesn't understand"),
+    ("\t(0x1000\n", "doesn't understand"),
     ("\tstatically linked\n", "doesn't understand"),
     ("\tlibx.so => relative/libx.so (0x1000)\n", "not an absolute path"),
     ("\tlibx.so => lib x.so (0x1000)\n", "not an absolute path"),

@@ -33,15 +33,20 @@ class _Location(Enum):
 class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
     """``ProtectedCacheCollection`` with templates: aggregates :class:`ProtectedReadOnlyCache`
     sources, checked in the order they were added, and resolves a value holding configuration items
-    - ``"Host=db;Password=${db-password}"`` - on its first lookup, from those same sources (then any
+    - ``"Host=db;Password=${db-password}"`` - on its first lookup, from every source (then any
     value providers added with :meth:`add_value_provider`). The resolved value is encrypted under
     the ring's current key, bound to its name as every :class:`ProtectedCacheBase` entry is, and
     cached, so later lookups only decrypt it. A value without items is answered by its source,
     unchanged. The port of ResolvingProtectedCacheCollection.
 
-    **Templates are trusted.** A template's items may name any value in any source, so every source
-    must be as trusted as the secrets it can reach: a template comes from whichever source holds its
-    name, and nothing marks one source as templates only. Items are resolved one level deep: an item
+    **Templates are trusted, so only the sources you name hold them.** A template's items may name
+    any value in any source, so whoever can write a template can have any secret put into it. Only
+    a value from a source added with ``add(source, templates=True)`` is read as a template; a value
+    from any other source is answered as it is, ``${...}`` and all, and is never asked which other
+    values to reveal. (The .NET collection reads every source's values as templates.) Keep templates
+    where only the application's own configuration is written - a ``FilePerSecretCache`` or
+    ``JsonSecretsFileReadOnlyCache`` the deployment wrote - and the secrets they name wherever they
+    live. Items are resolved one level deep: an item
     whose value is itself a template inserts that template's text unresolved. A value that is a
     template but names a value no source or provider has raises :class:`ConfigurationKeyError` on
     lookup, rather than reporting the name missing. One that resolves to nothing is reported
@@ -86,6 +91,8 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         self._token = DefaultToken() if token is None else token
         self._max_resolved_length = max_resolved_length
         self._sources: tuple[ProtectedReadOnlyCache, ...] = ()
+        # The sources whose values may be templates: see add.
+        self._template_sources: tuple[ProtectedReadOnlyCache, ...] = ()
         self._value_providers: tuple[ValueProvider, ...] = ()
         self._plain: dict[str, ProtectedReadOnlyCache] = {}
         self._gate = threading.Lock()
@@ -101,10 +108,15 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         """The most UTF-8 bytes a resolved value may hold."""
         return self._max_resolved_length
 
-    def add(self, source: ProtectedReadOnlyCache) -> Self:
+    def add(self, source: ProtectedReadOnlyCache, *, templates: bool = False) -> Self:
         """Registers ``source`` as an additional lookup source, checked after every source already
         added - for names and for the items in templates alike.
 
+        :param templates: whether ``source``'s values may be templates. Only a value found in such a
+            source has its items resolved; a value from any other source is answered as it is,
+            ``${...}`` and all. A template can name any value in any source, so say ``True`` only
+            for a source whose every value is written by someone trusted with all of them - the
+            application's own configuration, say, rather than a store others can write to.
         :returns: this same collection, for fluent chaining
         :raises TypeError: ``source`` is ``None``
         """
@@ -112,7 +124,12 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
             raise TypeError("source must not be None.")
         with self._gate:
             self._sources = (*self._sources, source)
+            if templates:
+                self._template_sources = (*self._template_sources, source)
         return self
+
+    def _may_hold_templates(self, source: ProtectedReadOnlyCache) -> bool:
+        return any(source is trusted for trusted in self._template_sources)
 
     def add_value_provider(self, value_provider: ValueProvider) -> Self:
         """Registers a value provider for the items in templates only, asked after every source and
@@ -218,6 +235,9 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         source, max_length = self._find_source(sources, name)
         if source is None:
             return _Location.MISSING, None
+        if not self._may_hold_templates(source):
+            # Never read as a template: whoever wrote this value doesn't get to name other secrets.
+            return self._remember(name, source, generation), source
 
         template, reader = self._read_template(source, name, max_length)
         if template is None or reader is None:
@@ -240,6 +260,8 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         source, max_length = await self._find_source_async(sources, name)
         if source is None:
             return _Location.MISSING, None
+        if not self._may_hold_templates(source):
+            return self._remember(name, source, generation), source
 
         # The source has the value in hand now, so reading it doesn't fetch.
         template, reader = self._read_template(source, name, max_length)

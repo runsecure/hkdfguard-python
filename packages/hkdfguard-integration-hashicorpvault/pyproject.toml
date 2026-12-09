@@ -1,6 +1,6 @@
 [project]
 name = "hkdfguard-integration-hashicorpvault"
-version = "0.9.1"
+version = "0.9.2"
 description = "A HashiCorp Vault client - a port of vault-client-go, its typed API generated from Vault's OpenAPI spec - holding tokens only protected by the key ring; and what every HkdfGuard Vault integration shares: the address, path and token checks, TLS, the retry limits and backoff, the token sources, and the errors Vault's refusals are reported as."
 license = "MPL-2.0"
 readme = "README.md"

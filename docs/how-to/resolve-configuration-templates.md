@@ -92,10 +92,11 @@ resolver = ConfigurationItemResolver(token, reader, ProtectedCacheValueProvider(
 ## 4. Keep templates in the caches themselves
 
 `ResolvingProtectedCacheCollection` resolves templates for you, on lookup. It works like
-`ProtectedCacheCollection`: you add sources, and it checks them in order. When the value it finds
-holds items, it resolves them from the same sources, encrypts the result under your key ring, and
-caches it. Later lookups only decrypt the cached result. A value without items is answered by its
-source, unchanged.
+`ProtectedCacheCollection`: you add sources, and it checks them in order. Add the source that holds
+your templates with `templates=True`. When a value found in such a source holds items, the
+collection resolves them from every source, encrypts the result under your key ring, and caches it.
+Later lookups only decrypt the cached result. A value without items, or one from any other source,
+is answered by its source, unchanged.
 
 Because the collection is itself a `ProtectedReadOnlyCache`, anything that reads a cache can read
 resolved templates without knowing they were templates:
@@ -106,7 +107,7 @@ from hkdfguard.integration.configurationresolver import ResolvingProtectedCacheC
 # key_ring is your application's KeyRing. local holds, say, the encrypted value
 # "Host=db.internal;Username=${app-config#user};Password=${app-config#password}"
 # under the name "orders.connection-string"; vault is a HashiCorpVaultSecretCache.
-secrets = ResolvingProtectedCacheCollection(key_ring).add(local).add(vault)
+secrets = ResolvingProtectedCacheCollection(key_ring).add(local, templates=True).add(vault)
 
 max_length = await secrets.find_max_decrypted_length_async("orders.connection-string")
 connection_string = bytearray(max_length or 0)
@@ -118,11 +119,15 @@ members, so a remote source doesn't block the event loop. Items can also come fr
 that are asked after every source, for values that aren't secret:
 
 ```python
-secrets = ResolvingProtectedCacheCollection(key_ring).add(local).add(vault).add_value_provider(my_settings_provider)
+secrets = ResolvingProtectedCacheCollection(key_ring).add(local, templates=True).add(vault).add_value_provider(my_settings_provider)
 ```
 
-> **Security:** Any value in any source that holds `${...}` is a template, and a template can name
-> any value in any source. Add only sources you trust as much as the secrets they can reach.
+> **Security:** A template can name any value in any source, so whoever can write a template can
+> have any secret put into it. Only a value from a source added with `templates=True` is read as a
+> template; a value from any other source is returned as it is, `${...}` included. Pass
+> `templates=True` only for a source whose every value your deployment writes, such as a
+> `FilePerSecretCache` or `JsonSecretsFileReadOnlyCache`, and not for a store that other teams or
+> systems can write to. This differs from .NET, where every source's values are templates.
 
 Some things to know:
 

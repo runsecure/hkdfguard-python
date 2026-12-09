@@ -101,7 +101,7 @@ def _errors(library: Any) -> str:
 def pkcs11_uri_pem(uri: str) -> bytes:
     """A ``pkcs11:`` URI as pkcs11-provider's decoder takes it from a key file: a ``PKCS#11 PROVIDER
     URI`` PEM, ``SEQUENCE { desc VisibleString, uri UTF8String }``. The URI names the key; it holds
-    no secret unless it carries a ``pin-value``, which belongs in the provider's configuration."""
+    no secret: the validator refuses one that carries a ``pin-value``."""
     body = _der.encode(_VISIBLE_STRING, _PKCS11_URI_DESCRIPTION) + _der.encode(_der.UTF8_STRING, uri.encode("utf-8"))
     encoded = base64.encodebytes(_der.encode(_der.SEQUENCE, body)).decode("ascii")
     return f"-----BEGIN {PKCS11_URI_LABEL}-----\n{encoded}-----END {PKCS11_URI_LABEL}-----\n".encode("ascii")

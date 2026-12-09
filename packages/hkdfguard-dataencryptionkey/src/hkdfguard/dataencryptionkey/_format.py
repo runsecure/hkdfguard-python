@@ -12,7 +12,8 @@ from hkdfguard.abstractions import EncryptedFormatError, EncryptedFormatProvider
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
 
 _BASE64: Final = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?", re.ASCII)
-_VERSION: Final = re.compile(r"-?[0-9]+", re.ASCII)
+# Exactly what format writes for a version: no leading zeros, and no "-0".
+_VERSION: Final = re.compile(r"0|-?[1-9][0-9]*", re.ASCII)
 
 
 class Base64ConversionUtility:

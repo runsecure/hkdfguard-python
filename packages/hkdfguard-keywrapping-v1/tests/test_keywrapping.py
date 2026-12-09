@@ -11,6 +11,7 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Buffer, Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -988,6 +989,48 @@ def test_the_library_must_be_a_regular_file_and_its_parents_real_directories(kin
     fs[f"{HOME}/.hkdfguard"] = UnixFileStatus(USER, STAFF, 0o755, UnixFileType.SYMBOLIC_LINK)
     with pytest.raises(PermissionError, match=r"is not a directory \(it is a symbolic link\)"):
         verify_user(fs)
+
+
+def identified(fs: dict[str, UnixFileStatus]) -> dict[str, UnixFileStatus]:
+    # Each path a file of its own (device and inode), last changed at the same moment.
+    return {path: replace(status, device=1, inode=number, changed_ns=1_000) for number, (path, status) in enumerate(fs.items(), start=2)}
+
+
+def test_a_path_that_stayed_the_same_from_the_checks_to_the_load_is_accepted() -> None:
+    fs = identified(user_install())
+    path = MacOsNativeLibraryLoader.user_path(HOME)
+    verified = MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT, USER])
+    assert next(iter(verified)) == path and set(verified) == set(fs)
+
+    # The shared folders above the install change for reasons of their own: only which they are counts.
+    for shared in ("/", "/Users", HOME):
+        fs[shared] = replace(fs[shared], changed_ns=2_000)
+    MacOsNativeLibraryLoader.verify_unchanged(verified, MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT, USER]))
+
+
+def test_a_library_or_folder_replaced_between_the_checks_and_the_load_is_refused() -> None:
+    path = MacOsNativeLibraryLoader.user_path(HOME)
+    for replaced in (path, f"{HOME}/.hkdfguard/v1", f"{HOME}/.hkdfguard", HOME, "/Users", "/"):
+        fs = identified(user_install())
+        verified = MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT, USER])
+        fs[replaced] = replace(fs[replaced], inode=99)  # another file by the same name
+        with pytest.raises(PermissionError, match=rf"'{replaced}' changed while"):
+            MacOsNativeLibraryLoader.verify_unchanged(verified, MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT, USER]))
+
+
+def test_a_library_swapped_and_put_back_between_the_checks_and_the_load_is_refused() -> None:
+    # Moved away and back, the genuine file is the same file again - but a rename changed it, and its folder.
+    path = MacOsNativeLibraryLoader.system_path()
+    for touched in (path, "/Library/Application Support/HkdfGuard/v1", "/Library/Application Support/HkdfGuard"):
+        fs = identified(system_install())
+        verified = MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT])
+        fs[touched] = replace(fs[touched], changed_ns=2_000)
+        with pytest.raises(PermissionError, match=rf"'{touched}' changed while"):
+            MacOsNativeLibraryLoader.verify_unchanged(verified, MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT]))
+
+    verified = MacOsNativeLibraryLoader.verify_location(path, identified(system_install()).__getitem__, [ROOT])
+    with pytest.raises(PermissionError, match="changed while"):
+        MacOsNativeLibraryLoader.verify_unchanged(verified, {})
 
 
 def test_the_code_requirement_pins_the_hkdfguard_team_and_any_failure_is_refused() -> None:

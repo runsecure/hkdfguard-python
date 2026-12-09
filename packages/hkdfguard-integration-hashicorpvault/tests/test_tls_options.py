@@ -233,6 +233,12 @@ def test_a_ca_directory_is_read(pki: Pki, servers: Callable[..., TlsServer], tmp
     assert get(servers(require_client=False), VaultTlsOptions(server_certificate_directory=tmp_path)) == "anonymous"
 
 
+def test_an_empty_ca_directory_is_refused_rather_than_trusting_the_systems_roots(tmp_path: Path) -> None:
+    (tmp_path / "subfolder").mkdir()  # only regular files are read
+    with pytest.raises(ValueError, match="holds no certificate"):
+        VaultTlsOptions(server_certificate_directory=tmp_path).create_ssl_context()
+
+
 def test_pkcs12_stores_authenticate_both_ways(pki: Pki, servers: Callable[..., TlsServer], protector: DataProtector) -> None:
     server = servers()
     password = VaultTlsOptions.protect_password(protector, PASSWORD)
