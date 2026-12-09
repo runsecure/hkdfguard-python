@@ -1,7 +1,7 @@
 # The workspace root: develops and tests the twenty-five hkdfguard-* distributions in packages/ together.
 # It is not itself a published package.
 [project]
-name = "hkdfguard-workspace"
+name = "hkdfguard"
 version = "0"
 requires-python = ">=3.12"
 dependencies = [
