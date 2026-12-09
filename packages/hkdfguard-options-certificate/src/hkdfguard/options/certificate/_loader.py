@@ -120,6 +120,7 @@ class CertificateOptionsLoader:
         """Opens the certificate ``options`` describes, reading a file's password synchronously -
         blocking, for a remote password source, until it answers.
 
+        :param options: describes the certificate to open; validated before anything is opened
         :param name: the options' name, for named options; only reported in a validation failure
         :raises CertificateOptionsValidationError: the options aren't valid on this operating system
         :raises CertificateNotFoundError: a store holds no certificate valid now (with its key, when required)
@@ -293,7 +294,7 @@ class CertificateOptionsLoader:
     def _from_file(file: CertificateFileOptions, require_private_key: bool, password: bytearray | None) -> LoadedCertificate:
         assert file.path is not None
         if file.format == CertificateFileFormat.PKCS12:
-            return _from_pkcs12(file.path, password)
+            return _from_pkcs12(file.path, password, require_private_key)
         certificates = _read_certificates(file.path)
         if not require_private_key:
             return LoadedCertificate(certificates, None)
@@ -327,7 +328,7 @@ def _with_key(certificates: list[x509.Certificate], private_key_info: bytearray,
     return LoadedCertificate(ordered, source(private_key_info))
 
 
-def _from_pkcs12(path: str, password: bytearray | None) -> LoadedCertificate:
+def _from_pkcs12(path: str, password: bytearray | None, require_private_key: bool = True) -> LoadedCertificate:
     data = _files.read_file(path)
     try:
         contents = _pkcs12.decode(data, password)
@@ -339,7 +340,9 @@ def _from_pkcs12(path: str, password: bytearray | None) -> LoadedCertificate:
         if not contents.certificates:
             raise InvalidCertificateFileError(f"The PKCS#12 file '{path}' holds no certificate.")
         # The certificate is the first that has its key, as .NET chooses it, or else the first; the
-        # rest are its chain. Any other key is wiped.
+        # rest are its chain. Any other key is wiped - and the certificate's own too when it isn't
+        # required: a certificate only to be trusted never carries a key, as with every other source,
+        # so its TLS context trusts it alone rather than presenting it.
         for key in contents.keys:
             try:
                 public_key = _files.private_key_of(key).public_key()
@@ -347,6 +350,8 @@ def _from_pkcs12(path: str, password: bytearray | None) -> LoadedCertificate:
                 continue
             ordered = _files.leaf_first(contents.certificates, public_key)
             if ordered is not None:
+                if not require_private_key:
+                    return LoadedCertificate(ordered, None)
                 return LoadedCertificate(ordered, EncryptedKeySource(key))
         return LoadedCertificate(contents.certificates, None)
     finally:

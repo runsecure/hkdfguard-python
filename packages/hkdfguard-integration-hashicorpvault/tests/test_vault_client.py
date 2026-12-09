@@ -326,7 +326,7 @@ def test_a_refusal_is_a_response_error_listing_vaults_errors(vault: FakeVault, m
     errors: list[VaultResponseError] = []
     for _ in range(4):
         with pytest.raises(VaultResponseError) as raised:
-            client.read("secret/x?q=1")
+            client.read("secret/x", VaultRequestOptions(query_parameters=[("q", "1")]))
         errors.append(raised.value)
     assert [(e.status_code, e.errors, e.raw_response_bytes) for e in errors] == [
         (403, ["permission denied"], None), (400, ["bad"], None), (404, [], b"not json"), (400, [], None)]
@@ -351,9 +351,36 @@ def test_is_error_status_follows_causes_and_is_false_for_other_errors(vault: Fak
     assert not VaultClient.is_error_status(None, 404)
 
 
-def test_a_304_is_not_an_error(vault: FakeVault, make_client: MakeClient) -> None:
-    vault.then(304)
-    assert make_client().read("a") is None
+@pytest.mark.parametrize("status", [300, 303, 304, 308])
+def test_a_3xx_that_isnt_a_redirect_to_follow_is_an_error_not_a_request_that_succeeded(status: int, vault: FakeVault,
+                                                                                       make_client: MakeClient) -> None:
+    # A proxy's empty 308 to a write must not read as the write having been made.
+    vault.then(status)
+    with pytest.raises(VaultResponseError) as raised:
+        make_client().write("secret/data/app", {"data": {"k": "v"}})
+    assert raised.value.status_code == status
+
+
+@pytest.mark.parametrize("path", ["secret/data/../../sys/policy/x", "secret/./x", "..", "secret/data/..", "secret/%2e%2E/x",
+                                  "secret/data/a%2F..%2Fb", "secret/x?version=1", "secret/x?list=true", "secret/x#y"])
+def test_a_path_with_a_dot_segment_or_a_query_of_its_own_is_refused_before_anything_is_sent(path: str, vault: FakeVault,
+                                                                                            make_client: MakeClient) -> None:
+    client = make_client()
+    with pytest.raises(ValueError, match="request path"):
+        client.read(path)
+    with pytest.raises(ValueError, match="request path"):
+        client.write(path, {})
+    with pytest.raises(ValueError, match="request path"):
+        client.delete(path)
+    with pytest.raises(ValueError, match="request path"):
+        client.read_raw(path)
+    assert vault.requests == []
+
+
+def test_dots_inside_a_name_are_not_dot_segments(vault: FakeVault, make_client: MakeClient) -> None:
+    vault.then(200, '{"data":{}}')
+    make_client().read("secret/data/app.v1/..hidden/a..b")
+    assert vault.single().target == "/v1/secret/data/app.v1/..hidden/a..b"
 
 
 def test_read_raw_returns_the_response_unchecked(vault: FakeVault, make_client: MakeClient) -> None:

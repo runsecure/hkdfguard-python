@@ -210,6 +210,16 @@ def test_verify_trusted_only_any_write_right_for_an_untrusted_principal_is_refus
         verify(locked(ADMINISTRATORS, allow(USERS, rights)))
 
 
+def test_verify_trusted_only_the_file_itself_may_not_have_its_timestamps_set_by_an_untrusted_principal() -> None:
+    # A key file's age is its modification time. A folder's timestamps decide nothing.
+    assert checks.GUARDED_FILE_RIGHTS == checks.GUARDED_RIGHTS | checks.WRITE_ATTRIBUTES
+    timestamps = locked(ADMINISTRATORS, allow(USERS, checks.WRITE_ATTRIBUTES))
+    verify(timestamps, "C:\\keys")
+    with pytest.raises(PermissionError, match="WriteAttributes"):
+        verify(timestamps, guarded=checks.GUARDED_FILE_RIGHTS)
+    verify(locked(ADMINISTRATORS), guarded=checks.GUARDED_FILE_RIGHTS)
+
+
 def test_verify_trusted_only_a_trusted_deployer_may_own_and_modify() -> None:
     security = locked(DEPLOYERS, allow(DEPLOYERS, MODIFY))
 

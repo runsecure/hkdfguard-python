@@ -114,8 +114,9 @@ into the libcrypto `ssl` itself uses (found among the process's mappings, and ch
 missing or mismatched key fails there. That needs a Python linked against the system's OpenSSL 3 -
 the distribution's own `python3`; a Python with OpenSSL built in (python-build-standalone, which uv
 installs by default) is refused with that explanation. The provider's own settings - `TPM2OPENSSL_TCTI`,
-`PKCS11_PROVIDER_MODULE`, a token PIN (prefer `pin-source=file:...` in the URI, or the provider's
-configuration, to `pin-value`) - come from its environment or `openssl.cnf`.
+`PKCS11_PROVIDER_MODULE`, a token PIN (`pin-source=file:...` in the URI, or the provider's
+configuration; a `pin-value` in `KeyUri` is refused, as configuration is no place for a PIN) - come from its environment or
+`openssl.cnf`.
 
 ## Differences from .NET
 

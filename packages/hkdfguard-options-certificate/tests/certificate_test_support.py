@@ -30,7 +30,10 @@ from hkdfguard.options.certificate._keys import RsaDecryption, RsaSignature
 TESTDATA = Path(__file__).parent / "testdata"
 SUBJECT = "CN=api.example.com, O=Contoso"
 PASSWORD = "pässwörd-123"
-NOW = datetime(2026, 11, 3, 12, 0, tzinfo=UTC)
+# The real time, to the second as a certificate records it: certificates made here are checked not
+# only by the loader, which takes this clock, but by OpenSSL in a TLS handshake, which takes the
+# system's - so a fixed date here would make every certificate made from it expire with the calendar.
+NOW = datetime.now(UTC).replace(microsecond=0)
 
 type PrivateKey = rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey
 

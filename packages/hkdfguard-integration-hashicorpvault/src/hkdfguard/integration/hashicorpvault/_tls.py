@@ -211,6 +211,10 @@ class VaultTlsOptions:
                 raise ValueError(f"Could not list the CA certificates in {directory}: {error}") from error
             for file in files:
                 _import_certificates(roots, _read(file), str(file))
+            # An empty list would not mean "trust nothing": ssl reads empty cadata as none given and
+            # loads the system's roots, silently unpinning Vault's CA.
+            if not roots:
+                raise ValueError(f"The CA directory {directory} holds no certificate.")
         else:
             return None
         return roots

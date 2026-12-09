@@ -33,7 +33,7 @@ def ring() -> Iterator[KeyRing]:
 
 def create(ring: KeyRing) -> tuple[ResolvingProtectedCacheCollection, PlainSource]:
     source = PlainSource(conn="Host=${host};Password=${password}", host="db.internal", password="s3cret")
-    return ResolvingProtectedCacheCollection(ring).add(source), source
+    return ResolvingProtectedCacheCollection(ring).add(source, templates=True), source
 
 
 def test_template_is_resolved_from_the_sources_and_cached(ring: KeyRing) -> None:
@@ -90,17 +90,41 @@ def test_missing_name_is_reported_missing(ring: KeyRing) -> None:
 def test_sources_are_checked_in_order_for_names_and_items(ring: KeyRing) -> None:
     first = PlainSource(conn="${password}", password="first")
     second = PlainSource(conn="ignored", password="second", **{"only-second": "${password}"})
-    collection = ResolvingProtectedCacheCollection(ring).add(first).add(second)
+    collection = ResolvingProtectedCacheCollection(ring).add(first, templates=True).add(second, templates=True)
 
     assert decrypt_text(collection, "conn") == "first"
     assert decrypt_text(collection, "only-second") == "first"
     assert second.decrypt_count("conn") == 0
 
 
+def test_only_a_source_added_for_templates_has_its_values_resolved(ring: KeyRing) -> None:
+    # Whoever can write one value in the store must not get another secret put into it.
+    templates = PlainSource(conn="Host=${host};Password=${password}")
+    store = PlainSource(host="db.internal", password="s3cret", note="see ${password}", escaped="$${password}")
+    collection = ResolvingProtectedCacheCollection(ring).add(templates, templates=True).add(store)
+
+    # A template names values in any source; a value from the store is answered as it is.
+    assert decrypt_text(collection, "conn") == CONN
+    assert store.decrypt_count("password") == 1
+    assert decrypt_text(collection, "note") == "see ${password}"
+    assert asyncio.run(decrypt_text_async(collection, "note")) == "see ${password}"
+    assert decrypt_text(collection, "escaped") == "$${password}"
+    assert store.decrypt_count("password") == 1
+
+
+def test_no_source_holds_templates_unless_it_is_added_for_them(ring: KeyRing) -> None:
+    source = PlainSource(conn="Host=${host}", host="db.internal", broken="${absent}")
+    collection = ResolvingProtectedCacheCollection(ring).add(source)
+
+    assert decrypt_text(collection, "conn") == "Host=${host}"
+    assert decrypt_text(collection, "broken") == "${absent}"
+    assert source.decrypt_count("host") == 0
+
+
 def test_value_providers_supply_items_after_the_sources_growing_the_buffer_when_needed(ring: KeyRing) -> None:
     large = "x" * 5000
     source = PlainSource(conn="Host=${host};Blob=${blob}", host="from-source")
-    collection = ResolvingProtectedCacheCollection(ring).add(source).add_value_provider(SettingsProvider(host="ignored", blob=large))
+    collection = ResolvingProtectedCacheCollection(ring).add(source, templates=True).add_value_provider(SettingsProvider(host="ignored", blob=large))
 
     assert decrypt_text(collection, "conn") == f"Host=from-source;Blob={large}"
 
@@ -113,7 +137,9 @@ def test_value_providers_are_not_answered_by_name_on_their_own(ring: KeyRing) ->
 
 def test_resolved_value_longer_than_max_resolved_length_raises(ring: KeyRing) -> None:
     collection = (
-        ResolvingProtectedCacheCollection(ring, max_resolved_length=16).add(PlainSource(conn="${blob}")).add_value_provider(SettingsProvider(blob="x" * 17))
+        ResolvingProtectedCacheCollection(ring, max_resolved_length=16)
+        .add(PlainSource(conn="${blob}"), templates=True)
+        .add_value_provider(SettingsProvider(blob="x" * 17))
     )
 
     with pytest.raises(RuntimeError) as raised:
@@ -133,13 +159,13 @@ def test_max_resolved_length_and_token_default_and_reject_invalid_values(ring: K
 
 def test_custom_token_marks_items(ring: KeyRing) -> None:
     source = PlainSource(conn="Host={{host}};Literal=${host}", host="db")
-    collection = ResolvingProtectedCacheCollection(ring, token=ConfigurationItemTokenBase("{{", "}}")).add(source)
+    collection = ResolvingProtectedCacheCollection(ring, token=ConfigurationItemTokenBase("{{", "}}")).add(source, templates=True)
 
     assert decrypt_text(collection, "conn") == "Host=db;Literal=${host}"
 
 
 def test_template_naming_a_missing_value_raises(ring: KeyRing) -> None:
-    collection = ResolvingProtectedCacheCollection(ring).add(PlainSource(conn="${absent}"))
+    collection = ResolvingProtectedCacheCollection(ring).add(PlainSource(conn="${absent}"), templates=True)
 
     with pytest.raises(ConfigurationKeyError) as raised:
         collection.decrypt("conn", bytearray(64))
@@ -153,7 +179,7 @@ def test_template_naming_a_missing_value_raises(ring: KeyRing) -> None:
 
 
 def test_template_resolving_to_nothing_is_reported_missing(ring: KeyRing) -> None:
-    collection = ResolvingProtectedCacheCollection(ring).add(PlainSource(conn="${empty}")).add_value_provider(SettingsProvider(empty=""))
+    collection = ResolvingProtectedCacheCollection(ring).add(PlainSource(conn="${empty}"), templates=True).add_value_provider(SettingsProvider(empty=""))
 
     assert collection.find_max_decrypted_length("conn") is None
     assert collection.decrypt("conn", bytearray(16)) == 0
@@ -164,7 +190,7 @@ def test_a_source_that_raises_fails_the_lookup(ring: KeyRing) -> None:
         def find_max_decrypted_length(self, name: str) -> int | None:
             raise PermissionError("access denied")
 
-    collection = ResolvingProtectedCacheCollection(ring).add(PlainSource(conn="${remote}")).add(Refusing())
+    collection = ResolvingProtectedCacheCollection(ring).add(PlainSource(conn="${remote}"), templates=True).add(Refusing())
 
     with pytest.raises(PermissionError):
         collection.decrypt("conn", bytearray(64))
@@ -247,7 +273,7 @@ def test_names_match_exactly_even_where_the_resolved_store_ignores_case(ring: Ke
         value="v",
         **{"a!b": "bang ${value}", "a!!b": "double ${value}", "app/Db-1": "path ${value}"},
     )
-    collection = ResolvingProtectedCacheCollection(ring).add(source)
+    collection = ResolvingProtectedCacheCollection(ring).add(source, templates=True)
 
     assert decrypt_text(collection, "Db") == "upper v"
     assert decrypt_text(collection, "db") == "lower v"
@@ -271,7 +297,7 @@ def test_store_key_has_no_upper_case_ascii_and_no_two_names_share_an_aad() -> No
 
 def test_async_lookups_resolve_from_a_remote_source_without_blocking_fetches(ring: KeyRing) -> None:
     remote = FakeRemoteSecretCache(ring, conn="Host=${host};Password=${password}", host="db.internal", password="s3cret")
-    collection = ResolvingProtectedCacheCollection(ring).add(remote)
+    collection = ResolvingProtectedCacheCollection(ring).add(remote, templates=True)
 
     async def lookups() -> None:
         max_length = await collection.find_max_decrypted_length_async("conn")

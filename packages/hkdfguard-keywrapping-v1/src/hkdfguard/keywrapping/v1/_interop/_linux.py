@@ -391,7 +391,7 @@ class LinuxNativeLibraryLoader:
     def parse_listing(library: str, output: str) -> list[str]:
         """Every file path in the output of the dynamic linker's list mode, in order. Its lines are
         ``\\tname => /path (0xaddress)``, ``\\t/path (0xaddress)`` (the linker itself and preloaded
-        objects) and ``\\tname (0xaddress)`` (the vDSO, which has no file).
+        objects) and ``\\tname (0xaddress)`` or ``\\t(0xaddress)`` (the vDSO, which has no file, named or not).
 
         :raises PermissionError: a name it couldn't find (``=> not found``), or any line in another
             form: what can't be read can't be checked
@@ -404,11 +404,13 @@ class LinuxNativeLibraryLoader:
             if line.endswith(" => not found"):
                 name = line.removesuffix(" => not found")
                 raise PermissionError(f"The dynamic linker can't find '{name}', which '{library}' needs; refusing to load it.")
-            address = line.rfind(" (0x")
-            if address < 0 or not line.endswith(")"):
+            # The address alone, with no name before it, is an object with no file and no soname:
+            # the vDSO, on kernels whose vDSO doesn't name itself (as GitHub's Ubuntu runners' do).
+            address = line.rfind("(0x")
+            if address < 0 or not line.endswith(")") or (address > 0 and line[address - 1] != " "):
                 raise PermissionError(f"The dynamic linker's list of what '{library}' would load has a line this loader doesn't understand "
                                       f"('{line}'); refusing to load it.")
-            entry = line[:address]
+            entry = line[:max(address - 1, 0)]
             _, arrow, path = entry.partition(" => ")
             if arrow:
                 entry = path

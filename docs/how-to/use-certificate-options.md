@@ -52,13 +52,14 @@ sudo apt-get install pkcs11-provider softhsm2 opensc python3-venv
 export SOFTHSM2_CONF=$PWD/softhsm2.conf PKCS11_PROVIDER_MODULE=/usr/lib/softhsm/libsofthsm2.so
 mkdir tokens && printf 'directories.tokendir = %s/tokens\n' "$PWD" > softhsm2.conf
 softhsm2-util --init-token --free --label hkdfguard --pin 1234 --so-pin 5678
+(umask 077 && printf 1234 > token.pin)   # KeyUri may not hold the PIN itself: a pin-value is refused
 pkcs11-tool --module $PKCS11_PROVIDER_MODULE --login --pin 1234 --keypairgen --key-type EC:prime256v1 --label tls --id 01
-URI='pkcs11:token=hkdfguard;object=tls;type=private?pin-value=1234'   # or pin-source=file:/path/to/pin
+URI="pkcs11:token=hkdfguard;object=tls;type=private?pin-source=file:$PWD/token.pin"
 openssl req -provider pkcs11 -provider default -new -x509 -key "$URI" -subj /CN=api.example.com -days 30 -out tls.crt
 ```
 
 ```json
-"Certificate": { "Linux": { "Provider": "pkcs11", "KeyUri": "pkcs11:token=hkdfguard;object=tls;type=private?pin-value=1234", "CertificateFile": "/path/tls.crt" } }
+"Certificate": { "Linux": { "Provider": "pkcs11", "KeyUri": "pkcs11:token=hkdfguard;object=tls;type=private?pin-source=file:/path/token.pin", "CertificateFile": "/path/tls.crt" } }
 ```
 
 ```sh

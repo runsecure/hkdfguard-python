@@ -40,6 +40,13 @@ _REFUSED_OPTIONS: Final = {
     "per_call_policies": "a policy sees every request and response body, and the unwrap response holds the DEK",
     "per_retry_policies": "a policy sees every request and response body, and the unwrap response holds the DEK",
     "authentication_policy": "it sees every request and response body, and the unwrap response holds the DEK",
+    # The pipeline's own stages, each replaceable by an object of the application's: every one of
+    # them is handed the request and, on its way back, the response.
+    "retry_policy": "it sees every request and response body, and the unwrap response holds the DEK; set the retry_* options instead",
+    "redirect_policy": "it sees every request and response body, and the unwrap response holds the DEK",
+    "proxy_policy": "it sees every request and response body, and the unwrap response holds the DEK; set proxies instead",
+    "headers_policy": "it sees every request and response body, and the unwrap response holds the DEK",
+    "user_agent_policy": "it sees every request and response body, and the unwrap response holds the DEK; set user_agent instead",
     "policies": "it replaces the client's pipeline",
     "generated_client": "it replaces the client",
 }
@@ -196,6 +203,7 @@ class AzureKeyVaultKeyWrapper(KeyWrapper):
 
         :param plaintext: the key, 1 to :attr:`MAX_PLAINTEXT_LENGTH` bytes; not modified - it is the
             caller's to zero (this wrapper's own copy can't be; see the class comment)
+        :param result: receives the wrapped key
         :returns: the number of bytes written to ``result``
         :raises ValueError: ``plaintext`` is empty or over :attr:`MAX_PLAINTEXT_LENGTH` bytes, or
             ``result`` is too small for the wrapped DEK

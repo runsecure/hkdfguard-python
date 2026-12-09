@@ -1,6 +1,6 @@
 [project]
 name = "hkdfguard-pipeline"
-version = "0.9.1"
+version = "0.9.2"
 description = "The shared base of the secret pipeline writers: pull a fixed list of secrets, encrypt each at once with a pipeline data protector bound to its file name, and write one encrypted file per secret, the layout FilePerSecretCache reads."
 license = "MPL-2.0"
 readme = "README.md"

@@ -66,6 +66,8 @@ class MacOsNativeLibraryLoader:
        :attr:`MINIMUM_LIBRARY_VERSION`, so an older genuine release can't be planted in its place.
     4. **What dyld loaded.** Refuses if a DYLD_LIBRARY_PATH directory holds a :attr:`FILE_NAME`, and
        after dlopen asks dyld (dladdr) which file it mapped; anything else is unloaded and refused.
+       So is a library whose file or install folders changed between the checks and the load
+       (:meth:`verify_unchanged`): the path must have named one file throughout.
 
     Any failed check raises ``PermissionError``; there is no other fallback and no override.
     """
@@ -96,6 +98,9 @@ class MacOsNativeLibraryLoader:
     # wheel and admin may write to root-owned system directories - only these, above an install.
     _ADMINISTRATIVE_GROUPS: Final = frozenset({0, 80})
     _SHARED_SYSTEM_DIRECTORIES: Final = frozenset({"/", "/Library", "/Library/Application Support", "/Users"})
+    # The library (0) and the install's own two folders - v1 (1) and HkdfGuard or .hkdfguard (2) -
+    # which nothing but an install changes: see verify_unchanged.
+    _INSTALL_DEPTH: Final = 2
 
     _lock: ClassVar = threading.Lock()
     _library: ClassVar[Any] = None
@@ -122,7 +127,7 @@ class MacOsNativeLibraryLoader:
             cls.require_supported_platform(CpuArchitecture.current(), platform.mac_ver()[0])
             choice = cls.choose_path(probe, cls.home_from_account(_account_home()))
             owners = [0] if choice.is_system else [0, os.geteuid()]  # type: ignore[attr-defined,unused-ignore]
-            cls.verify_location(choice.path, UnixFileStatus.of, owners)
+            verified = cls.verify_location(choice.path, UnixFileStatus.of, owners)
             cls.verify_signature(choice.path, _check_code_signature)
             cls.require_minimum_version(choice.path, _read_start(choice.path, cls.VERSION_READ_LIMIT))
             cls.refuse_shadowing(os.environ.get, os.path.exists)
@@ -131,6 +136,9 @@ class MacOsNativeLibraryLoader:
             try:
                 export = getattr(library, cls.PROBE_EXPORT, None)
                 cls.verify_loaded_image(choice.path, _image_path(ctypes.cast(export, ctypes.c_void_p).value) if export else None)
+                # The signature, the version and dyld each opened the path for themselves: only if
+                # nothing on it changed in between was it one file they all saw.
+                cls.verify_unchanged(verified, cls.verify_location(choice.path, UnixFileStatus.of, owners))
             except BaseException:
                 _dlclose(library._handle)
                 raise
@@ -306,13 +314,17 @@ class MacOsNativeLibraryLoader:
                                   "it has been unloaded and the HkdfGuard native library was not loaded.")
 
     @classmethod
-    def verify_location(cls, path: str, get_status: Callable[[str], UnixFileStatus], trusted_owners: Collection[int]) -> None:
+    def verify_location(cls, path: str, get_status: Callable[[str], UnixFileStatus], trusted_owners: Collection[int]) -> dict[str, UnixFileStatus]:
         """The file and every parent up to /: not a symbolic link, owned by a trusted owner, and not
-        writable by anyone else."""
+        writable by anyone else.
+
+        :returns: what was seen at each of them, the file first - for :meth:`verify_unchanged`
+        """
         file = get_status(path)
         if file.type is not UnixFileType.REGULAR_FILE:
             raise PermissionError(f"'{path}' is not a regular file (it is a {file.type.value}).")
         cls.verify_component(path, file, trusted_owners)
+        seen = {path: file}
 
         directory = cls.parent_of(path)
         while directory is not None:
@@ -321,7 +333,38 @@ class MacOsNativeLibraryLoader:
                 raise PermissionError(f"'{directory}' is not a directory (it is a {status.type.value}); the library is only loaded through a "
                                       "real path.")
             cls.verify_component(directory, status, trusted_owners)
+            seen[directory] = status
             directory = cls.parent_of(directory)
+        return seen
+
+    @classmethod
+    def verify_unchanged(cls, verified: dict[str, UnixFileStatus], loaded: dict[str, UnixFileStatus]) -> None:
+        """Refuses a library whose path changed between the checks and the load: ``verified`` is what
+        :meth:`verify_location` saw before the signature and version were checked, ``loaded`` what it
+        sees once dyld has mapped the file.
+
+        The checks and dyld each open the path for themselves, so whoever can write to the install
+        folder - the user themselves, for a per-user install - could show the checks the genuine
+        library and dyld another. Every component must still be the same file (device and inode);
+        and the library and the install's own folders (:attr:`_INSTALL_DEPTH`) must not have changed
+        at all meanwhile: replacing a file, or moving one away and back, changes its ctime and its
+        folder's, which only root can set back. The folders above are shared and change for
+        unrelated reasons, so only their identity is compared.
+
+        A library refused here has already run its initializers: the refusal keeps DEKs from it, and
+        is no substitute for an install folder only root can write to.
+
+        :raises PermissionError: something changed; try again once the install is settled
+        """
+        for depth, (path, before) in enumerate(verified.items()):
+            after = loaded.get(path)
+            same = after is not None and (after.device, after.inode) == (before.device, before.inode)
+            if same and depth <= cls._INSTALL_DEPTH:
+                same = after == before
+            if not same:
+                raise PermissionError(f"'{path}' changed while the HkdfGuard native library was being verified and loaded, so the file "
+                                      "that was loaded may not be the one that was verified; it has been unloaded. If the library was "
+                                      "being installed or updated, try again.")
 
     @classmethod
     def verify_component(cls, path: str, status: UnixFileStatus, trusted_owners: Collection[int]) -> None:
