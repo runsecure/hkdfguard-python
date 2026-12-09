@@ -14,7 +14,12 @@ calls through the standard library's `http.client`.
 
 ## Packages
 
-Each distribution installs one subpackage of the `hkdfguard` namespace package.
+Install individual distributions to use only the components you need; their required dependencies
+are installed automatically. For example, `pip install hkdfguard-keywrapping-awskms` installs the
+AWS KMS wrapper and its dependencies. Alternatively, `pip install hkdfguard` installs all twenty-five
+distributions, including every cloud integration. The `hkdfguard` metapackage contains no code.
+
+Each component distribution installs one subpackage of the `hkdfguard` namespace package.
 
 | Distribution                          | Import                                  | .NET assembly                        | Contents |
 |---------------------------------------|-----------------------------------------|--------------------------------------|----------|
@@ -869,10 +874,10 @@ uv build --all-packages --build-constraints build-constraints.txt --require-hash
 
 `.github/workflows/ci.yml` tests every push and pull request on Linux, Windows and macOS with Python
 3.12 to 3.14, lints, and builds and checks the packages. `.github/workflows/release.yml` creates a
-GitHub Release with Sigstore-signed build provenance, then publishes all twenty-five distributions
-to PyPI using trusted publishing, without a stored PyPI token.
+GitHub Release with Sigstore-signed build provenance, then publishes the metapackage and all
+twenty-five component distributions to PyPI using trusted publishing, without a stored PyPI token.
 
-To release: set the same version in every `packages/*/pyproject.toml`, merge to `main`, then push a tag
+To release: set the same version in the root and every `packages/*/pyproject.toml`, merge to `main`, then push a tag
 `v<version>` (for example `v1.0.0`). The workflow refuses a tag that is not on `main` or that differs
 from any package's version. Running it by hand from the Actions tab builds and checks only.
 Verify a downloaded file with `gh attestation verify <file> --repo runsecure/hkdfguard-python`.
@@ -891,7 +896,7 @@ In the GitHub repository settings, create the environment `github-release`. Add 
 a pushed tag still waits for a person before the release is created.
 
 Create a GitHub environment named `pypi` and configure its protection rules as needed. For each of the
-twenty-five projects, configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
+twenty-six projects (including `hkdfguard`), configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
 (or a pending publisher for a new project) with owner `runsecure`, repository `hkdfguard-python`,
 workflow `release.yml`, and environment `pypi`. Every project must authorize this publisher.
 

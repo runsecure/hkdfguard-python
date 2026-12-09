@@ -887,10 +887,10 @@ def _sorted_all(names: list[str]) -> list[str]:
 
 
 def workspace_root(start: Path) -> Path | None:
-    """The directory at or above ``start`` holding the workspace's pyproject.toml (project hkdfguard-workspace)."""
+    """The directory at or above ``start`` holding the workspace's pyproject.toml."""
     for directory in [start.resolve(), *start.resolve().parents]:
         pyproject = directory / "pyproject.toml"
-        if pyproject.is_file() and 'name = "hkdfguard-workspace"' in pyproject.read_text(encoding="utf-8"):
+        if pyproject.is_file() and 'name = "hkdfguard"' in pyproject.read_text(encoding="utf-8"):
             return directory
     return None
 
