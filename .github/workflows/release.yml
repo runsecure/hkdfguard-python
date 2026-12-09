@@ -1,10 +1,10 @@
 name: Release
 
-# Publishes the twenty-five hkdfguard-* distributions together.
+# Publishes hkdfguard and the twenty-five hkdfguard-* distributions together.
 #
 #   * Push a tag "vX.Y.Z" that is on main: tests, builds, checks, creates a GitHub Release with
 #     signed provenance, and publishes the wheels and sdists to PyPI using trusted publishing.
-#     The tag must equal the version in every packages/*/pyproject.toml.
+#     The tag must equal the version in the root and every packages/*/pyproject.toml.
 #   * Run manually (Actions > Release > Run workflow): tests, builds and checks only; nothing is published.
 #
 # No PyPI API token is stored in this workflow.
