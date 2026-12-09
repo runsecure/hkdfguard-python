@@ -4,6 +4,7 @@ their password, and what the loaded certificate does with its key."""
 from __future__ import annotations
 
 import asyncio
+import re
 import ssl
 import threading
 from datetime import timedelta
@@ -435,7 +436,8 @@ def test_a_pem_or_der_certificate_alone_needs_no_key_or_password(tmp_path: Path)
 
 def test_a_file_certificate_not_valid_now_or_without_its_key_is_refused(tmp_path: Path) -> None:
     expired = self_signed(rsa_key(), not_before_days=-30, not_after_days=-1)
-    with pytest.raises(CertificateNotValidNowError, match=r"is valid from 2026-10-04 12:00:00Z to 2026-11-02 12:00:00Z, not now"):
+    period = f"is valid from {NOW - timedelta(days=30):%Y-%m-%d %H:%M:%S}Z to {NOW - timedelta(days=1):%Y-%m-%d %H:%M:%S}Z, not now"
+    with pytest.raises(CertificateNotValidNowError, match=re.escape(period)):
         loader(FakePasswords()).load(pfx_options(pfx(tmp_path, rsa_key(), expired)))
     keyless = write(tmp_path, "keyless.pfx", pkcs12.serialize_key_and_certificates(
         b"x", None, None, [self_signed(rsa_key())], serialization.BestAvailableEncryption(PASSWORD.encode())))
