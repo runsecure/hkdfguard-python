@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -9,6 +9,7 @@ resolution-markers = [
 
 [manifest]
 members = [
+    "hkdfguard",
     "hkdfguard-abstractions",
     "hkdfguard-cache",
     "hkdfguard-cache-awssecretsmanager",
@@ -34,7 +35,6 @@ members = [
     "hkdfguard-pipeline-googlesecretmanager",
     "hkdfguard-pipeline-hashicorpvault",
     "hkdfguard-securefile",
-    "hkdfguard-workspace",
 ]
 
 [[package]]
@@ -646,6 +646,89 @@ wheels = [
 ]
 
 [[package]]
+name = "hkdfguard"
+version = "0.9.2"
+source = { editable = "." }
+dependencies = [
+    { name = "hkdfguard-abstractions" },
+    { name = "hkdfguard-cache" },
+    { name = "hkdfguard-cache-awssecretsmanager" },
+    { name = "hkdfguard-cache-azurekeyvault" },
+    { name = "hkdfguard-cache-googlesecretmanager" },
+    { name = "hkdfguard-cache-hashicorpvault" },
+    { name = "hkdfguard-cache-jsonsecretsfile" },
+    { name = "hkdfguard-cryptoprovider-aesgcm256" },
+    { name = "hkdfguard-dataencryptionkey" },
+    { name = "hkdfguard-diagnostics" },
+    { name = "hkdfguard-integration-configurationresolver" },
+    { name = "hkdfguard-integration-hashicorpvault" },
+    { name = "hkdfguard-keywrapping-awskms" },
+    { name = "hkdfguard-keywrapping-azurekeyvault" },
+    { name = "hkdfguard-keywrapping-googlekms" },
+    { name = "hkdfguard-keywrapping-hashicorpvault" },
+    { name = "hkdfguard-keywrapping-v1" },
+    { name = "hkdfguard-options" },
+    { name = "hkdfguard-options-certificate" },
+    { name = "hkdfguard-pipeline" },
+    { name = "hkdfguard-pipeline-awssecretsmanager" },
+    { name = "hkdfguard-pipeline-azurekeyvault" },
+    { name = "hkdfguard-pipeline-googlesecretmanager" },
+    { name = "hkdfguard-pipeline-hashicorpvault" },
+    { name = "hkdfguard-securefile" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "azure-identity" },
+    { name = "mypy" },
+    { name = "opentelemetry-sdk" },
+    { name = "pytest" },
+    { name = "ruff" },
+]
+dist = [
+    { name = "twine" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
+    { name = "hkdfguard-cache", editable = "packages/hkdfguard-cache" },
+    { name = "hkdfguard-cache-awssecretsmanager", editable = "packages/hkdfguard-cache-awssecretsmanager" },
+    { name = "hkdfguard-cache-azurekeyvault", editable = "packages/hkdfguard-cache-azurekeyvault" },
+    { name = "hkdfguard-cache-googlesecretmanager", editable = "packages/hkdfguard-cache-googlesecretmanager" },
+    { name = "hkdfguard-cache-hashicorpvault", editable = "packages/hkdfguard-cache-hashicorpvault" },
+    { name = "hkdfguard-cache-jsonsecretsfile", editable = "packages/hkdfguard-cache-jsonsecretsfile" },
+    { name = "hkdfguard-cryptoprovider-aesgcm256", editable = "packages/hkdfguard-cryptoprovider-aesgcm256" },
+    { name = "hkdfguard-dataencryptionkey", editable = "packages/hkdfguard-dataencryptionkey" },
+    { name = "hkdfguard-diagnostics", editable = "packages/hkdfguard-diagnostics" },
+    { name = "hkdfguard-integration-configurationresolver", editable = "packages/hkdfguard-integration-configurationresolver" },
+    { name = "hkdfguard-integration-hashicorpvault", editable = "packages/hkdfguard-integration-hashicorpvault" },
+    { name = "hkdfguard-keywrapping-awskms", editable = "packages/hkdfguard-keywrapping-awskms" },
+    { name = "hkdfguard-keywrapping-azurekeyvault", editable = "packages/hkdfguard-keywrapping-azurekeyvault" },
+    { name = "hkdfguard-keywrapping-googlekms", editable = "packages/hkdfguard-keywrapping-googlekms" },
+    { name = "hkdfguard-keywrapping-hashicorpvault", editable = "packages/hkdfguard-keywrapping-hashicorpvault" },
+    { name = "hkdfguard-keywrapping-v1", editable = "packages/hkdfguard-keywrapping-v1" },
+    { name = "hkdfguard-options", editable = "packages/hkdfguard-options" },
+    { name = "hkdfguard-options-certificate", editable = "packages/hkdfguard-options-certificate" },
+    { name = "hkdfguard-pipeline", editable = "packages/hkdfguard-pipeline" },
+    { name = "hkdfguard-pipeline-awssecretsmanager", editable = "packages/hkdfguard-pipeline-awssecretsmanager" },
+    { name = "hkdfguard-pipeline-azurekeyvault", editable = "packages/hkdfguard-pipeline-azurekeyvault" },
+    { name = "hkdfguard-pipeline-googlesecretmanager", editable = "packages/hkdfguard-pipeline-googlesecretmanager" },
+    { name = "hkdfguard-pipeline-hashicorpvault", editable = "packages/hkdfguard-pipeline-hashicorpvault" },
+    { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "azure-identity", specifier = ">=1.25" },
+    { name = "mypy", specifier = ">=2.4" },
+    { name = "opentelemetry-sdk", specifier = ">=1.45" },
+    { name = "pytest", specifier = ">=9.1" },
+    { name = "ruff", specifier = ">=0.17" },
+]
+dist = [{ name = "twine", specifier = ">=7.0.0" }]
+
+[[package]]
 name = "hkdfguard-abstractions"
 version = "0.9.2"
 source = { editable = "packages/hkdfguard-abstractions" }
@@ -1051,89 +1134,6 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" }]
-
-[[package]]
-name = "hkdfguard-workspace"
-version = "0"
-source = { virtual = "." }
-dependencies = [
-    { name = "hkdfguard-abstractions" },
-    { name = "hkdfguard-cache" },
-    { name = "hkdfguard-cache-awssecretsmanager" },
-    { name = "hkdfguard-cache-azurekeyvault" },
-    { name = "hkdfguard-cache-googlesecretmanager" },
-    { name = "hkdfguard-cache-hashicorpvault" },
-    { name = "hkdfguard-cache-jsonsecretsfile" },
-    { name = "hkdfguard-cryptoprovider-aesgcm256" },
-    { name = "hkdfguard-dataencryptionkey" },
-    { name = "hkdfguard-diagnostics" },
-    { name = "hkdfguard-integration-configurationresolver" },
-    { name = "hkdfguard-integration-hashicorpvault" },
-    { name = "hkdfguard-keywrapping-awskms" },
-    { name = "hkdfguard-keywrapping-azurekeyvault" },
-    { name = "hkdfguard-keywrapping-googlekms" },
-    { name = "hkdfguard-keywrapping-hashicorpvault" },
-    { name = "hkdfguard-keywrapping-v1" },
-    { name = "hkdfguard-options" },
-    { name = "hkdfguard-options-certificate" },
-    { name = "hkdfguard-pipeline" },
-    { name = "hkdfguard-pipeline-awssecretsmanager" },
-    { name = "hkdfguard-pipeline-azurekeyvault" },
-    { name = "hkdfguard-pipeline-googlesecretmanager" },
-    { name = "hkdfguard-pipeline-hashicorpvault" },
-    { name = "hkdfguard-securefile" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "azure-identity" },
-    { name = "mypy" },
-    { name = "opentelemetry-sdk" },
-    { name = "pytest" },
-    { name = "ruff" },
-]
-dist = [
-    { name = "twine" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
-    { name = "hkdfguard-cache", editable = "packages/hkdfguard-cache" },
-    { name = "hkdfguard-cache-awssecretsmanager", editable = "packages/hkdfguard-cache-awssecretsmanager" },
-    { name = "hkdfguard-cache-azurekeyvault", editable = "packages/hkdfguard-cache-azurekeyvault" },
-    { name = "hkdfguard-cache-googlesecretmanager", editable = "packages/hkdfguard-cache-googlesecretmanager" },
-    { name = "hkdfguard-cache-hashicorpvault", editable = "packages/hkdfguard-cache-hashicorpvault" },
-    { name = "hkdfguard-cache-jsonsecretsfile", editable = "packages/hkdfguard-cache-jsonsecretsfile" },
-    { name = "hkdfguard-cryptoprovider-aesgcm256", editable = "packages/hkdfguard-cryptoprovider-aesgcm256" },
-    { name = "hkdfguard-dataencryptionkey", editable = "packages/hkdfguard-dataencryptionkey" },
-    { name = "hkdfguard-diagnostics", editable = "packages/hkdfguard-diagnostics" },
-    { name = "hkdfguard-integration-configurationresolver", editable = "packages/hkdfguard-integration-configurationresolver" },
-    { name = "hkdfguard-integration-hashicorpvault", editable = "packages/hkdfguard-integration-hashicorpvault" },
-    { name = "hkdfguard-keywrapping-awskms", editable = "packages/hkdfguard-keywrapping-awskms" },
-    { name = "hkdfguard-keywrapping-azurekeyvault", editable = "packages/hkdfguard-keywrapping-azurekeyvault" },
-    { name = "hkdfguard-keywrapping-googlekms", editable = "packages/hkdfguard-keywrapping-googlekms" },
-    { name = "hkdfguard-keywrapping-hashicorpvault", editable = "packages/hkdfguard-keywrapping-hashicorpvault" },
-    { name = "hkdfguard-keywrapping-v1", editable = "packages/hkdfguard-keywrapping-v1" },
-    { name = "hkdfguard-options", editable = "packages/hkdfguard-options" },
-    { name = "hkdfguard-options-certificate", editable = "packages/hkdfguard-options-certificate" },
-    { name = "hkdfguard-pipeline", editable = "packages/hkdfguard-pipeline" },
-    { name = "hkdfguard-pipeline-awssecretsmanager", editable = "packages/hkdfguard-pipeline-awssecretsmanager" },
-    { name = "hkdfguard-pipeline-azurekeyvault", editable = "packages/hkdfguard-pipeline-azurekeyvault" },
-    { name = "hkdfguard-pipeline-googlesecretmanager", editable = "packages/hkdfguard-pipeline-googlesecretmanager" },
-    { name = "hkdfguard-pipeline-hashicorpvault", editable = "packages/hkdfguard-pipeline-hashicorpvault" },
-    { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "azure-identity", specifier = ">=1.25" },
-    { name = "mypy", specifier = ">=2.4" },
-    { name = "opentelemetry-sdk", specifier = ">=1.45" },
-    { name = "pytest", specifier = ">=9.1" },
-    { name = "ruff", specifier = ">=0.17" },
-]
-dist = [{ name = "twine", specifier = ">=7.0.0" }]
 
 [[package]]
 name = "id"

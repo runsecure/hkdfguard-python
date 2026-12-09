@@ -3,7 +3,7 @@
     uv build --all-packages --out-dir dist
     python scripts/check-dist.py dist [--tag v1.0.0]
 
-Refuses to pass unless, for the twenty-five hkdfguard-* distributions:
+Refuses to pass unless, for hkdfguard and the twenty-five hkdfguard-* distributions:
 
 * each has exactly one wheel and one sdist, and nothing else is in the directory;
 * every one has the same version, and with ``--tag`` that version is the tag without its ``v``;
@@ -11,6 +11,7 @@ Refuses to pass unless, for the twenty-five hkdfguard-* distributions:
   sibling distributions resolve to a distribution that is being published;
 * no wheel installs a top-level ``hkdfguard/__init__.py`` (it would turn the shared namespace into a
   regular package and break every sibling), and no two wheels install the same file.
+* the hkdfguard metapackage depends on every component and installs no files of its own.
 
 Standard library only, so it runs before anything is installed.
 """
@@ -27,6 +28,7 @@ from email.parser import Parser
 from pathlib import Path
 
 EXPECTED = {
+    "hkdfguard",
     "hkdfguard-abstractions",
     "hkdfguard-cache",
     "hkdfguard-cache-awssecretsmanager",
@@ -113,14 +115,21 @@ def check_wheel(path: Path, installed: dict[str, list[str]], problems: list[str]
     if metadata["License-Expression"] != "MPL-2.0":
         problems.append(f"{path.name}: License-Expression is {metadata['License-Expression']!r}, not 'MPL-2.0'.")
 
+    dependencies = set()
     for requirement in metadata.get_all("Requires-Dist") or []:
         dependency = normalize(re.split(r"[ ;<>=!~(\[]", requirement, maxsplit=1)[0])
+        dependencies.add(dependency)
         if dependency.startswith("hkdfguard-") and dependency not in EXPECTED:
             problems.append(f"{path.name}: requires {dependency}, which this project does not publish.")
+
+    if normalize(metadata["Name"]) == "hkdfguard" and dependencies != EXPECTED - {"hkdfguard"}:
+        problems.append(f"{path.name}: metapackage dependencies must be exactly the twenty-five components.")
 
     for member in names:
         if ".dist-info/" in member:
             continue
+        if normalize(metadata["Name"]) == "hkdfguard":
+            problems.append(f"{path.name}: metapackage unexpectedly installs {member}.")
         installed[member].append(path.name)
         if member == "hkdfguard/__init__.py":
             problems.append(f"{path.name}: installs hkdfguard/__init__.py, which breaks the shared namespace package.")
