@@ -18,7 +18,8 @@ from hkdfguard.native.interop import HkdfGuardNative, NativeProcessHardening, Na
 only from its verified install location (see the repository README, "Native access").
 
 The library is loaded on first use, only after its location, signature and dependencies pass this
-platform's checks: `%ProgramFiles%\HkdfGuard\v1` on Windows, the `libhkdfguard1` package's directory on
+platform's checks (dependencies: only from System32 on Windows, only from dyld's shared cache on
+macOS, each through a trusted path on Linux): `%ProgramFiles%\HkdfGuard\v1` on Windows, the `libhkdfguard1` package's directory on
 Linux, `/Library/Application Support/HkdfGuard/v1` or `~/.hkdfguard/v1` on Apple silicon Macs.
 `HkdfGuardNative` calls the library's functions (each returns its status; an argument the library
 would refuse is refused first), and `capabilities()` says which function groups it exports.

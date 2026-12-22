@@ -9,7 +9,7 @@ import platform
 import stat
 import struct
 import threading
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final
 
@@ -22,6 +22,17 @@ _FAT_MAGIC: Final = 0xCAFEBABE  # big-endian
 _FAT_MAGIC_64: Final = 0xCAFEBABF
 _CPU_TYPE_ARM64: Final = 0x0100000C
 _LC_ID_DYLIB: Final = 0xD
+# The load commands that make dyld load another image: load, weak, re-export, lazy and upward.
+_LC_DEPENDENCIES: Final = frozenset({0xC, 0x80000018, 0x8000001F, 0x20, 0x80000023})
+
+
+@dataclass(frozen=True)
+class DylibImage:
+    """What a dylib's arm64 load commands say: its version (``LC_ID_DYLIB``'s current_version) and
+    the install name of every image it makes dyld load, in order."""
+
+    version: int
+    dependencies: tuple[str, ...]
 
 
 def _account_home() -> str | None:
@@ -69,20 +80,30 @@ class MacOsNativeLibraryLoader:
        (:meth:`verify_not_revoked`).
        Its version - ``LC_ID_DYLIB``'s current_version, which the signature covers - must be at least
        :attr:`MINIMUM_LIBRARY_VERSION`, so an older genuine release can't be planted in its place.
-    4. **What dyld loaded.** Refuses if a DYLD_LIBRARY_PATH directory holds a :attr:`FILE_NAME`, and
-       after dlopen asks dyld (dladdr) which file it mapped; anything else is unloaded and refused.
-       So is a library whose file or install folders changed between the checks and the load
-       (:meth:`verify_unchanged`): the path must have named one file throughout.
+    4. **What dyld loads.** Before anything else - before the signature check loads Security - any
+       ``DYLD_*`` variable but the ``DYLD_PRINT_*`` diagnostics refuses the load
+       (:meth:`refuse_dyld_variables`): each injects code or changes where dyld finds a library.
+       Every image the library depends on must be named by an absolute path in dyld's shared cache
+       - the system's own libraries and frameworks, which nothing outside the cache can stand in for
+       (:meth:`require_trusted_dependencies`). A fat file is refused unless it holds exactly one
+       arm64 slice, so the version and dependencies read are the slice dyld maps. After dlopen, dyld
+       is asked (dladdr) which file it mapped; the load commands mapped in memory must say what the
+       file's did, and every dependency must be loaded under its own name
+       (:meth:`verify_mapped_image`). Anything else is unloaded and refused. So is a library whose
+       file or install folders changed between the checks and the load (:meth:`verify_unchanged`):
+       the path must have named one file throughout.
 
     Any failed check raises ``PermissionError``; there is no other fallback and no override.
     """
 
     FILE_NAME: Final = "libhkdfguard.dylib"
-    REFUSED_DYLD_VARIABLES: Final = ("DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH",
-                                     "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX")
-    """The dyld variables whose presence alone refuses the load: each makes dyld inject code into this process,
-    or load another file in place of a library it names - including the frameworks the HkdfGuard native library
-    calls with every key. None is set on a production host."""
+    ALLOWED_DYLD_PREFIX: Final = "DYLD_PRINT_"
+    """The only ``DYLD_*`` variables allowed to be set: dyld's diagnostics, which print what it does
+    and change nothing it loads. Every other one - DYLD_INSERT_LIBRARIES, DYLD_LIBRARY_PATH,
+    DYLD_FRAMEWORK_PATH, the DYLD_FALLBACK_* and DYLD_VERSIONED_* paths, DYLD_IMAGE_SUFFIX and any
+    later addition - injects code into this process or changes where dyld finds a library, the
+    frameworks the HkdfGuard native library calls with every key included. None is set on a
+    production host."""
     SYSTEM_DIRECTORY: Final = "/Library/Application Support/HkdfGuard/v1"
     USER_DIRECTORY_UNDER_HOME: Final = ".hkdfguard/v1"
     TEAM_ID: Final = "MFW3T8R8J3"
@@ -130,19 +151,23 @@ class MacOsNativeLibraryLoader:
                 return cls._library
 
             cls.require_supported_platform(CpuArchitecture.current(), platform.mac_ver()[0])
+            # First: the signature check below loads CoreFoundation and Security.
+            cls.refuse_dyld_variables(os.environ)
             choice = cls.choose_path(probe, cls.home_from_account(_account_home()))
             owners = [0] if choice.is_system else [0, os.geteuid()]  # type: ignore[attr-defined,unused-ignore]
             verified = cls.verify_location(choice.path, UnixFileStatus.of, owners)
             cls.verify_signature(choice.path, _check_code_signature)
             # Refused only for a definite revocation; offline, the load continues (as on Windows).
             cls.verify_not_revoked(choice.path, _check_code_signature_revocation)
-            cls.require_minimum_version(choice.path, _read_start(choice.path, cls.VERSION_READ_LIMIT))
-            cls.refuse_shadowing(os.environ.get, os.path.exists)
+            image = cls.require_minimum_version(choice.path, _read_start(choice.path, cls.VERSION_READ_LIMIT))
+            cls.require_trusted_dependencies(choice.path, image.dependencies, _in_shared_cache)
 
             library = ctypes.CDLL(choice.path, mode=os.RTLD_NOW | os.RTLD_LOCAL)  # type: ignore[attr-defined,unused-ignore]
             try:
                 export = getattr(library, cls.PROBE_EXPORT, None)
-                cls.verify_loaded_image(choice.path, _image_path(ctypes.cast(export, ctypes.c_void_p).value) if export else None)
+                address = ctypes.cast(export, ctypes.c_void_p).value if export else None
+                cls.verify_loaded_image(choice.path, _image_path(address))
+                cls.verify_mapped_image(choice.path, image, _mapped_load_commands(address, cls.VERSION_READ_LIMIT), _loaded_image_names())
                 # The signature, the version and dyld each opened the path for themselves: only if
                 # nothing on it changed in between was it one file they all saw.
                 cls.verify_unchanged(verified, cls.verify_location(choice.path, UnixFileStatus.of, owners))
@@ -166,39 +191,74 @@ class MacOsNativeLibraryLoader:
 
     @classmethod
     def dylib_current_version(cls, data: bytes) -> int:
-        """``LC_ID_DYLIB``'s current_version, read from the start of a Mach-O file: a thin arm64 image, or
-        the arm64 slice of a fat one. ``data`` is at most the first :attr:`VERSION_READ_LIMIT` bytes.
+        """``LC_ID_DYLIB``'s current_version, read from the start of a Mach-O file (see :meth:`dylib_image`).
 
         :raises ValueError: malformed, truncated, or not arm64
+        """
+        return cls.dylib_image(data).version
+
+    @classmethod
+    def dylib_image(cls, data: bytes) -> DylibImage:
+        """The version and dependencies of a Mach-O file, read from its start: a thin arm64 image, or
+        the one arm64 slice of a fat one. ``data`` is at most the first :attr:`VERSION_READ_LIMIT` bytes.
+
+        A fat file with more than one arm64 slice - arm64 and arm64e, say - is refused: which one dyld
+        maps depends on the process, so what was read here might not be what runs.
+
+        :raises ValueError: malformed, truncated, not arm64, or more than one arm64 slice
         """
         if len(data) < 4:
             raise ValueError("too short to be a Mach-O file")
         (magic,) = struct.unpack_from(">I", data, 0)
         if magic in (_FAT_MAGIC, _FAT_MAGIC_64):
-            return cls._fat_arm64_version(data, wide=magic == _FAT_MAGIC_64)
-        return cls._thin_arm64_version(data)
+            return cls._thin_arm64_image(data[cls._fat_arm64_offset(data, wide=magic == _FAT_MAGIC_64):])
+        return cls._thin_arm64_image(data)
 
-    @classmethod
-    def _fat_arm64_version(cls, data: bytes, *, wide: bool) -> int:
+    @staticmethod
+    def _fat_arm64_offset(data: bytes, *, wide: bool) -> int:
         if len(data) < 8:
             raise ValueError("truncated fat header")
         (count,) = struct.unpack_from(">I", data, 4)
         entry_size = 32 if wide else 20
         if count * entry_size + 8 > len(data):
             raise ValueError(f"fat header lists {count} architectures, more than were read")
+        offsets = []
         for i in range(count):
             entry = 8 + i * entry_size
             (cputype,) = struct.unpack_from(">I", data, entry)
-            if cputype != _CPU_TYPE_ARM64:
-                continue
-            (offset,) = struct.unpack_from(">Q" if wide else ">I", data, entry + 8)
-            if offset >= len(data):
-                raise ValueError(f"the arm64 slice starts at {offset}, beyond the {len(data)} bytes read")
-            return cls._thin_arm64_version(data[offset:])
-        raise ValueError("no arm64 slice")
+            if cputype == _CPU_TYPE_ARM64:
+                offsets.append(struct.unpack_from(">Q" if wide else ">I", data, entry + 8)[0])
+        if not offsets:
+            raise ValueError("no arm64 slice")
+        if len(offsets) > 1:
+            raise ValueError(f"{len(offsets)} arm64 slices, where dyld would choose one by the process's subtype")
+        if offsets[0] >= len(data):
+            raise ValueError(f"the arm64 slice starts at {offsets[0]}, beyond the {len(data)} bytes read")
+        return int(offsets[0])
 
     @staticmethod
-    def _thin_arm64_version(data: bytes) -> int:
+    def _thin_arm64_image(data: bytes) -> DylibImage:
+        version: int | None = None
+        dependencies: list[str] = []
+        for i, cmd, at, size in MacOsNativeLibraryLoader._load_commands(data):
+            if cmd != _LC_ID_DYLIB and cmd not in _LC_DEPENDENCIES:
+                continue
+            # dylib_command: cmd, cmdsize, name offset, timestamp, current_version, compatibility_version, then the name
+            if size < 24:
+                raise ValueError(f"load command {i} is too short for a dylib command")
+            if cmd != _LC_ID_DYLIB:
+                dependencies.append(MacOsNativeLibraryLoader._dylib_name(data, at, size, i))
+            elif version is not None:
+                raise ValueError("more than one LC_ID_DYLIB load command")
+            else:
+                (version,) = struct.unpack_from("<I", data, at + 16)
+        if version is None:
+            raise ValueError("no LC_ID_DYLIB load command")
+        return DylibImage(int(version), tuple(dependencies))
+
+    @staticmethod
+    def _load_commands(data: bytes) -> Iterator[tuple[int, int, int, int]]:
+        """Each load command of a thin arm64 image: its index, cmd, offset and size."""
         header_size = 32  # mach_header_64
         if len(data) < header_size:
             raise ValueError("truncated Mach-O header")
@@ -218,29 +278,77 @@ class MacOsNativeLibraryLoader:
             cmd, size = struct.unpack_from("<II", data, at)
             if size < 8 or size % 8 != 0 or at + size > end:
                 raise ValueError(f"load command {i} has an invalid size {size}")
-            if cmd == _LC_ID_DYLIB:
-                # cmd, cmdsize, name offset, timestamp, current_version, compatibility_version
-                if size < 24:
-                    raise ValueError("LC_ID_DYLIB is too short")
-                (version,) = struct.unpack_from("<I", data, at + 16)
-                return int(version)
+            yield i, cmd, at, size
             at += size
-        raise ValueError("no LC_ID_DYLIB load command")
+
+    @staticmethod
+    def _dylib_name(data: bytes, at: int, size: int, index: int) -> str:
+        (offset,) = struct.unpack_from("<I", data, at + 8)
+        if not 24 <= offset < size:
+            raise ValueError(f"load command {index} names its dylib outside itself")
+        raw = data[at + offset:at + size]
+        name, nul, _ = raw.partition(b"\0")
+        if not nul or not name:
+            raise ValueError(f"load command {index} has an unterminated or empty dylib name")
+        try:
+            return name.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(f"load command {index} names its dylib in bytes that aren't UTF-8") from None
 
     @classmethod
-    def require_minimum_version(cls, path: str, data: bytes) -> None:
+    def require_minimum_version(cls, path: str, data: bytes) -> DylibImage:
         """Refuses a library whose version, read from ``data`` (the start of the verified file at
         ``path``), is missing, unreadable or below :attr:`MINIMUM_LIBRARY_VERSION`.
 
+        :returns: what its load commands say, for :meth:`require_trusted_dependencies` and :meth:`verify_mapped_image`
         :raises PermissionError: it is
         """
         try:
-            version = cls.dylib_current_version(data)
+            image = cls.dylib_image(data)
         except ValueError as error:
             raise PermissionError(f"Could not read the version of the HkdfGuard native library '{path}' ({error}); refusing to load it.") from None
-        if version < cls.MINIMUM_LIBRARY_VERSION:
-            raise PermissionError(f"'{path}' is HkdfGuard native library version {cls.format_version(version)}, older than the minimum this "
-                                  f"package accepts ({cls.format_version(cls.MINIMUM_LIBRARY_VERSION)}); install a current release.")
+        if image.version < cls.MINIMUM_LIBRARY_VERSION:
+            raise PermissionError(f"'{path}' is HkdfGuard native library version {cls.format_version(image.version)}, older than the minimum "
+                                  f"this package accepts ({cls.format_version(cls.MINIMUM_LIBRARY_VERSION)}); install a current release.")
+        return image
+
+    @staticmethod
+    def require_trusted_dependencies(path: str, dependencies: Iterable[str], in_shared_cache: Callable[[str], bool]) -> None:
+        """Requires every image the library makes dyld load to be named by an absolute path that dyld's
+        shared cache holds. A relative name (``@rpath/...``, ``@loader_path/...``) is found by a search,
+        and a name the cache lacks by the file system - and, when that file is missing, by its leaf
+        name in DYLD_FALLBACK_LIBRARY_PATH's defaults, ``~/lib`` and ``/usr/local/lib`` among them.
+
+        :raises PermissionError: one isn't
+        """
+        for dependency in dependencies:
+            if not dependency.startswith("/"):
+                raise PermissionError(f"'{path}' loads '{dependency}', which dyld finds by searching; the HkdfGuard native library depends "
+                                      "only on system libraries named by absolute path. Refusing to load it.")
+            if not in_shared_cache(dependency):
+                raise PermissionError(f"'{path}' loads '{dependency}', which isn't in the system's dyld shared cache, so dyld would read it "
+                                      "from the file system or search for it; refusing to load the HkdfGuard native library.")
+
+    @classmethod
+    def verify_mapped_image(cls, path: str, verified: DylibImage, mapped_load_commands: bytes | None, loaded_images: Collection[str]) -> None:
+        """After dlopen: the load commands dyld mapped (the image's header and load commands, read
+        from memory at the address dladdr gives) must say what the verified file's did - its version
+        and dependencies - so the slice dyld chose is the one checked; and each dependency must be
+        loaded under its own name.
+
+        :raises PermissionError: they don't
+        """
+        try:
+            mapped = None if mapped_load_commands is None else cls._thin_arm64_image(mapped_load_commands)
+        except ValueError as error:
+            raise PermissionError(f"The image dyld mapped from '{path}' can't be read ({error}); it has been unloaded.") from None
+        if mapped != verified:
+            raise PermissionError(f"The image dyld mapped from '{path}' is not the one verified: its version or dependencies differ from the "
+                                  "file's. It has been unloaded.")
+        for dependency in verified.dependencies:
+            if dependency not in loaded_images:
+                raise PermissionError(f"'{path}' depends on '{dependency}', but dyld loaded no image by that name; the HkdfGuard native "
+                                      "library has been unloaded.")
 
     @classmethod
     def require_supported_platform(cls, architecture: CpuArchitecture, os_version: str) -> None:
@@ -289,26 +397,18 @@ class MacOsNativeLibraryLoader:
                               "refusing to guess or to fall back to another location.")
 
     @classmethod
-    def refuse_shadowing(cls, get_environment_variable: Callable[[str], str | None], exists: Callable[[str], bool]) -> None:
-        """Refuses before anything is loaded if one of :attr:`REFUSED_DYLD_VARIABLES` is set, or a
-        DYLD_LIBRARY_PATH directory holds a :attr:`FILE_NAME`.
+    def refuse_dyld_variables(cls, environment: Mapping[str, str]) -> None:
+        """Refuses before anything is loaded if any ``DYLD_*`` variable but the ``DYLD_PRINT_*``
+        diagnostics is set to anything (see :attr:`ALLOWED_DYLD_PREFIX`). Set but empty is unset.
 
         A guard against a misconfigured environment, not against whoever controls it: dyld acts on these
         variables when the process starts, so code they injected has already run - and can hide - by the
         time this looks. Running the host with the Hardened Runtime, which makes dyld ignore them, is what
         keeps that code out."""
-        for name in cls.REFUSED_DYLD_VARIABLES:
-            if get_environment_variable(name):
-                raise PermissionError(f"{name} is set, so dyld may inject code into this process or substitute a library the HkdfGuard "
-                                      f"native library uses; refusing to load it. Unset {name}.")
-        search_path = get_environment_variable("DYLD_LIBRARY_PATH")
-        if not search_path:
-            return
-        for directory in filter(None, search_path.split(":")):
-            candidate = f"{directory.rstrip('/')}/{cls.FILE_NAME}"
-            if exists(candidate):
-                raise PermissionError(f"'{candidate}' is on DYLD_LIBRARY_PATH and would be loaded in place of the verified HkdfGuard native "
-                                      "library; refusing to load. Remove it from DYLD_LIBRARY_PATH.")
+        for name in sorted(environment):
+            if name.startswith("DYLD_") and not name.startswith(cls.ALLOWED_DYLD_PREFIX) and environment[name]:
+                raise PermissionError(f"{name} is set, so dyld may inject code into this process or load another file in place of a library "
+                                      f"the HkdfGuard native library uses; refusing to load it. Unset {name}.")
 
     @classmethod
     def verify_loaded_image(cls, expected_path: str, loaded_path: str | None) -> None:
@@ -454,6 +554,39 @@ def _dlclose(handle: int) -> None:
 class _DlInfo(ctypes.Structure):
     _fields_ = [("dli_fname", ctypes.c_char_p), ("dli_fbase", ctypes.c_void_p), ("dli_sname", ctypes.c_char_p),
                 ("dli_saddr", ctypes.c_void_p)]
+
+
+def _in_shared_cache(path: str) -> bool:
+    """_dyld_shared_cache_contains_path: whether the dyld shared cache this process maps holds ``path``."""
+    library = _lib_system()
+    library._dyld_shared_cache_contains_path.argtypes = [ctypes.c_char_p]
+    library._dyld_shared_cache_contains_path.restype = ctypes.c_bool
+    return bool(library._dyld_shared_cache_contains_path(path.encode("utf-8")))
+
+
+def _loaded_image_names() -> frozenset[str]:
+    """Every image dyld has loaded into this process, by the path it gives each."""
+    library = _lib_system()
+    library._dyld_image_count.restype = ctypes.c_uint32
+    library._dyld_get_image_name.argtypes = [ctypes.c_uint32]
+    library._dyld_get_image_name.restype = ctypes.c_char_p
+    names = (library._dyld_get_image_name(i) for i in range(library._dyld_image_count()))
+    return frozenset(name.decode("utf-8", "surrogateescape") for name in names if name)
+
+
+def _mapped_load_commands(address: int | None, limit: int) -> bytes | None:
+    """The mach header and load commands of the image dyld mapped the code at ``address`` from, read
+    from memory at dladdr's dli_fbase; ``None`` if dyld can't say, or they run past ``limit``."""
+    library = _lib_system()
+    library.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DlInfo)]
+    info = _DlInfo()
+    if not address or not library.dladdr(address, ctypes.byref(info)) or not info.dli_fbase:
+        return None
+    header = ctypes.string_at(info.dli_fbase, 32)
+    (sizeofcmds,) = struct.unpack_from("<I", header, 20)
+    if 32 + sizeofcmds > limit:
+        return None
+    return ctypes.string_at(info.dli_fbase, 32 + sizeofcmds)
 
 
 def _image_path(address: int | None) -> str | None:

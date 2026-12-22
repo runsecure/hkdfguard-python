@@ -239,8 +239,9 @@ silently fall back to a default.
 `hkdfguard-native-interop` calls the native library through `ctypes`. The library is installed
 separately and loaded only from its verified location, exactly as in .NET and Java: path ACLs,
 Authenticode signer, root and EKU, and PE checks on Windows, then that the module Windows mapped is
-the verified file; ownership, code signature and dyld
-checks on macOS; root ownership, dynamic-linker environment and dependency checks on Linux, where
+the verified file, with dependencies found only in System32; ownership, code signature, dyld
+environment and dependency checks on macOS, where every dependency must be in dyld's shared cache;
+root ownership, dynamic-linker environment and dependency checks on Linux, where
 the library is not content-pinned and a release's authenticity is verified with Sigstore/cosign when
 the package is installed.
 
@@ -297,11 +298,17 @@ name. Before loading, it requires all of the following:
   before the check, and can hide from it. Protect the service's environment (its unit file,
   container spec or launch configuration) as carefully as its binaries.
 
-On macOS the loader also refuses while `DYLD_INSERT_LIBRARIES`, `DYLD_FRAMEWORK_PATH`,
-`DYLD_VERSIONED_LIBRARY_PATH`, `DYLD_VERSIONED_FRAMEWORK_PATH` or `DYLD_IMAGE_SUFFIX` is set: each
-makes dyld inject code or substitute a library the native library calls with every DEK. The same
-limit applies - dyld acts on them at process start - and the real protection is a host signed with
-the Hardened Runtime, which makes dyld ignore them.
+On macOS the loader refuses, before any check loads a framework, while any `DYLD_*` variable but
+the `DYLD_PRINT_*` diagnostics is set - `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`,
+`DYLD_FRAMEWORK_PATH`, the `DYLD_FALLBACK_*` and `DYLD_VERSIONED_*` paths, `DYLD_IMAGE_SUFFIX` and
+any other: each makes dyld inject code or find a library the native library calls with every DEK
+somewhere else. The same limit applies - dyld acts on them at process start - and the real protection
+is a host signed with the Hardened Runtime, which makes dyld ignore them. Every image the library
+names in its load commands must be an absolute path in dyld's shared cache, so none is read from the
+file system or searched for; a fat library with more than one arm64 slice is refused, so the version
+and dependencies checked are those of the slice dyld maps. After `dlopen`, the header and load
+commands dyld mapped must say what the file's did, and each dependency must be loaded under its own
+name; otherwise the library is unloaded and refused.
 
 On Linux, before loading, the process's own dynamic linker is asked in list mode (`ld.so --list`,
 what `ldd` uses) where it would find every library `libhkdfguard.so.1` pulls in, under the

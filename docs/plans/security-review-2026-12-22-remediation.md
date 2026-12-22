@@ -232,6 +232,26 @@ secret-mount mode is confirmed. .NET has no `posix_acl` read either: the same ga
 
 **Cross-port.** .NET's macOS loader shares M6 and L22's design: fix both together.
 
+**Status (2026-12-22): done, uncommitted.** Decisions taken: refuse every `DYLD_*` variable but
+`DYLD_PRINT_*`, rather than check their folders; and for L22, read the version and dependencies again
+from the image dyld mapped, with a fat file holding more than one arm64 slice refused beforehand.
+
+- L9: `require_initial_environment` refuses `None`; `/proc/self/environ` is also read at import and
+  used when the live read fails. In Docker, a child made non-dumpable after import keeps the import
+  copy, and one made non-dumpable first gets `None`.
+- M6: `refuse_dyld_variables(os.environ)` runs right after the platform check, before the signature
+  check loads CoreFoundation and Security. Rather than diffing dyld's image list around `dlopen`, which
+  another thread's imports would disturb, the library's own `LC_LOAD_*` commands are read: each must be
+  absolute and in the shared cache (`_dyld_shared_cache_contains_path`) before loading, and present in
+  `_dyld_get_image_name`'s list after. The installed 0.9.4 library has 15 such dependencies, all in
+  the cache; it loads, and `DYLD_FALLBACK_LIBRARY_PATH=/tmp` refuses it.
+- L22: `dylib_image` refuses a fat file with more than one arm64 slice. After loading,
+  `verify_mapped_image` parses the header and load commands from memory at `dli_fbase` and requires
+  them to equal the file's. A library refused there has already run its initializers, as with
+  `verify_unchanged`.
+- `NativeSessionMemory.reserve` passes back the kind of each limit `GetProcessWorkingSetSizeEx`
+  reported (soft where it reported neither). Tested against the fake kernel32; not run on Windows.
+
 ## Group 7. Vault client transport
 
 **Findings:** L4, L5, L13, L14, and these informational items: retries, the redirect port,

@@ -7,6 +7,7 @@ import errno
 import os
 import re
 import subprocess
+import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Final
@@ -118,7 +119,7 @@ class LinuxNativeLibraryLoader:
             candidates = cls.candidate_paths(CpuArchitecture.current())
             path = trusted(cls.choose_path(candidates, probe))
 
-            initial_environment = read_initial_environment()
+            initial_environment = cls.require_initial_environment(read_initial_environment())
             environment = cls.read_environment(os.environ.get, initial_environment)
             cls.verify_environment(environment, lambda p, kind: cls.resolve_trusted(p, kind, get_status_or_none, read_link, allow_missing=True))
             cls.verify_before_loading(path, initial_environment, ElfDependencies.read_interpreter, trusted, list_dependencies)
@@ -270,6 +271,21 @@ class LinuxNativeLibraryLoader:
     def _describe(kind: UnixFileType) -> str:
         # Never a symbolic link: resolve_trusted always follows them.
         return kind.value
+
+    @staticmethod
+    def require_initial_environment(initial_environment: bytes | None) -> bytes:
+        """The environment the process started with, which the dynamic linker read - or a refusal
+        when it can't be read: without it, an LD_LIBRARY_PATH or LD_PRELOAD the process started with
+        and later removed from ``os.environ`` would go unchecked, while the dynamic linker still uses it.
+
+        :raises PermissionError: ``initial_environment`` is ``None``
+        """
+        if initial_environment is None:
+            raise PermissionError("/proc/self/environ can't be read - the process is not dumpable (prctl PR_SET_DUMPABLE 0, or a "
+                                  "set-id program) or /proc isn't mounted - so the environment the dynamic linker read at startup can't "
+                                  "be checked; refusing to load the HkdfGuard native library. Load it before making the process "
+                                  "non-dumpable, or import hkdfguard.native.interop first.")
+        return initial_environment
 
     @classmethod
     def read_environment(cls, current: Callable[[str], str | None], initial_environment: bytes | None) -> dict[str, list[str]]:
@@ -541,14 +557,25 @@ def read_link(path: str) -> str | None:
         return None
 
 
-def read_initial_environment() -> bytes | None:
-    """The process's environment as it was at exec, which is what the dynamic linker read, or
-    ``None`` if /proc/self/environ can't be read."""
+def _read_proc_environ() -> bytes | None:
     try:
         with open("/proc/self/environ", "rb") as environ:
             return environ.read()
     except OSError:
         return None
+
+
+# Read once at import too: a process that makes itself non-dumpable after importing this package
+# (as some sandboxes and privilege-dropping code do) can no longer open /proc/self/environ.
+_IMPORT_TIME_ENVIRONMENT: Final = _read_proc_environ() if sys.platform.startswith("linux") else None
+
+
+def read_initial_environment() -> bytes | None:
+    """The process's environment as it was at exec, which is what the dynamic linker read: from
+    /proc/self/environ now, or as it was read when this module was imported; ``None`` if neither
+    could be read."""
+    current = _read_proc_environ()
+    return current if current is not None else _IMPORT_TIME_ENVIRONMENT
 
 
 def list_dependencies(interpreter: str, library: str, environment: Mapping[str, str]) -> str:

@@ -13,6 +13,7 @@ import errno
 import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping
@@ -930,6 +931,52 @@ def test_the_linkers_variables_are_read_from_proc_environ() -> None:
 
     values = Loader.read_environment(lambda n: None, block)
     assert sorted(values) == ["LD_AUDIT", "LD_LIBRARY_PATH", "LD_PRELOAD"]
+
+
+def test_an_unreadable_startup_environment_is_a_refusal_not_a_skipped_check() -> None:
+    with pytest.raises(PermissionError, match="/proc/self/environ can't be read"):
+        Loader.require_initial_environment(None)
+    assert Loader.require_initial_environment(b"") == b""
+    assert Loader.require_initial_environment(b"LD_PRELOAD=/x\0") == b"LD_PRELOAD=/x\0"
+
+
+def test_the_startup_environment_falls_back_to_the_copy_read_at_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_linux, "_read_proc_environ", lambda: None)
+    monkeypatch.setattr(_linux, "_IMPORT_TIME_ENVIRONMENT", b"LD_LIBRARY_PATH=/opt/x\0")
+    assert _linux.read_initial_environment() == b"LD_LIBRARY_PATH=/opt/x\0"
+    monkeypatch.setattr(_linux, "_IMPORT_TIME_ENVIRONMENT", None)
+    assert _linux.read_initial_environment() is None
+    monkeypatch.setattr(_linux, "_read_proc_environ", lambda: b"NOW=1\0")
+    assert _linux.read_initial_environment() == b"NOW=1\0"
+
+
+_NON_DUMPABLE = """
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+if sys.argv[1] == "after":
+    from hkdfguard.native.interop import _linux
+assert libc.prctl(4, 0, 0, 0, 0) == 0  # PR_SET_DUMPABLE, 0
+try:
+    open("/proc/self/environ", "rb").close()
+    print("readable")
+except OSError:
+    from hkdfguard.native.interop import _linux
+    block = _linux.read_initial_environment()
+    print("none" if block is None else "import-copy" if b"HKDFGUARD_MARK=1" in block else "other")
+"""
+
+
+@linux_only
+@pytest.mark.parametrize(("imported", "expected"), [("after", "import-copy"), ("before", "none")])
+def test_a_process_made_non_dumpable_keeps_the_environment_read_at_import(imported: str, expected: str) -> None:
+    # Imported first, the module holds what /proc/self/environ said; made non-dumpable first, there
+    # is nothing to read, and load refuses (require_initial_environment). Root reads it regardless.
+    if os.geteuid() == 0:
+        pytest.skip("root can read /proc/self/environ of a non-dumpable process")
+    environment = {**os.environ, "HKDFGUARD_MARK": "1"}
+    result = subprocess.run([sys.executable, "-c", _NON_DUMPABLE, imported], env=environment, capture_output=True, text=True, check=True,
+                            timeout=60)
+    assert result.stdout.strip() == expected
 
 
 @linux_only

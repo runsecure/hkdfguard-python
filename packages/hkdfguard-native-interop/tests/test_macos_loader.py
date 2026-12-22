@@ -4,14 +4,16 @@ against the real filesystem and Security framework is in test_macos_native.py.""
 from __future__ import annotations
 
 import errno
+import platform
 from dataclasses import replace
 
 import pytest
 from hkdfguard.native.interop import NativeLibraryNotFoundError
-from hkdfguard.native.interop._macos import MacOsNativeLibraryLoader
+from hkdfguard.native.interop._macos import DylibImage, MacOsNativeLibraryLoader
 from hkdfguard.native.interop._macos_acl import AclWriteGrant
 from hkdfguard.native.interop._native import CpuArchitecture
 from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType
+from test_macversion import dylib_command, id_dylib, thin_image, version
 
 # --- macOS loader policy, on simulated filesystems (runs everywhere) --------------------------
 
@@ -277,25 +279,69 @@ def test_any_other_revocation_result_lets_the_load_continue(status: int) -> None
     MacOsNativeLibraryLoader.verify_not_revoked("/lib.dylib", lambda _path, _requirement: status)
 
 
-def test_dyld_library_path_shadowing_is_refused_and_only_that_variable_is_read() -> None:
-    for search_path in (None, "", "/opt/lib:/usr/local/lib"):
-        MacOsNativeLibraryLoader.refuse_shadowing(lambda n, s=search_path: s if n == "DYLD_LIBRARY_PATH" else None, lambda p: False)  # type: ignore[misc]
-    for search_path in ("/tmp/decoy", "/opt/lib:/tmp/decoy/:/usr/local/lib"):
-        with pytest.raises(PermissionError, match=r"/tmp/decoy/libhkdfguard\.dylib.*DYLD_LIBRARY_PATH"):
-            MacOsNativeLibraryLoader.refuse_shadowing(lambda n, s=search_path: s if n == "DYLD_LIBRARY_PATH" else None,  # type: ignore[misc]
-                                                      lambda p: p == "/tmp/decoy/libhkdfguard.dylib")
-    asked: list[str] = []
-    MacOsNativeLibraryLoader.refuse_shadowing(asked.append, lambda p: True)
-    assert asked == [*MacOsNativeLibraryLoader.REFUSED_DYLD_VARIABLES, "DYLD_LIBRARY_PATH"]
-
-
-@pytest.mark.parametrize("variable", ["DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH",
-                                      "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX"])
-def test_a_dyld_variable_that_injects_or_substitutes_code_refuses_the_load(variable: str) -> None:
-    with pytest.raises(PermissionError, match=variable):
-        MacOsNativeLibraryLoader.refuse_shadowing(lambda n: "/tmp/inject.dylib" if n == variable else None, lambda p: False)
+@pytest.mark.parametrize("variable", ["DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+                                      "DYLD_FALLBACK_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH",
+                                      "DYLD_IMAGE_SUFFIX", "DYLD_ROOT_PATH", "DYLD_SOMETHING_NEW"])
+def test_any_dyld_variable_that_could_change_what_dyld_loads_refuses_the_load(variable: str) -> None:
+    with pytest.raises(PermissionError, match=f"{variable} is set"):
+        MacOsNativeLibraryLoader.refuse_dyld_variables({"PATH": "/usr/bin", variable: "/opt/lib"})
     # Set but empty is the same as unset.
-    MacOsNativeLibraryLoader.refuse_shadowing(lambda n: "" if n == variable else None, lambda p: False)
+    MacOsNativeLibraryLoader.refuse_dyld_variables({variable: ""})
+
+
+def test_dyld_diagnostics_and_other_variables_are_allowed() -> None:
+    MacOsNativeLibraryLoader.refuse_dyld_variables({"DYLD_PRINT_LIBRARIES": "1", "DYLD_PRINT_APIS": "1", "LD_LIBRARY_PATH": "/tmp",
+                                                    "dyld_library_path": "/tmp", "HOME": "/Users/dev"})
+
+
+def test_the_dyld_variables_are_refused_before_the_signature_check_loads_a_framework(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hkdfguard.native.interop import _macos
+
+    def no_framework(*_: object) -> int:
+        raise AssertionError("the signature check ran")
+
+    monkeypatch.setattr(_macos, "_check_code_signature", no_framework)
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("15.0", ("", "", ""), "arm64"))
+    monkeypatch.setattr(CpuArchitecture, "current", staticmethod(lambda: CpuArchitecture.ARM64))
+    monkeypatch.setenv("DYLD_FALLBACK_LIBRARY_PATH", "/tmp")
+    monkeypatch.setattr(MacOsNativeLibraryLoader, "_library", None)
+    with pytest.raises(PermissionError, match="DYLD_FALLBACK_LIBRARY_PATH is set"):
+        MacOsNativeLibraryLoader.load()
+
+
+# --- Dependencies ----------------------------------------------------------------------------------
+
+LIB_SYSTEM = "/usr/lib/libSystem.B.dylib"
+FOUNDATION = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
+
+
+def test_every_dependency_must_be_an_absolute_path_in_the_shared_cache() -> None:
+    cache = {LIB_SYSTEM, FOUNDATION}
+    MacOsNativeLibraryLoader.require_trusted_dependencies("/lib.dylib", [LIB_SYSTEM, FOUNDATION], cache.__contains__)
+    for dependency in ("@rpath/libcrypto.dylib", "@loader_path/x.dylib", "@executable_path/x.dylib", "libz.dylib"):
+        with pytest.raises(PermissionError, match="finds by searching"):
+            MacOsNativeLibraryLoader.require_trusted_dependencies("/lib.dylib", [LIB_SYSTEM, dependency], cache.__contains__)
+    with pytest.raises(PermissionError, match="isn't in the system's dyld shared cache"):
+        MacOsNativeLibraryLoader.require_trusted_dependencies("/lib.dylib", [LIB_SYSTEM, "/usr/local/lib/libssl.dylib"], cache.__contains__)
+
+
+def test_the_mapped_image_must_say_what_the_verified_file_did_and_its_dependencies_be_loaded() -> None:
+    verified = DylibImage(version(0, 9, 4), (LIB_SYSTEM, FOUNDATION))
+    mapped = thin_image(0x0100000C, id_dylib(version(0, 9, 4)), dylib_command(0xC, LIB_SYSTEM), dylib_command(0x80000018, FOUNDATION))
+    loaded = {LIB_SYSTEM, FOUNDATION, "/other.dylib"}
+    MacOsNativeLibraryLoader.verify_mapped_image("/lib.dylib", verified, mapped, loaded)
+
+    older = thin_image(0x0100000C, id_dylib(version(0, 9, 3)), dylib_command(0xC, LIB_SYSTEM), dylib_command(0x80000018, FOUNDATION))
+    fewer = thin_image(0x0100000C, id_dylib(version(0, 9, 4)), dylib_command(0xC, LIB_SYSTEM))
+    for other in (older, fewer):
+        with pytest.raises(PermissionError, match="not the one verified"):
+            MacOsNativeLibraryLoader.verify_mapped_image("/lib.dylib", verified, other, loaded)
+    with pytest.raises(PermissionError, match="not the one verified"):
+        MacOsNativeLibraryLoader.verify_mapped_image("/lib.dylib", verified, None, loaded)
+    with pytest.raises(PermissionError, match="can't be read"):
+        MacOsNativeLibraryLoader.verify_mapped_image("/lib.dylib", verified, mapped[:40], loaded)
+    with pytest.raises(PermissionError, match=f"depends on '{FOUNDATION}', but dyld loaded no image by that name"):
+        MacOsNativeLibraryLoader.verify_mapped_image("/lib.dylib", verified, mapped, {LIB_SYSTEM})
 
 
 def test_the_loaded_image_must_be_the_verified_file() -> None:

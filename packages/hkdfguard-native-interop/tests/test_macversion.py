@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import struct
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,13 @@ def version(major: int, minor: int, patch: int) -> int:
 def id_dylib(v: int) -> bytes:
     # cmd, cmdsize, name offset, timestamp, current, compatibility, then "x\0" padded to 32 bytes
     return struct.pack("<IIIIII", 0xD, 32, 24, 0, v, version(1, 0, 0)) + b"x".ljust(8, b"\0")
+
+
+def dylib_command(cmd: int, name: str) -> bytes:
+    # LC_LOAD_DYLIB and its kin: the dylib_command header, then the NUL-terminated name padded to 8 bytes
+    encoded = name.encode("utf-8") + b"\0"
+    size = 24 + (len(encoded) + 7) // 8 * 8
+    return struct.pack("<IIIIII", cmd, size, 24, 0, version(1, 0, 0), version(1, 0, 0)) + encoded.ljust(size - 24, b"\0")
 
 
 def other_command() -> bytes:  # LC_UUID
@@ -116,3 +124,54 @@ def test_with_no_usable_home_only_the_system_install_is_considered() -> None:
     with pytest.raises(NativeLibraryNotFoundError):
         Loader.choose_path(probe, Loader.home_from_account(None))
     assert probed == [Loader.system_path()]
+
+
+LIB_SYSTEM = "/usr/lib/libSystem.B.dylib"
+
+
+def test_reads_every_dependency_in_order_whatever_its_kind_and_skips_other_commands() -> None:
+    image = thin_image(ARM64, dylib_command(0xC, LIB_SYSTEM), other_command(), id_dylib(version(0, 9, 4)), dylib_command(0x80000018, "/weak"),
+                       dylib_command(0x8000001F, "/reexport"), dylib_command(0x20, "/lazy"), dylib_command(0x80000023, "/upward"))
+    parsed = Loader.dylib_image(image)
+    assert parsed.version == version(0, 9, 4)
+    assert parsed.dependencies == (LIB_SYSTEM, "/weak", "/reexport", "/lazy", "/upward")
+
+
+@pytest.mark.parametrize(("command", "reason"), [
+    (struct.pack("<IIIIII", 0xC, 24, 24, 0, 0, 0), "outside itself"),
+    (struct.pack("<IIIIII", 0xC, 32, 24, 0, 0, 0) + bytes(8), "unterminated or empty"),
+    (struct.pack("<IIIIII", 0xC, 32, 40, 0, 0, 0) + b"/x\0".ljust(8, b"\0"), "outside itself"),
+    (struct.pack("<IIIIII", 0xC, 32, 24, 0, 0, 0) + b"/abcdefg", "unterminated"),
+    (struct.pack("<IIIIII", 0xC, 32, 24, 0, 0, 0) + b"/\xff\0".ljust(8, b"\0"), "aren't UTF-8"),
+    (struct.pack("<IIII", 0xC, 16, 24, 0), "too short for a dylib command"),
+])
+def test_refuses_a_dependency_whose_name_cant_be_read(command: bytes, reason: str) -> None:
+    with pytest.raises(PermissionError, match=reason):
+        Loader.require_minimum_version("/lib.dylib", thin_image(ARM64, id_dylib(version(0, 9, 4)), command))
+
+
+def test_refuses_two_ids() -> None:
+    with pytest.raises(ValueError, match="more than one LC_ID_DYLIB"):
+        Loader.dylib_image(thin_image(ARM64, id_dylib(version(0, 9, 4)), id_dylib(version(0, 9, 3))))
+
+
+def test_refuses_a_fat_image_with_two_arm64_slices_whichever_dyld_would_map() -> None:
+    # An arm64e slice of the current release beside an old arm64 one: dyld maps one by the process's subtype.
+    current = thin_image(ARM64, id_dylib(version(0, 9, 4)))
+    old = thin_image(ARM64, id_dylib(version(0, 9, 0)))
+    with pytest.raises(PermissionError, match="2 arm64 slices"):
+        Loader.require_minimum_version("/lib.dylib", fat_image((ARM64, current), (ARM64, old)))
+    assert Loader.dylib_image(fat_image((X86_64, old), (ARM64, current))).version == version(0, 9, 4)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only: dyld's shared cache")
+def test_the_release_installed_on_this_machine_depends_only_on_the_shared_cache() -> None:
+    from hkdfguard.native.interop._macos import _in_shared_cache, _read_start
+
+    path = Loader.system_path()
+    if not Path(path).exists():
+        pytest.skip("no system install of the native library")
+    image = Loader.require_minimum_version(path, _read_start(path, Loader.VERSION_READ_LIMIT))
+    assert LIB_SYSTEM in image.dependencies
+    Loader.require_trusted_dependencies(path, image.dependencies, _in_shared_cache)
+    assert not _in_shared_cache("/usr/local/lib/libhkdfguard-not-a-library.dylib")

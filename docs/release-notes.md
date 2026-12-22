@@ -250,6 +250,25 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   `NEVER_TRUSTED` adds All Services, Terminal Server User, NTLM Authentication and Authentication
   authority asserted identity.
 
+- **macOS: every `DYLD_*` variable is refused, and the native library's dependencies are checked.**
+  The loader refused five `DYLD_*` variables and, for `DYLD_LIBRARY_PATH`, only a folder holding a
+  `libhkdfguard.dylib`; `DYLD_FALLBACK_LIBRARY_PATH` and `DYLD_FALLBACK_FRAMEWORK_PATH` were ignored,
+  and the check ran after the signature check had loaded CoreFoundation and Security. **Any `DYLD_*`
+  variable but the `DYLD_PRINT_*` diagnostics now refuses the load, checked first.** Every image the
+  library names must be an absolute path in dyld's shared cache, and after `dlopen` each must be
+  loaded under that name. A fat library with more than one arm64 slice is refused, and the version
+  and dependencies are read again from the image dyld mapped, so an old slice beside a current one
+  can't pass the version check.
+
+- **Linux: an unreadable startup environment refuses the load.** When `/proc/self/environ` couldn't
+  be read - a process made non-dumpable, as some sandboxes and privilege-dropping code do - the
+  loader checked only `os.environ`, missing an `LD_LIBRARY_PATH` the process started with and later
+  removed. It now reads `/proc/self/environ` at import as well and uses that copy, and refuses to load
+  when it has neither. Import `hkdfguard.native.interop` before making the process non-dumpable.
+
+- **`NativeSessionMemory.reserve` keeps a hard working-set limit hard.** It always set both limits
+  soft, clearing a hard limit the process or its job had set. Each limit now stays the kind it was.
+
 - **macOS checks the native library's revocation.** After the signature check, the loader runs it
   again with `kSecCSEnforceRevocationChecks`. A signing certificate or notarization macOS reports
   revoked is refused; any other result, such as no network, lets the library load, as on Windows.

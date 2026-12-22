@@ -11,7 +11,7 @@ import pytest
 from hkdfguard.native.interop import NativeSessionMemory
 
 KIB = 1024
-MIN_DISABLE, MAX_DISABLE = 0x2, 0x8
+MIN_ENABLE, MIN_DISABLE, MAX_ENABLE, MAX_DISABLE = 0x1, 0x2, 0x4, 0x8
 
 
 class FakeKernel32:
@@ -70,6 +70,19 @@ def test_the_maximum_is_raised_first_then_the_minimum_both_soft() -> None:
     assert kernel32.sets == [(200 * KIB, 210 * KIB + more, MIN_DISABLE | MAX_DISABLE),
                              (200 * KIB + more, 210 * KIB + more, MIN_DISABLE | MAX_DISABLE)]
     assert (kernel32.minimum, kernel32.maximum) == (200 * KIB + more, 210 * KIB + more)
+
+
+@pytest.mark.parametrize(("reported", "kept"), [
+    (0, MIN_DISABLE | MAX_DISABLE),                                  # neither reported: Windows' soft default
+    (MIN_DISABLE | MAX_DISABLE, MIN_DISABLE | MAX_DISABLE),
+    (MIN_DISABLE | MAX_ENABLE, MIN_DISABLE | MAX_ENABLE),            # a hard maximum the process or its job set is kept
+    (MIN_ENABLE | MAX_ENABLE, MIN_ENABLE | MAX_ENABLE),
+    (MIN_ENABLE | MIN_DISABLE | MAX_ENABLE, MIN_DISABLE | MAX_ENABLE),  # both bits for one limit: soft
+])
+def test_each_limit_stays_hard_or_soft_as_it_was(reported: int, kept: int) -> None:
+    kernel32 = FakeKernel32(flags=reported)
+    NativeSessionMemory.reserve(8, _kernel32=kernel32, _platform="win32")
+    assert [flags for _, _, flags in kernel32.sets] == [kept, kept]
 
 
 def test_each_call_adds_to_what_earlier_calls_reserved() -> None:

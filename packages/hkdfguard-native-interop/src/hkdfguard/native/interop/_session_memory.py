@@ -59,10 +59,10 @@ class NativeSessionMemory:
     @staticmethod
     def reserve(sessions: int, *, _kernel32: Any = None, _platform: str = sys.platform) -> None:
         """On Windows, raises this process's maximum and then minimum working set by
-        :meth:`bytes_for` ``(sessions)`` (``SetProcessWorkingSetSizeEx``), keeping both limits soft,
-        as they are by default: Windows doesn't hold the process to them, and only locked pages are
-        guaranteed to stay in RAM. Each call adds to what earlier calls reserved. Elsewhere it does
-        nothing.
+        :meth:`bytes_for` ``(sessions)`` (``SetProcessWorkingSetSizeEx``). Each limit stays the kind it
+        was: soft, as by default - Windows doesn't hold the process to it, and only locked pages are
+        guaranteed to stay in RAM - or hard, if the process or its job set one, which is raised but
+        never cleared. Each call adds to what earlier calls reserved. Elsewhere it does nothing.
 
         Raising the working set needs the "Increase a process working set" right
         (``SeIncreaseWorkingSetPrivilege``), which Windows grants to Users by default.
@@ -83,19 +83,33 @@ class NativeSessionMemory:
         minimum, maximum, flags = ctypes.c_size_t(), ctypes.c_size_t(), ctypes.c_uint32()
         if not kernel32.GetProcessWorkingSetSizeEx(process, ctypes.byref(minimum), ctypes.byref(maximum), ctypes.byref(flags)):
             raise _last_error("GetProcessWorkingSetSizeEx")
+        limits = _same_limits(flags.value)
         # The maximum first: a minimum above the maximum is refused.
-        if not kernel32.SetProcessWorkingSetSizeEx(process, minimum.value, maximum.value + more, _SOFT_LIMITS):
+        if not kernel32.SetProcessWorkingSetSizeEx(process, minimum.value, maximum.value + more, limits):
             raise _last_error("SetProcessWorkingSetSizeEx")
-        if not kernel32.SetProcessWorkingSetSizeEx(process, minimum.value + more, maximum.value + more, _SOFT_LIMITS):
+        if not kernel32.SetProcessWorkingSetSizeEx(process, minimum.value + more, maximum.value + more, limits):
             error = _last_error("SetProcessWorkingSetSizeEx")
             # Put the maximum back, so a refused call changes nothing.
             kernel32.SetProcessWorkingSetSizeEx(process, minimum.value, maximum.value, flags.value)
             raise error
 
 
+_QUOTA_LIMITS_HARDWS_MIN_ENABLE: Final = 0x1
 _QUOTA_LIMITS_HARDWS_MIN_DISABLE: Final = 0x2
+_QUOTA_LIMITS_HARDWS_MAX_ENABLE: Final = 0x4
 _QUOTA_LIMITS_HARDWS_MAX_DISABLE: Final = 0x8
-_SOFT_LIMITS: Final = _QUOTA_LIMITS_HARDWS_MIN_DISABLE | _QUOTA_LIMITS_HARDWS_MAX_DISABLE
+
+
+def _same_limits(flags: int) -> int:
+    """The flags that keep each limit the kind GetProcessWorkingSetSizeEx reported - hard or soft -
+    and soft where it reported neither, as Windows' default is."""
+    minimum = flags & (_QUOTA_LIMITS_HARDWS_MIN_ENABLE | _QUOTA_LIMITS_HARDWS_MIN_DISABLE)
+    maximum = flags & (_QUOTA_LIMITS_HARDWS_MAX_ENABLE | _QUOTA_LIMITS_HARDWS_MAX_DISABLE)
+    if minimum not in (_QUOTA_LIMITS_HARDWS_MIN_ENABLE, _QUOTA_LIMITS_HARDWS_MIN_DISABLE):
+        minimum = _QUOTA_LIMITS_HARDWS_MIN_DISABLE
+    if maximum not in (_QUOTA_LIMITS_HARDWS_MAX_ENABLE, _QUOTA_LIMITS_HARDWS_MAX_DISABLE):
+        maximum = _QUOTA_LIMITS_HARDWS_MAX_DISABLE
+    return minimum | maximum
 
 
 def _windows_kernel32() -> Any:
