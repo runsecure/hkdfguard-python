@@ -173,12 +173,12 @@ def test_a_file_that_is_not_a_pe_image_fails_closed(tmp_path: Path) -> None:
         WindowsNativeLibraryLoader.verify_image_kind(str(path))
 
 
-@pytest.mark.parametrize("version", [(0, 9, 0), (0, 9, 1), (0, 10, 0), (1, 0, 0)])
+@pytest.mark.parametrize("version", [(0, 9, 4), (0, 9, 5), (0, 10, 0), (1, 0, 0)])
 def test_the_minimum_windows_library_version_or_later_passes(version: tuple[int, int, int]) -> None:
     WindowsNativeLibraryLoader.verify_minimum_version("test", version)
 
 
-@pytest.mark.parametrize("version", [(0, 8, 9), (0, 8, 65535), (0, 0, 0)])
+@pytest.mark.parametrize("version", [(0, 9, 3), (0, 8, 65535), (0, 0, 0)])
 def test_an_older_windows_library_version_is_refused(version: tuple[int, int, int]) -> None:
     with pytest.raises(PermissionError, match="older than the minimum"):
         WindowsNativeLibraryLoader.verify_minimum_version("test", version)

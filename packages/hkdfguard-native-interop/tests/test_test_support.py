@@ -15,7 +15,8 @@ from hkdfguard_test_support import (
     DEFAULT_TEST_SERVICE,
     SERVICE_VARIABLE,
     await_native_access,
-    key_directory,
+    key_file_directory,
+    key_file_root,
     long_path,
     private_key_directory,
     private_key_directory_root,
@@ -40,17 +41,21 @@ def test_the_long_path_helper_expands_short_names(tmp_path: Path) -> None:
 linux_only = pytest.mark.skipif(sys.platform != "linux", reason="Linux only.")
 
 
-@linux_only
-def test_the_key_directory_on_linux_is_private_trusted_outside_the_shared_temporary_directories_and_removed(tmp_path: Path) -> None:
-    uid = os.geteuid()  # type: ignore[attr-defined,unused-ignore]
-    with key_directory(tmp_path) as directory:
-        status = os.lstat(directory)
-        assert stat.S_ISDIR(status.st_mode) and stat.S_IMODE(status.st_mode) == 0o700 and status.st_uid == uid
-        assert untrusted_directory(directory, uid) is None
-        assert directory == Path(os.path.realpath(directory))
-        assert not any(directory == Path(shared) or Path(shared) in directory.parents for shared in ("/tmp", "/var/tmp", "/dev/shm"))
-        assert tmp_path not in (directory, *directory.parents)
-        write_key_file(directory / "dek.bin", bytes(132))
+def test_a_key_file_directory_is_private_beneath_the_platform_root_and_removed() -> None:
+    with key_file_directory() as directory:
+        root, _ = key_file_root()
+        assert root is not None and directory.parent == root
+        if sys.platform != "win32":
+            uid = os.geteuid()  # type: ignore[attr-defined,unused-ignore]
+            status = os.lstat(directory)
+            assert stat.S_ISDIR(status.st_mode) and stat.S_IMODE(status.st_mode) == 0o700 and status.st_uid == uid
+            path = write_key_file(directory / "dek.key", bytes(132))
+            assert stat.S_IMODE(os.lstat(path).st_mode) == 0o600
+        if sys.platform == "linux":
+            assert untrusted_directory(directory, os.geteuid()) is None  # type: ignore[attr-defined,unused-ignore]
+            assert Path("/var/lib/hkdfguard/keys") in directory.parents
+        if sys.platform == "darwin":
+            assert directory.parent.parent.name == ".hkdfguard" and directory.parent.name == "python-tests"
     assert not directory.exists()
 
 

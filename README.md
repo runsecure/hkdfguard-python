@@ -207,12 +207,12 @@ the package is installed.
 
 On **macOS** the per-user location is used only when there is no system install. Its home folder
 comes from the account database (`pwd.getpwuid`), never `$HOME`, so setting the environment can't
-move it. Either install must be version 0.9.0 or later - the library's `LC_ID_DYLIB` current
+move it. Either install must be version 0.9.4 or later - the library's `LC_ID_DYLIB` current
 version, which its signature covers - so an older signed release can't be planted in its place.
 The library and its install folders must also be unchanged from those checks to the moment it is
 loaded, or it is unloaded and refused; a per-user install is still only as safe as the user's own
 account, which can write to it.
-On **Windows** the same 0.9.0 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL
+On **Windows** the same 0.9.4 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL
 with none is refused.
 
 Certificate revocation: on Windows, once the signature and its pins have passed, the loader asks
@@ -608,12 +608,24 @@ overwritten, and rerunning the whole workflow may fail because the GitHub Releas
 The native tests make real calls into this platform's native library. Calls that need a KEK run
 only against a service provisioned beforehand (every platform's library refuses to create a KEK on
 its own); without one they are reported as skipped, never as passed. Once a service is chosen, a
-missing or failing library is a test failure. On Linux the library refuses a file under any
-directory its group or other users can write, sticky or not, so nothing under `/tmp`, `/var/tmp` or
-`/dev/shm` (where pytest's `tmp_path` is): there tests that write a file the library reads use a new
-0700 directory under `$XDG_RUNTIME_DIR/hkdfguard-tests`, or `~/.cache/hkdfguard-tests` without a
-trusted one, and are skipped, saying why, when neither will do. What the native tests share - the
-default test service, how it is chosen, these directories and the macOS deadline below - is in
+missing or failing library is a test failure.
+
+Every library reads key files only beneath its key file roots (status -40 otherwise), so the tests
+write key files in a new folder beneath one, removed afterwards:
+
+- **Linux:** `/var/lib/hkdfguard/keys/<user>-tests`, which `sudo scripts/provision-linux-test-key.sh`
+  creates, owned by the test account, mode 0700; tests that need it are skipped, saying why, while it
+  is missing or untrusted.
+- **macOS:** `~/.hkdfguard/python-tests`, created 0700 on first use, inside the development-mode root.
+  A Mac with a policy installed must list `~/.hkdfguard` in `KeyFileRoots`.
+- **Windows:** `<first key file root>\<user>-tests` (by default `C:\HkdfGuardKeys\<user>-tests`), which
+  `scripts/provision-windows-test-key.ps1` creates.
+
+The test that a key file outside every root is refused runs on Windows always, and on Linux and
+macOS only with `HKDFGUARD_TEST_KEY_FILE_ROOTS=1` (set it where the installed library enforces
+roots). On Linux its folder is `$XDG_RUNTIME_DIR/hkdfguard-tests`, or `~/.cache/hkdfguard-tests`
+without a trusted one; elsewhere pytest's `tmp_path`. What the native tests share - the
+default test service, how it is chosen, these folders and the macOS deadline below - is in
 `packages/hkdfguard-native-interop/tests/hkdfguard_test_support.py`.
 
 Each platform also has its own native suite, matching the other HkdfGuard ports. Every test in them
@@ -623,6 +635,7 @@ is skipped, with the reason, where its platform, library or service isn't there:
 | --- | --- | --- |
 | Windows: the installed-library, `hkdfguard_kek_exists` and process-hardening tests in `test_windows_loader.py` and `test_process_hardening.py` | Windows | `%ProgramFiles%\HkdfGuard\v1\HkdfGuard.dll` (and `hkdfguard.exe`) installed |
 | Linux: `test_linux_loader.py` (loader against the real filesystem and dynamic linker) | Linux | the system tests need only Linux; the installed-library tests need the `libhkdfguard1` package |
+| Every platform: `test_native_runtime.py` (`HkdfGuardNative` against the installed library: key files and wrapped keys under each algorithm, and the refusals callers rely on) | Linux, macOS, Windows | a provisioned test service; key-file tests also need the folder above; wrapped-key tests a library that exports them (0.9.4 or later) |
 | macOS: `test_macos_native.py` (loader against the real filesystem and Security framework, and the provisioning tool) | macOS | the installed `libhkdfguard.dylib` (system-wide or per user) and `hkdfguard` beside it, where a test needs them; the first native call also needs the provisioned test KEK or `HKDFGUARD_TEST_SERVICE` |
 
 On a Linux TPM host, provision the test services once with `sudo scripts/provision-linux-test-key.sh`,
@@ -630,7 +643,9 @@ run from the account that runs the tests (`--remove` removes the policy it wrote
 variables it prints:
 
 ```bash
-HKDFGUARD_TEST_SERVICE=com.hkdfguard.integration.test.221 uv run pytest
+HKDFGUARD_TEST_SERVICE=com.hkdfguard.integration.test.221 \
+HKDFGUARD_TEST_SERVICE_OTHER=com.hkdfguard.integration.test.221.other \
+HKDFGUARD_TEST_KEY_FILE_ROOTS=1 uv run pytest
 ```
 
 **Windows.** Install the HkdfGuard native package, then provision the test KEK

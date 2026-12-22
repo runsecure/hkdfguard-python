@@ -880,10 +880,14 @@ version = "0.9.2"
 source = { editable = "packages/hkdfguard-native-interop" }
 dependencies = [
     { name = "cryptography" },
+    { name = "hkdfguard-abstractions" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "cryptography", specifier = ">=50" }]
+requires-dist = [
+    { name = "cryptography", specifier = ">=50" },
+    { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
+]
 
 [[package]]
 name = "hkdfguard-options"

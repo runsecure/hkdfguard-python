@@ -7,10 +7,12 @@ import platform
 import sys
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, ClassVar, Final
 
+from hkdfguard.native.interop._api import CtypesNativeApi
+from hkdfguard.native.interop._binding import NativeBinding
 from hkdfguard.native.interop._status import NativeStatus, describe_status
 
 OK: Final = int(NativeStatus.OK)
@@ -74,40 +76,27 @@ class AbstractNativeLibrary(ABC):
         """
 
 
-class NativeFunctions:
-    """The native functions, bound through ctypes - identical on every platform::
+@dataclass(frozen=True)
+class LoadedLibrary:
+    """The verified library, once loaded: the binding every call goes through, the path it was
+    loaded from, and its version where the platform records one."""
 
-        int hkdfguard_harden_process_with_flags(unsigned int flags);
-    """
-
-    def __init__(self, library: Any) -> None:
-        self._harden = self._bind(library, "hkdfguard_harden_process_with_flags", [ctypes.c_uint])
-
-    @staticmethod
-    def _bind(library: Any, name: str, argtypes: list[Any]) -> Callable[..., int]:
-        try:
-            function = getattr(library, name)
-        except AttributeError:
-            raise RuntimeError(f"The HkdfGuard native library has no '{name}' export.") from None
-        function.argtypes = argtypes
-        function.restype = ctypes.c_int
-        return function  # type: ignore[no-any-return]
-
-    def harden_process(self, flags: int) -> int:
-        return self._harden(ctypes.c_uint(flags))
+    binding: NativeBinding
+    path: str
+    version: tuple[int, int, int] | None
 
 
 class BoundNativeLibrary(AbstractNativeLibrary):
-    """A binding that loads its platform's library and binds :class:`NativeFunctions` on first call. A
-    failed bind (library missing, or refused by verification) isn't cached, so a fixed installation
-    is picked up on the next call."""
+    """A binding that loads and verifies its platform's library on first use. A failed load (library
+    missing, or refused by verification) isn't cached, so a fixed installation is picked up on the
+    next call."""
 
     def __init__(self) -> None:
-        self._functions: NativeFunctions | None = None
+        self._loaded: LoadedLibrary | None = None
         self._lock = threading.Lock()
 
     @abstractmethod
-    def _bind(self) -> NativeFunctions:
+    def _load(self) -> LoadedLibrary:
         """Loads (and verifies) the platform's library and binds its functions."""
 
     def load(self) -> None:
@@ -116,23 +105,27 @@ class BoundNativeLibrary(AbstractNativeLibrary):
         :raises NativeLibraryNotFoundError: the library is not installed
         :raises PermissionError: the library, or where it is installed, failed verification
         """
-        self._bound()
+        self.loaded()
 
-    def _bound(self) -> NativeFunctions:
+    def loaded(self) -> LoadedLibrary:
+        """The library, loaded and verified on first use."""
         with self._lock:
-            if self._functions is None:
-                self._functions = self._bind()
-            return self._functions
+            if self._loaded is None:
+                self._loaded = self._load()
+            return self._loaded
+
+    def binding(self) -> NativeBinding:
+        return self.loaded().binding
 
     def harden_process(self, flags: int) -> int:
-        return self._bound().harden_process(flags)
+        return int(self.binding().harden_process(flags))
 
 
 _library_lock = threading.Lock()
-_library: AbstractNativeLibrary | None = None
+_library: BoundNativeLibrary | None = None
 
 
-def resolve_library(platform_name: str) -> AbstractNativeLibrary:
+def resolve_library(platform_name: str) -> BoundNativeLibrary:
     """The binding for ``platform_name`` (a ``sys.platform`` value). Binding loads nothing yet: each
     binding loads and verifies its native library on its first call.
 
@@ -150,10 +143,15 @@ def resolve_library(platform_name: str) -> AbstractNativeLibrary:
     raise NotImplementedError(f"hkdfguard-native-interop has no native library for '{platform_name}'.")
 
 
-def native_library() -> AbstractNativeLibrary:
+def native_library() -> BoundNativeLibrary:
     """This platform's binding, resolved once per process."""
     global _library  # noqa: PLW0603 - one binding per process, as in every port
     with _library_lock:
         if _library is None:
             _library = resolve_library(sys.platform)
         return _library
+
+
+def loaded_library(handle: Any, version: tuple[int, int, int] | None) -> LoadedLibrary:
+    """A :class:`LoadedLibrary` over a handle a platform's verified loader returned."""
+    return LoadedLibrary(NativeBinding(CtypesNativeApi(handle)), str(handle._name), version)

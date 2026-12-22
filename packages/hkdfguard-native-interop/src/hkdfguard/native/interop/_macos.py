@@ -13,7 +13,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final
 
-from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, NativeFunctions, NativeLibraryNotFoundError
+from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, LoadedLibrary, NativeLibraryNotFoundError, loaded_library
 from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType, probe
 
 _MH_MAGIC_64: Final = 0xFEEDFACF  # little-endian on arm64
@@ -87,9 +87,9 @@ class MacOsNativeLibraryLoader:
         " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"  # Developer ID Application leaf
         f' and certificate leaf[subject.OU] = "{TEAM_ID}"')
     MINIMUM_MAC_OS_MAJOR_VERSION: Final = 13
-    MINIMUM_LIBRARY_VERSION: Final = (0 << 16) | (9 << 8) | 0
+    MINIMUM_LIBRARY_VERSION: Final = (0 << 16) | (9 << 8) | 4
     """The oldest native library release this package loads, in Mach-O's packed form
-    (major << 16 | minor << 8 | patch): 0.9.0. A release that fixes a security problem in the library
+    (major << 16 | minor << 8 | patch): 0.9.4. A release that fixes a security problem in the library
     raises it, so an older, genuinely signed copy can't be put back in its place."""
     VERSION_READ_LIMIT: Final = 64 * 1024
     """How much of the file is read to find its version."""
@@ -484,5 +484,7 @@ class MacOsNativeLibrary(BoundNativeLibrary):
 
     PLATFORM = "darwin"
 
-    def _bind(self) -> NativeFunctions:
-        return NativeFunctions(MacOsNativeLibraryLoader.load())
+    def _load(self) -> LoadedLibrary:
+        handle = MacOsNativeLibraryLoader.load()
+        version = MacOsNativeLibraryLoader.dylib_current_version(_read_start(handle._name, MacOsNativeLibraryLoader.VERSION_READ_LIMIT))
+        return loaded_library(handle, ((version >> 16) & 0xFFFF, (version >> 8) & 0xFF, version & 0xFF))

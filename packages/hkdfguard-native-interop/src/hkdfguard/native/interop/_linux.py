@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Final
 
 from hkdfguard.native.interop._elf import ElfDependencies
-from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, NativeFunctions, NativeLibraryNotFoundError
+from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, LoadedLibrary, NativeLibraryNotFoundError, loaded_library
 from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType, probe
 
 
@@ -621,5 +621,6 @@ class LinuxNativeLibrary(BoundNativeLibrary):
 
     PLATFORM = "linux"
 
-    def _bind(self) -> NativeFunctions:
-        return NativeFunctions(LinuxNativeLibraryLoader.load())
+    def _load(self) -> LoadedLibrary:
+        # Linux libraries carry no version the loader can read: the export probe is the check.
+        return loaded_library(LinuxNativeLibraryLoader.load(), None)

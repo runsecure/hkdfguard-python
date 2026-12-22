@@ -15,7 +15,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from hkdfguard.native.interop import _win32
-from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, NativeFunctions, NativeLibraryNotFoundError
+from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, LoadedLibrary, NativeLibraryNotFoundError, loaded_library
 
 
 @dataclass(frozen=True)
@@ -130,7 +130,7 @@ class WindowsNativeLibraryLoader:
             raise
         return library
 
-    MINIMUM_LIBRARY_VERSION: Final = (0, 9, 0)
+    MINIMUM_LIBRARY_VERSION: Final = (0, 9, 4)
     """The oldest Windows native library release this package loads (major, minor, patch): the
     first to carry a version resource. Raise it when a release fixes a security issue."""
 
@@ -381,5 +381,6 @@ class WindowsNativeLibrary(BoundNativeLibrary):
 
     PLATFORM = "win32"
 
-    def _bind(self) -> NativeFunctions:
-        return NativeFunctions(WindowsNativeLibraryLoader.load())
+    def _load(self) -> LoadedLibrary:
+        handle = WindowsNativeLibraryLoader.load()
+        return loaded_library(handle, _win32.file_version(handle._name))

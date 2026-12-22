@@ -94,6 +94,17 @@ class NativeStatus(IntEnum):
     """This port's own: the loaded library lacks the function group a call needs. Returned without
     calling native code."""
 
+    @classmethod
+    def _missing_(cls, value: object) -> NativeStatus | None:
+        """A code no member names - a newer library's - keeps its number as a pseudo-member, so a
+        status is never lost; :func:`describe_status` has nothing to say about it."""
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        member = int.__new__(cls, value)
+        member._name_ = f"UNKNOWN_{value}"
+        member._value_ = value
+        return member
+
 
 _S = NativeStatus
 

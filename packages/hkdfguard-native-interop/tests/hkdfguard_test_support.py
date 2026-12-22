@@ -171,28 +171,13 @@ _first_call_failures: dict[str, str | None] = {}
 _first_call_lock = threading.Lock()
 
 
-def _load_native_library() -> object:
-    """The library this platform's verified loader loads."""
-    if sys.platform == "win32":
-        from hkdfguard.native.interop._windows import WindowsNativeLibraryLoader
-        return WindowsNativeLibraryLoader.load()
-    if sys.platform == "darwin":
-        from hkdfguard.native.interop._macos import MacOsNativeLibraryLoader
-        return MacOsNativeLibraryLoader.load()
-    from hkdfguard.native.interop._linux import LinuxNativeLibraryLoader
-    return LinuxNativeLibraryLoader.load()
-
-
 def generate_and_wrap(service: str) -> int:
-    """hkdfguard_generate_and_wrap_dek(const char* service, uint8_t* out, int* out_len) under
-    ``service``, on the library this platform's verified loader loaded: the library's status. A
-    native call that needs the service's KEK and leaves no key behind in this process."""
-    function = _load_native_library().hkdfguard_generate_and_wrap_dek  # type: ignore[attr-defined]
-    function.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
-    function.restype = ctypes.c_int
-    payload = (ctypes.c_ubyte * 1024)()
-    length = ctypes.c_int(len(payload))
-    return int(function(service.encode("utf-8"), payload, ctypes.byref(length)))
+    """hkdfguard_generate_and_wrap_dek under ``service``, through HkdfGuardNative: the library's
+    status. A native call that needs the service's KEK and leaves no key behind in this process."""
+    from hkdfguard.native.interop import HkdfGuardNative
+
+    status, _ = HkdfGuardNative.generate_and_wrap_dek(service, bytearray(HkdfGuardNative.WRAPPED_MAX_LENGTH))
+    return int(status)
 
 
 def await_native_access(service: str, first_call: Callable[[str], object] = generate_and_wrap, *, timeout: float = NATIVE_CALL_TIMEOUT,
@@ -330,29 +315,159 @@ def private_key_directory(environ: Mapping[str, str] | None = None) -> Iterator[
 
 def write_key_file(path: Path, contents: bytes) -> Path:
     """Writes a key file the way hkdfguard wrap does: readable and writable by its owner only (0600),
-    whatever the process's umask, replacing any existing file's contents and mode. The Linux library
+    whatever the process's umask, replacing any existing file's contents and mode. On Windows the
+    file is given a protected ACL granting only this account, which the production security model
+    requires. The Linux library
     refuses (ERR_FILE_UNTRUSTED, -39) a key file another account could rewrite, and an Ubuntu desktop
     session's umask of 002 would otherwise leave a Python-written file group-writable (0664)."""
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     with os.fdopen(descriptor, "wb") as stream:
         stream.write(contents)
-    if sys.platform != "win32":
+    if sys.platform == "win32":
+        _protect_windows_key_file(path)
+    else:
         os.chmod(path, 0o600)  # the mode given to os.open applies only when it creates the file, and less the umask
     return path
 
 
+def _protect_windows_key_file(path: Path) -> None:
+    """The ACL hkdfguard wrap gives a key file on Windows: protected, nothing inherited, and granting
+    this account read, write and delete only (in POSIX terms, 0600)."""
+    icacls = os.path.join(os.environ["SYSTEMROOT"], "System32", "icacls.exe")
+    subprocess.run([icacls, str(path), "/inheritance:r", "/grant:r", f"*{current_user_sid()}:(R,W,D)"],
+                   capture_output=True, check=True)
+
+
+# --- Key file roots (native-integration-v1 §14.4) ---------------------------------------------------
+#
+# Every library reads key files only beneath its policy's key file roots (FILE_OUTSIDE_ROOTS, -40,
+# otherwise). Linux: /var/lib/hkdfguard/keys/<user>-tests, which scripts/provision-linux-test-key.sh
+# creates, owned by the test account. macOS: ~/.hkdfguard/python-tests, inside the development-mode
+# root (a Mac with a policy installed must list ~/.hkdfguard in KeyFileRoots). Windows:
+# <first root>\<user>-tests (by default C:\HkdfGuardKeys\<user>-tests), which
+# scripts/provision-windows-test-key.ps1 creates.
+
+LINUX_KEY_ROOT = "/var/lib/hkdfguard/keys"
+"""A default key file root of the Linux library, which its packages create."""
+MACOS_KEY_ROOT_UNDER_HOME = ".hkdfguard"
+"""The macOS library's development key file root, under the account's home."""
+MACOS_TEST_FOLDER_NAME = "python-tests"
+WINDOWS_DEFAULT_KEY_ROOT_NAME = "HkdfGuardKeys"
+WINDOWS_POLICY_KEY = r"Software\Policies\HkdfGuard"
+KEY_FILE_ROOTS_VARIABLE = "HKDFGUARD_TEST_KEY_FILE_ROOTS"
+"""Set to 1 on a Linux or macOS host whose library enforces key file roots, to run the test that a
+key file outside every root is refused. Never decided from the library's answer, which can't tell a
+build without roots from a broken one. Windows always enforces roots."""
+
+
+def _account_name() -> str:
+    if sys.platform == "win32":
+        return os.environ.get("USERNAME") or "user"
+    import pwd
+
+    return pwd.getpwuid(os.geteuid()).pw_name
+
+
+def windows_key_file_roots() -> tuple[list[str] | None, str]:
+    """The key file roots the Windows library reads: HKLM\\Software\\Policies\\HkdfGuard\\KeyRootPaths,
+    each entry trimmed, '/' read as '\\' and trailing separators dropped, as the library reads them;
+    or, when the value is absent, %SystemDrive%\\HkdfGuardKeys. ``(None, why)`` when the value is not
+    a REG_MULTI_SZ of at least one folder: the library then refuses every key file (POLICY_INVALID)."""
+    import winreg  # type: ignore[import-not-found,unused-ignore]
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, WINDOWS_POLICY_KEY) as key:  # type: ignore[attr-defined,unused-ignore]
+            value, kind = winreg.QueryValueEx(key, "KeyRootPaths")  # type: ignore[attr-defined,unused-ignore]
+    except FileNotFoundError:
+        windows = os.environ.get("SYSTEMROOT", "C:\\Windows")
+        drive = windows[:3].upper() if len(windows) >= 3 and windows[1] == ":" else "C:\\"
+        return [drive + WINDOWS_DEFAULT_KEY_ROOT_NAME], ""
+    if kind != winreg.REG_MULTI_SZ:  # type: ignore[attr-defined,unused-ignore]
+        return None, f"HKLM\\{WINDOWS_POLICY_KEY}\\KeyRootPaths is not a REG_MULTI_SZ, so the library refuses every key file (POLICY_INVALID)"
+    roots = [entry.strip().replace("/", "\\").rstrip("\\") for entry in value]
+    roots = [root for root in roots if root]
+    if not roots:
+        return None, f"HKLM\\{WINDOWS_POLICY_KEY}\\KeyRootPaths lists no folder, so the library refuses every key file (POLICY_INVALID)"
+    return roots, ""
+
+
+@functools.cache
+def key_file_root() -> tuple[Path | None, str]:
+    """The folder this platform's test key file folders go in, or ``(None, why)`` when there is none
+    (Linux and Windows only: on macOS it is created on first use)."""
+    if sys.platform == "darwin":
+        import pwd
+
+        folder = Path(pwd.getpwuid(os.geteuid()).pw_dir)  # the account database, as the library reads it
+        for part in (MACOS_KEY_ROOT_UNDER_HOME, MACOS_TEST_FOLDER_NAME):
+            folder /= part
+            if not folder.exists():
+                folder.mkdir(mode=0o700)
+        return folder, ""
+    if sys.platform == "win32":
+        remedy = "run scripts/provision-windows-test-key.ps1 from an elevated PowerShell, as the account that runs the tests"
+        roots, problem = windows_key_file_roots()
+        if roots is None:
+            return None, f"{problem}; {remedy}."
+        folder = Path(roots[0]) / f"{_account_name()}-tests"
+        if not folder.is_dir():
+            return None, (f"'{folder}' does not exist: the Windows library reads key files only beneath its key file roots (KeyRootPaths; by "
+                          f"default %SystemDrive%\\{WINDOWS_DEFAULT_KEY_ROOT_NAME}), and only an administrator can make a folder there; {remedy}.")
+        return folder, ""
+    remedy = "run sudo scripts/provision-linux-test-key.sh from the account that runs the tests"
+    folder = Path(LINUX_KEY_ROOT) / f"{_account_name()}-tests"
+    try:
+        owner = os.lstat(folder).st_uid
+    except FileNotFoundError:
+        return None, f"'{folder}' does not exist: the Linux library reads key files only beneath its key file roots; {remedy}."
+    if owner != os.geteuid():
+        return None, f"'{folder}' is owned by uid {owner}, not this user (uid {os.geteuid()}); {remedy}."
+    why = untrusted_directory(folder, os.geteuid())
+    if why is not None:
+        return None, f"{why}; {remedy}."
+    return folder, ""
+
+
 @contextmanager
-def key_directory(tmp_path: Path) -> Iterator[Path]:
-    """Where a test writes a file the native library reads (hkdfguard_open_file, read_key_file) or the
-    hkdfguard command-line tool writes. On Linux, a private directory outside the shared temporary
-    directories (private_key_directory), since pytest's tmp_path is under /tmp and the library
-    refuses it with ERR_FILE_UNTRUSTED (-39); on Windows, tmp_path in long form (long_path);
-    elsewhere tmp_path."""
+def key_file_directory() -> Iterator[Path]:
+    """A new, empty folder beneath this platform's key file root (key_file_root), private (0700)
+    on Linux and macOS, removed afterwards; skips the test when there is no root."""
+    root, reason = key_file_root()
+    if root is None:
+        pytest.skip(reason)
+    directory = Path(tempfile.mkdtemp(prefix="hkdfguard-", dir=root))  # mode 0700
+    try:
+        if sys.platform == "linux":
+            why = untrusted_directory(directory, os.geteuid())
+            if why is not None:
+                pytest.fail(f"The key file directory {directory} is not trusted: {why}.")
+        yield directory
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+@contextmanager
+def outside_key_roots_directory(tmp_path: Path) -> Iterator[Path]:
+    """A trusted folder beneath no key file root, where a library that enforces roots refuses a key
+    file with FILE_OUTSIDE_ROOTS (-40). Skips the test unless KEY_FILE_ROOTS_VARIABLE is 1 (on Linux
+    and macOS), or (on Windows) when the temporary folder is itself beneath a root. On Linux,
+    private_key_directory; elsewhere ``tmp_path`` (on Windows, in long form)."""
+    if sys.platform != "win32" and os.environ.get(KEY_FILE_ROOTS_VARIABLE) != "1":
+        pytest.skip(f"Set {KEY_FILE_ROOTS_VARIABLE}=1 on a host whose native library enforces key file roots.")
     if sys.platform == "linux":
         with private_key_directory() as directory:
             yield directory
-    else:
-        yield long_path(tmp_path)
+        return
+    directory = long_path(tmp_path)
+    if sys.platform == "win32":
+        roots, problem = windows_key_file_roots()
+        if roots is None:
+            pytest.skip(problem)
+        text = str(directory).lower()
+        inside = next((root for root in roots if text == root.lower() or text.startswith(root.lower() + "\\")), None)
+        if inside is not None:
+            pytest.skip(f"The temporary folder '{directory}' is beneath the key file root '{inside}'.")
+    yield directory
 
 
 # --- Folders TrustedFile accepts ------------------------------------------------------------------

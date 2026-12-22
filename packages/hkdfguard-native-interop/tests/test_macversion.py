@@ -52,14 +52,14 @@ def test_reads_lc_id_dylib_from_a_thin_arm64_image() -> None:
 
 
 def test_accepts_the_minimum_and_above_and_refuses_below_it() -> None:
-    assert version(0, 9, 0) == Loader.MINIMUM_LIBRARY_VERSION
-    for v in (version(0, 9, 0), version(0, 9, 1), version(0, 10, 0), version(1, 0, 0)):
+    assert version(0, 9, 4) == Loader.MINIMUM_LIBRARY_VERSION
+    for v in (version(0, 9, 4), version(0, 9, 5), version(0, 10, 0), version(1, 0, 0)):
         Loader.require_minimum_version("/lib.dylib", thin_image(ARM64, id_dylib(v)))
-    with pytest.raises(PermissionError, match=r"/lib\.dylib.*0\.8\.0.*0\.9\.0"):
-        Loader.require_minimum_version("/lib.dylib", thin_image(ARM64, id_dylib(version(0, 8, 0))))
+    with pytest.raises(PermissionError, match=r"/lib\.dylib.*0\.9\.3.*0\.9\.4"):
+        Loader.require_minimum_version("/lib.dylib", thin_image(ARM64, id_dylib(version(0, 9, 3))))
 
 
-GOOD = thin_image(ARM64, other_command(), id_dylib(version(0, 9, 0)))
+GOOD = thin_image(ARM64, other_command(), id_dylib(version(0, 9, 4)))
 MALFORMED = {
     "empty": b"",
     "truncated header": GOOD[:20],
