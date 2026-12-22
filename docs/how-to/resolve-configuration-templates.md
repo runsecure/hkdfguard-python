@@ -50,7 +50,9 @@ finally:
 
 The resolver looks up only the keys the reader read from the template. Read the template from a
 trusted source, since it decides which secrets are revealed. Write `$${name}` for the literal text
-`${name}`.
+`${name}`. In a `ResolvingProtectedCacheCollection`, a value from a source added with
+`templates=True` always reads that way, even when it holds no other item: `pa$${ss}word` reads as
+`pa${ss}word`. A value from a source added without it is answered exactly as stored, `$$` and all.
 
 A missing value raises `ConfigurationKeyError` with `error` set to `ConfigurationKeyErrorCode.NOT_FOUND`,
 and a destination that is too small raises `DestinationTooSmallError`. A cache's own exception, such

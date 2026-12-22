@@ -35,7 +35,11 @@ caches:
   Each value is encrypted bound to its file name - the name `FilePerSecretCache` decrypts it under,
   so a renamed file fails authentication. A name whose file name `FilePerSecretCache` couldn't read
   (1-255 ASCII letters, digits, `-`, `_` and `.`, not starting with `.`), or two names whose file
-  names differ only in case, are refused with `ValueError` when the writer is made.
+  names differ only in case, are refused with `ValueError` when the writer is made. So that a file
+  name comes from only one secret name, a name is also refused if it holds `__`, has `_` beside a
+  `/` or `#`, has an empty part (a leading or trailing `/`, or `//`), or has `/` or `#` in its key.
+  The one pair left, `a/b` and `a#b`, both write `a__b`: one writer refuses the two together, and
+  `replace_existing=False` (below) keeps separate runs from replacing each other's file.
 - **Values.** A string member is read as its text; a number, `true` or `false` as its JSON text; a
   null, object, array or empty value is missing. A value that isn't UTF-8 text is refused with
   `InvalidSecretDataError`, since the protector encrypts text, as is a JSON object naming a key twice.
@@ -47,9 +51,13 @@ caches:
   value as UTF-8, with no byte order mark, replacing a file of the same name and leaving every other
   file alone; before a pull it raises `RuntimeError`. Each file is written to a temporary file beside
   it and renamed over it, so a failed or interrupted write never leaves a half-written file, and is
-  created `rw-r--r--` less the umask. Names are matched only within one writer: two writers sharing a
-  folder can both write `prod__app` (from `prod/app` and `prod__app`), and the last wins - give each
-  writer a folder of its own. Write where the deployment can make the folder
+  created `rw-r--r--` less the umask. For a folder more than one run or writer writes into, pass
+  `write_protected_secret_files(folder, replace_existing=False)`: then nothing is written if any of
+  the files is already there, in any case, and a file that appears while it writes isn't replaced
+  either; it raises `FileExistsError` naming them. The tar archive from
+  `write_protected_secret_files_to_stream` has no such guard, since the remote `tar` replaces files
+  itself: unpack it into a folder just emptied, or use GNU tar's `--keep-old-files`. Write where the
+  deployment can make the folder
   and files modifiable only by administrators and the principals `FilePerSecretCache` trusts.
   `write_json_secrets(path)` writes them all as one JSON object instead - each file name mapped to
   its value, in file-name order, laid out byte for byte as .NET's `WriteJsonSecrets` writes it - the

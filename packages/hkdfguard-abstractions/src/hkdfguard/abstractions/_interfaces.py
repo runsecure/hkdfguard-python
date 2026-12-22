@@ -370,15 +370,19 @@ class SecretPipelineWriter(_Closable):
         await asyncio.to_thread(self.pull_secrets)
 
     @abstractmethod
-    def write_protected_secret_files(self, folder_path: str | os.PathLike[str]) -> None:
+    def write_protected_secret_files(self, folder_path: str | os.PathLike[str], *, replace_existing: bool = True) -> None:
         """Writes every secret in :attr:`protected_secrets` as a file in ``folder_path``, creating the
         folder if it doesn't exist: the file named for it, holding its encrypted, formatted value as
-        UTF-8.
+        UTF-8. A file already there by that name is replaced, unless ``replace_existing`` is false:
+        then nothing is written if any of the files is already there, in any case.
 
         :param folder_path: the folder to write to, absolute or relative to the working directory
+        :param replace_existing: whether a file already there by a secret's name is replaced (the
+            default) or refused
         :raises TypeError: ``folder_path`` is ``None``
         :raises ValueError: ``folder_path`` is empty
         :raises RuntimeError: no pull has completed
+        :raises FileExistsError: ``replace_existing`` is false and a file is already there
         """
 
     @abstractmethod

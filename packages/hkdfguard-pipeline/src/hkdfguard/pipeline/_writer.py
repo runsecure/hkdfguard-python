@@ -8,6 +8,7 @@ import io
 import json
 import os
 import secrets
+import sys
 import tarfile
 import time
 from abc import abstractmethod
@@ -72,6 +73,20 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
     prod__app__password. A name whose file name :class:`~hkdfguard.cache.FilePerSecretCache` couldn't
     read is refused. Each value is encrypted bound to its file name - ``encrypt(value, file_name)`` -
     which is the name FilePerSecretCache decrypts it under, so a renamed file fails authentication.
+
+    So that a file name comes from only one secret name, a name is also refused if it:
+
+    1. holds ``__`` (``a__b`` would be a__b, as ``a/b`` is);
+    2. has ``_`` beside ``/`` or ``#`` (``a_/b`` and ``a/_b`` would both be a___b);
+    3. has an empty part: starts or ends with ``/``, or holds ``//`` (``a//b`` would be a____b, and
+       ``a/`` a__);
+    4. has ``/`` or ``#`` in its key (``a#b/c`` would be a__b__c, as ``a/b#c`` is).
+
+    A run of one ``_`` in a file name is then the name's own and a run of two is a ``/`` or ``#``.
+    The one pair left is ``a/b`` (the secret at a/b) and ``a#b`` (key b of the secret a), which both
+    write a__b: one writer refuses the two together, as it does any two names whose file names differ
+    only in case, and :meth:`write_protected_secret_files` with ``replace_existing=False`` keeps runs
+    sharing a folder from replacing each other's files.
 
     A secret's plaintext never becomes a ``str``: it reaches the protector as UTF-8 bytes in a
     bytearray the store's writer zeroes (the protector encrypts from a copy of its own, which it
@@ -178,26 +193,34 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
             _collect(requests, values, pulled)
         self._finish_pull(pulled)
 
-    def write_protected_secret_files(self, folder_path: str | os.PathLike[str]) -> None:
+    def write_protected_secret_files(self, folder_path: str | os.PathLike[str], *, replace_existing: bool = True) -> None:
         """Writes every secret in :attr:`protected_secrets` as a file in ``folder_path``, creating the
         folder if it doesn't exist: the file named for it, holding its encrypted, formatted value as
-        UTF-8, with no byte order mark. A file already there by that name is replaced; any other file
-        is left as it is. Each file is written whole to a temporary file beside it and then renamed
-        over it, so a reader - or a write that fails part-way - never leaves it half written. Files
-        are created ``rw-r--r--`` (less whatever the umask removes), as the tar archive unpacks them.
+        UTF-8, with no byte order mark. A file already there by that name is replaced, unless
+        ``replace_existing`` is false; any other file is left as it is. Each file is written whole to
+        a temporary file beside it and then renamed over it, so a reader - or a write that fails
+        part-way - never leaves it half written. Files are created ``rw-r--r--`` (less whatever the
+        umask removes), as the tar archive unpacks them.
 
-        File names are matched only within one writer: two writers sharing a folder can each write a
-        secret to the same file - ``prod/app`` and ``prod__app`` are both ``prod__app`` - and the last
-        one wins. Give each writer a folder of its own, or names that can't meet.
+        Pass ``replace_existing=False`` for a folder that more than one run, or more than one writer,
+        writes into. Then nothing is written if any of the files is already there - as a file, a
+        folder or a link, or differing from it only in case - so one run can't replace another's
+        value: ``a/b`` (the secret at a/b) and ``a#b`` (key b of the secret a) both write ``a__b``,
+        the one pair of accepted names that share a file name. A file that appears after that check
+        isn't replaced either. Clear the folder before writing the next release into it.
 
         Only encrypted values are written, but FilePerSecretCache refuses a folder or file anyone but
         administrators and the principals it trusts can modify: write them where the deployment can
         set that, or set it once they're written.
 
         :param folder_path: the folder to write to, absolute or relative to the working directory
+        :param replace_existing: whether a file already there by a secret's name is replaced (the
+            default) or refused
         :raises TypeError: ``folder_path`` is ``None``
         :raises ValueError: ``folder_path`` is empty
         :raises RuntimeError: no pull has completed
+        :raises FileExistsError: ``replace_existing`` is false and a file is already there; the
+            message names every one found
         :raises OSError: the folder or a file couldn't be written
         """
         if folder_path is None:
@@ -208,8 +231,14 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
 
         folder = os.path.abspath(folder_path)
         os.makedirs(folder, exist_ok=True)
+        if not replace_existing:
+            # Checked first, so a refused run writes nothing; the move in _write_atomically refuses
+            # a file that appears in the meantime.
+            existing = sorted(entry for entry in os.listdir(folder) if entry in self._protected_secrets)
+            if existing:
+                raise FileExistsError(f"'{folder}' already holds {', '.join(existing)}: nothing was written, since replacing a file isn't allowed.")
         for file_name, value in self._protected_secrets.items():
-            _write_atomically(os.path.join(folder, file_name), value.encode("utf-8"))
+            _write_atomically(os.path.join(folder, file_name), value.encode("utf-8"), replace=replace_existing)
 
     def write_json_secrets(self, file_path: str | os.PathLike[str]) -> None:
         """Writes every secret in :attr:`protected_secrets` to one JSON file at ``file_path``,
@@ -252,6 +281,10 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
         ``--no-same-owner`` they belong to whoever unpacks them - modified now. The archive holds
         only encrypted values, so it is built in memory and written at once. ``destination`` is
         flushed and left open: close it afterwards, so tar sees the end of its input.
+
+        The remote tar replaces any file already there itself: there is no ``replace_existing``
+        here. For the same protection, unpack into a folder just emptied, or use GNU tar's
+        ``--keep-old-files``.
 
         :param destination: where to write the archive: a process's standard input
         :raises TypeError: ``destination`` is ``None``
@@ -457,6 +490,9 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
             file_name = self.get_file_name(secret_name)
             if not name or not is_valid_secret_name(name) or key == "":
                 raise ValueError(f"'{secret_name}' isn't a secret name this store can hold, with a key after '{_KEY_SEPARATOR}' if any.")
+            reason = _ambiguous_file_name_reason(secret_name, name, key_part if separator else None)
+            if reason is not None:
+                raise ValueError(f"'{secret_name}' {reason}, so its file name '{file_name}' could also be another secret's.")
             if not FilePerSecretCache.is_valid_name(file_name):
                 raise ValueError(f"'{secret_name}' can't be written as a file: its file name '{file_name}' must be "
                                  f"1-{FilePerSecretCache.MAX_NAME_LENGTH} ASCII letters, digits, '-', '_' and '.', not starting with '.'.")
@@ -468,14 +504,36 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
             self._requests.setdefault(name, []).append(SecretRequest(secret_name, key, file_name))
 
 
-def _write_atomically(path: str, data: Buffer) -> None:
+def _ambiguous_file_name_reason(secret_name: str, name: str, key: str | None) -> str | None:
+    """Why ``secret_name``'s file name could be another secret name's too, or ``None`` if it can't.
+    Each ``/`` and ``#`` becomes ``__``, so with these refused a run of one ``_`` in a file name is
+    the name's own and a run of two is a separator (pipeline-names-and-template-escapes-v1 §4.2).
+    ``key`` is the key written in the name, ``None`` when it names none: the default key is never
+    checked here."""
+    if _FILE_NAME_SEPARATOR in secret_name:
+        return f"holds '{_FILE_NAME_SEPARATOR}', which is what '/' and '{_KEY_SEPARATOR}' become"
+    for pair in ("_/", "/_", "_#", "#_"):
+        if pair in secret_name:
+            return f"has '_' beside '/' or '{_KEY_SEPARATOR}' ('{pair}')"
+    if name.startswith("/") or name.endswith("/") or "//" in name:
+        return "has an empty part: it starts or ends with '/', or holds '//'"
+    if key is not None and ("/" in key or _KEY_SEPARATOR in key):
+        return f"has '/' or '{_KEY_SEPARATOR}' in its key"
+    return None
+
+
+def _write_atomically(path: str, data: Buffer, *, replace: bool = True) -> None:
     """Writes ``data`` to ``path`` whole or not at all: to a new file beside it, flushed to disk, then
-    renamed over it (``os.replace``, atomic on one file system). The temporary file is created
-    exclusively, never through a link, and removed if anything fails."""
-    folder, name = os.path.split(path)
+    moved to ``path``. With ``replace``, the move renames over whatever is there (``os.replace``,
+    atomic on one file system); without it, it refuses anything already at ``path`` - a file, a
+    folder, a link, dangling or not - with :class:`FileExistsError`, even one that appeared after the
+    caller checked. The temporary file has a short random name starting with ``.``, which
+    FilePerSecretCache never reads, so a name near the file system's limit still has room for it. It
+    is created exclusively, never through a link, and removed if anything fails."""
+    folder = os.path.dirname(path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     while True:
-        temporary = os.path.join(folder, f".{name}.{secrets.token_hex(8)}.tmp")
+        temporary = os.path.join(folder, f".{secrets.token_hex(16)}.tmp")
         try:
             descriptor = os.open(temporary, flags, _SECRET_FILE_MODE)
             break
@@ -486,11 +544,30 @@ def _write_atomically(path: str, data: Buffer) -> None:
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary, path)
+        if replace:
+            os.replace(temporary, path)
+        else:
+            _move_without_replacing(temporary, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(temporary)
         raise
+
+
+def _move_without_replacing(source: str, destination: str) -> None:
+    """Moves ``source`` to ``destination``, refusing anything already there with
+    :class:`FileExistsError`. On Windows ``os.rename`` already refuses an existing destination. On
+    Linux and macOS a rename never refuses, so the file is hard-linked at ``destination`` - which
+    fails, atomically, if any entry is there - and then unlinked from ``source``."""
+    try:
+        if sys.platform == "win32":
+            os.rename(source, destination)
+        else:
+            os.link(source, destination)
+            os.remove(source)
+    except FileExistsError as error:
+        raise FileExistsError(error.errno, f"'{destination}' appeared while the secrets were written: nothing replaces it, "
+                                           "since replacing a file isn't allowed.", destination) from error
 
 
 def _json_string(text: str) -> str:

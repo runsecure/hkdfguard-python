@@ -29,7 +29,7 @@ from pipeline_test_support import KEY_VERSION, RecordingStream, SecretPipelineWr
 
 
 class FakeStore:
-    """A store of secret values by name, as UTF-8 bytes; names are ASCII letters, digits, hyphens and '/'."""
+    """A store of secret values by name, as UTF-8 bytes; names are ASCII letters, digits, hyphens, underscores and '/'."""
 
     def __init__(self) -> None:
         self.secrets: dict[str, bytes] = {}
@@ -38,7 +38,7 @@ class FakeStore:
 
     @staticmethod
     def is_valid_name(name: str) -> bool:
-        return all(c.isascii() and (c.isalnum() or c in "-/") for c in name)
+        return all(c.isascii() and (c.isalnum() or c in "-_/") for c in name)
 
     def set(self, name: str, value: str) -> None:
         self.secrets[name] = value.encode()
@@ -140,6 +140,132 @@ class TestSecretPipelineWriter(SecretPipelineWriterContract):
     def test_names_mapping_to_one_file_name_are_refused(self) -> None:
         with pytest.raises(ValueError, match="as another secret named is"):
             FakeWriter(self.protector, ["a/b", "a#b"], self.store)
+        with pytest.raises(ValueError, match="as another secret named is"):
+            FakeWriter(self.protector, ["item", "ITEM"], self.store)
+        with pytest.raises(ValueError, match="as another secret named is"):
+            FakeWriter(self.protector, ["a/b", "A#B"], self.store)
+
+    # pipeline-names-and-template-escapes-v1 §4.2: each rule's "Examples refused".
+    @pytest.mark.parametrize(("secret_name", "rule"), [
+        ("a__b", "holds '__'"), ("a/b__c", "holds '__'"), ("a#b__c", "holds '__'"),
+        ("a_/b", "has '_' beside"), ("a/_b", "has '_' beside"), ("a_#b", "has '_' beside"), ("a#_b", "has '_' beside"),
+        ("/a", "empty part"), ("a/", "empty part"), ("a//b", "empty part"), ("a/#b", "empty part"),
+        ("a#b/c", "in its key"), ("a#b#c", "in its key"),
+    ])
+    def test_a_name_that_could_share_its_file_name_with_another_is_refused_naming_it(self, secret_name: str, rule: str) -> None:
+        with pytest.raises(ValueError, match=rule) as refused:
+            FakeWriter(self.protector, [secret_name], self.store)
+        assert f"'{secret_name}'" in str(refused.value)
+
+    # pipeline-names-and-template-escapes-v1 §4.3: '_' not beside a separator is the name's own.
+    @pytest.mark.parametrize(("secret_name", "file_name"), [
+        ("a_b", "a_b"), ("_a/b", "_a__b"), ("a/b_", "a__b_"), ("a_b/c_d#e_f", "a_b__c_d__e_f"), ("prod/app#password", "prod__app__password"),
+    ])
+    def test_a_name_with_its_own_underscores_is_accepted(self, secret_name: str, file_name: str) -> None:
+        with FakeWriter(self.protector, [secret_name], self.store) as writer:
+            assert [request.file_name for requests in writer._requests.values() for request in requests] == [file_name]
+
+    def test_the_default_key_isnt_held_to_the_key_rules(self) -> None:
+        # N4 covers only a key written in the name; the default key's own rule is unchanged.
+        FakeWriter(self.protector, ["a/b"], self.store, default_key="x/y")
+
+    def test_without_replace_existing_a_folder_holding_a_file_in_any_case_gets_nothing(self, tmp_path: Path) -> None:
+        (tmp_path / "ITEM").write_bytes(b"enc::v1::theirs")
+        self.store.set("item", "mine")
+        self.store.set("other", "mine too")
+        with FakeWriter(self.protector, ["item", "other"], self.store) as writer:
+            writer.pull_secrets()
+
+            with pytest.raises(FileExistsError, match="ITEM") as refused:
+                writer.write_protected_secret_files(tmp_path, replace_existing=False)
+
+        assert "nothing was written" in str(refused.value)
+        assert [path.name for path in tmp_path.iterdir()] == ["ITEM"]
+        assert (tmp_path / "ITEM").read_bytes() == b"enc::v1::theirs"
+
+    def test_without_replace_existing_a_folder_holding_a_link_or_folder_by_the_name_gets_nothing(self, tmp_path: Path) -> None:
+        (tmp_path / "item").mkdir()
+        self.store.set("item", "mine")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            with pytest.raises(FileExistsError):
+                writer.write_protected_secret_files(tmp_path, replace_existing=False)
+            if sys.platform != "win32":
+                (tmp_path / "item").rmdir()
+                (tmp_path / "item").symlink_to(tmp_path / "nowhere")  # dangling
+                with pytest.raises(FileExistsError):
+                    writer.write_protected_secret_files(tmp_path, replace_existing=False)
+                assert (tmp_path / "item").is_symlink()
+                assert not (tmp_path / "nowhere").exists()
+
+    def test_without_replace_existing_the_second_of_a_b_and_a_hash_b_is_refused(self, tmp_path: Path) -> None:
+        # a/b (the secret at a/b) and a#b (key b of the secret a) both write a__b: two runs sharing
+        # a folder can't replace each other's.
+        self.store.set("a/b", "first")
+        self.store.set("a", '{"b": "second"}')
+        with FakeWriter(self.protector, ["a/b"], self.store) as first:
+            first.pull_secrets()
+            first.write_protected_secret_files(tmp_path, replace_existing=False)
+        with FakeWriter(self.protector, ["a#b"], self.store) as second:
+            second.pull_secrets()
+            with pytest.raises(FileExistsError, match="a__b"):
+                second.write_protected_secret_files(tmp_path, replace_existing=False)
+
+        assert [path.name for path in tmp_path.iterdir()] == ["a__b"]
+        assert reveal(self.protector, (tmp_path / "a__b").read_text(), "a__b") == "first"
+
+    def test_without_replace_existing_an_empty_folder_gets_every_file(self, tmp_path: Path) -> None:
+        self.store.set("item", "one")
+        self.store.set("prod/app", '{"password": "two"}')
+        with FakeWriter(self.protector, ["item", "prod/app#password"], self.store) as writer:
+            writer.pull_secrets()
+            writer.write_protected_secret_files(tmp_path / "new", replace_existing=False)
+
+        assert sorted(path.name for path in (tmp_path / "new").iterdir()) == ["item", "prod__app__password"]
+        assert reveal(self.protector, (tmp_path / "new" / "item").read_text(), "item") == "one"
+        assert reveal(self.protector, (tmp_path / "new" / "prod__app__password").read_text(), "prod__app__password") == "two"
+
+    def test_without_replace_existing_a_file_appearing_after_the_check_isnt_replaced(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.store.set("item", "mine")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            fsync = os.fsync
+
+            def appear(descriptor: int) -> None:
+                # Between the folder check and the final move: another run writes the same file.
+                fsync(descriptor)
+                (tmp_path / "item").write_bytes(b"enc::v1::theirs")
+
+            monkeypatch.setattr(os, "fsync", appear)  # the writer flushes each file to disk through it
+            with pytest.raises(FileExistsError, match="appeared"):
+                writer.write_protected_secret_files(tmp_path, replace_existing=False)
+
+        assert [path.name for path in tmp_path.iterdir()] == ["item"]  # and no temporary file
+        assert (tmp_path / "item").read_bytes() == b"enc::v1::theirs"
+
+    def test_by_default_writing_twice_into_one_folder_replaces_each_file(self, tmp_path: Path) -> None:
+        self.store.set("item", "first")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            writer.write_protected_secret_files(tmp_path)
+            self.store.set("item", "second")
+            writer.pull_secrets()
+            writer.write_protected_secret_files(tmp_path)
+
+        assert [path.name for path in tmp_path.iterdir()] == ["item"]
+        assert reveal(self.protector, (tmp_path / "item").read_text(), "item") == "second"
+
+    def test_a_file_name_at_the_length_limit_is_written(self, tmp_path: Path) -> None:
+        # The temporary file's name is short, so it fits wherever the file's own name does.
+        name = "a" * 255
+        self.store.set(name, "long")
+        with FakeWriter(self.protector, [name], self.store) as writer:
+            writer.pull_secrets()
+            writer.write_protected_secret_files(tmp_path)
+            writer.write_protected_secret_files(tmp_path / "guarded", replace_existing=False)
+
+        assert reveal(self.protector, (tmp_path / name).read_text(), name) == "long"
+        assert reveal(self.protector, (tmp_path / "guarded" / name).read_text(), name) == "long"
 
     def test_a_name_too_long_for_a_file_is_refused(self) -> None:
         FakeWriter(self.protector, ["a" * 255], self.store)

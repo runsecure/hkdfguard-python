@@ -157,6 +157,33 @@ def test_max_resolved_length_and_token_default_and_reject_invalid_values(ring: K
         ResolvingProtectedCacheCollection(ring, max_resolved_length=0)
 
 
+def test_escaped_item_in_a_template_source_reads_as_literal_text_with_no_other_items(ring: KeyRing) -> None:
+    # pipeline-names-and-template-escapes-v1 §6: an escape alone still goes through the resolver.
+    source = PlainSource(escaped="pa$${ss}word", mixed="pa$${ss}word${host}", host="db", ss="unused")
+    collection = ResolvingProtectedCacheCollection(ring).add(source, templates=True)
+
+    assert decrypt_text(collection, "escaped") == "pa${ss}word"
+    assert asyncio.run(decrypt_text_async(ResolvingProtectedCacheCollection(ring).add(source, templates=True), "escaped")) == "pa${ss}word"
+    assert decrypt_text(collection, "mixed") == "pa${ss}worddb"
+    assert source.decrypt_count("ss") == 0
+
+
+def test_escaped_item_in_a_plain_source_reads_verbatim(ring: KeyRing) -> None:
+    source = PlainSource(escaped="pa$${ss}word")
+    collection = ResolvingProtectedCacheCollection(ring).add(source)
+
+    assert decrypt_text(collection, "escaped") == "pa$${ss}word"
+
+
+def test_token_without_an_escape_answers_a_value_without_items_as_it_is(ring: KeyRing) -> None:
+    # With no escape sequence, "$$" and "$${" are ordinary text.
+    source = PlainSource(text="pa$${word", other="pa$${{host}}", host="db")
+    collection = ResolvingProtectedCacheCollection(ring, token=ConfigurationItemTokenBase("{{", "}}")).add(source, templates=True)
+
+    assert decrypt_text(collection, "text") == "pa$${word"
+    assert decrypt_text(collection, "other") == "pa$$db"
+
+
 def test_custom_token_marks_items(ring: KeyRing) -> None:
     source = PlainSource(conn="Host={{host}};Literal=${host}", host="db")
     collection = ResolvingProtectedCacheCollection(ring, token=ConfigurationItemTokenBase("{{", "}}")).add(source, templates=True)

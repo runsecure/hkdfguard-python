@@ -50,7 +50,9 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
     whose value is itself a template inserts that template's text unresolved. A value that is a
     template but names a value no source or provider has raises :class:`ConfigurationKeyError` on
     lookup, rather than reporting the name missing. One that resolves to nothing is reported
-    missing, as an empty value can't be cached.
+    missing, as an empty value can't be cached. In a template source an escaped item always reads
+    as literal text - with the default token, ``pa$${ss}word`` reads as ``pa${ss}word`` - whether
+    or not the value holds other items; a plain source's value keeps its ``$$``.
 
     **Resolved values are kept until invalidated.** When a value a template uses changes - a
     ``ProtectedCache.add_or_update``, a rotated remote secret - call :meth:`invalidate` for the
@@ -296,18 +298,28 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
 
     def _read_template(self, source: ProtectedReadOnlyCache, name: str, max_length: int) -> tuple[bytearray | None, ConfigurationItemReader | None]:
         """Reads ``name``'s value from ``source``, returning it, exactly sized, with a reader that
-        has read its items - or ``None``, the value already zeroed, when it holds none."""
+        has read its items - or ``None``, the value already zeroed, when it holds none and no escaped
+        item. A value whose only items are escaped (``$${name}``) is still returned, so the resolver
+        turns each into its literal text (``${name}``) as it would beside other items."""
         value = bytearray(max_length)
         try:
             length = source.decrypt(name, value)
             reader = ConfigurationItemReader(self._token)
             with memoryview(value) as view:
-                if not reader.read_keys(view[:length]):
+                if not reader.read_keys(view[:length]) and not self._holds_escaped_item(value, length):
                     return None, None
                 template = bytearray(view[:length])
             return template, reader
         finally:
             ArrayUtility.zero_memory(value)
+
+    def _holds_escaped_item(self, value: bytearray, length: int) -> bool:
+        """Whether ``value[:length]`` holds the token's escape sequence directly before its start
+        sequence; never, for a token without an escape sequence. Searched in place, with no copy."""
+        escape = self._token.escape_sequence
+        if escape is None:
+            return False
+        return value.find((escape + self._token.start_sequence).encode("utf-8"), 0, length) >= 0
 
     def _remember(self, name: str, source: ProtectedReadOnlyCache, generation: int) -> _Location:
         with self._gate:

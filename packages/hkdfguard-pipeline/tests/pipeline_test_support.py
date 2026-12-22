@@ -235,6 +235,21 @@ class SecretPipelineWriterContract:
         assert self.decrypt((self.folder / "item").read_text(), "item") == "new"
         assert (self.folder / "unrelated").read_text() == "untouched"
 
+    def test_through_the_interface_without_replace_existing_a_file_already_there_is_refused(self) -> None:
+        self.folder.mkdir()
+        (self.folder / "ITEM").write_text("theirs")
+        self.set_text("item", "mine")
+        self.set_text("other", "mine too")
+        writer: abstractions.SecretPipelineWriter
+        with self.create_writer("item", "other") as writer:
+            writer.pull_secrets()
+
+            with pytest.raises(FileExistsError):
+                writer.write_protected_secret_files(self.folder, replace_existing=False)
+
+        assert [path.name for path in self.folder.iterdir()] == ["ITEM"]
+        assert (self.folder / "ITEM").read_text() == "theirs"
+
     def test_write_protected_secret_files_before_a_pull_or_without_a_folder_raises(self) -> None:
         with self.create_writer("item") as writer:
             with pytest.raises(RuntimeError):
