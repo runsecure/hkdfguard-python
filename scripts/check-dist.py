@@ -17,7 +17,10 @@ Refuses to pass unless, for hkdfguard and the twenty-two hkdfguard-* distributio
   distribution's subpackage; no wheel installs a top-level ``hkdfguard/__init__.py`` (it would turn
   the shared namespace into a regular package and break every sibling), and no two wheels install
   the same file.
-* the hkdfguard metapackage depends on every component and installs no files of its own.
+* the hkdfguard metapackage depends on every component and installs no files of its own;
+* every sdist holds only its ``pyproject.toml``, ``README.md`` and ``LICENSE``, the ``PKG-INFO`` and
+  ``.gitignore`` the backend adds, and - for a component - its own subpackage under ``src/``: no
+  tests, which can't run from an sdist, and no test data, certificates and keys among it.
 
 Standard library only, so it runs before anything is installed.
 """
@@ -177,11 +180,23 @@ def check_wheel(path: Path, version: str, installed: dict[str, list[str]], probl
             problems.append(f"{path.name}: installs hkdfguard/__init__.py, which breaks the shared namespace package.")
 
 
-def check_sdist(path: Path, problems: list[str]) -> None:
+SDIST_FILES = frozenset({"PKG-INFO", "pyproject.toml", "README.md", "LICENSE", ".gitignore"})
+SDIST_REQUIRED = frozenset({"PKG-INFO", "pyproject.toml", "README.md", "LICENSE"})
+
+
+def check_sdist(path: Path, name: str, problems: list[str]) -> None:
     with tarfile.open(path) as sdist:
-        members = [m.name for m in sdist.getmembers()]
-    if not any(m.endswith("/LICENSE") for m in members):
-        problems.append(f"{path.name}: the licence text is not in the sdist.")
+        files = [m.name for m in sdist.getmembers() if not m.isdir()]
+    shipped = {member.partition("/")[2] for member in files}
+    problems.extend(f"{path.name}: {'the licence text' if missing == 'LICENSE' else missing} is not in the sdist."
+                    for missing in sorted(SDIST_REQUIRED - shipped))
+    for member in sorted(shipped - SDIST_FILES):
+        if name in SUBPACKAGES and member.startswith("src/"):
+            if (problem := check_installs_only_its_subpackage(path.name, name, member.removeprefix("src/"))) is not None:
+                problems.append(problem.replace(f"installs {member.removeprefix('src/')}", f"ships {member}", 1))
+            continue
+        allowed = "its own subpackage under src/, " if name in SUBPACKAGES else ""
+        problems.append(f"{path.name}: ships {member}; an sdist holds only {allowed}pyproject.toml, README.md and LICENSE.")
 
 
 def main() -> int:
@@ -199,8 +214,8 @@ def main() -> int:
         check_wheel(path, version, installed, problems)
     problems.extend(f"{member}: installed by more than one wheel ({', '.join(owners)})."
                     for member, owners in sorted(installed.items()) if len(owners) > 1)
-    for _, path in sorted(sdists.values(), key=lambda entry: entry[1].name):
-        check_sdist(path, problems)
+    for name, (_, path) in sorted(sdists.items(), key=lambda entry: entry[1][1].name):
+        check_sdist(path, name, problems)
 
     if problems:
         print(f"{len(problems)} problem(s) in {arguments.directory}:", file=sys.stderr)

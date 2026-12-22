@@ -41,8 +41,10 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 bypass-selection = true
 
+# Exact paths: an include pattern matches at any depth, and took every package's pyproject.toml,
+# README.md and LICENSE into the metapackage's sdist too.
 [tool.hatch.build.targets.sdist]
-include = ["pyproject.toml", "README.md", "LICENSE"]
+only-include = ["pyproject.toml", "README.md", "LICENSE"]
 
 [dependency-groups]
 dev = [

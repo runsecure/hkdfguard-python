@@ -30,6 +30,11 @@ build-backend = "hatchling.build"
 only-include = ["src/hkdfguard/cache/awssecretsmanager"]
 sources = ["src"]
 
+# The sdist is the source and what building it needs: no tests, which can't run from it (they share
+# helpers with other packages' tests), and no test data (certificates and keys among it).
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "pyproject.toml", "README.md", "LICENSE"]
+
 [tool.hatch.build]
 # Editable installs put src/ (the namespace root) on the path, not src/hkdfguard.
 dev-mode-dirs = ["src"]

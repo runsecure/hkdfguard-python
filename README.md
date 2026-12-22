@@ -711,7 +711,8 @@ in which any sibling dependency is not pinned to the build's version. Running it
 Verify a downloaded file with `gh attestation verify <file> --repo runsecure/hkdfguard-python`.
 
 `python scripts/check-dist.py dist --tag v1.0.0` runs the same checks locally after the `uv build` above: one wheel and
-sdist per distribution, one version, exact sibling pins, and each wheel installing only its own subpackage.
+sdist per distribution, one version, exact sibling pins, each wheel installing only its own subpackage, and each
+sdist holding only its own source, `pyproject.toml`, `README.md` and `LICENSE` - no tests or test data.
 
 The build backend, hatchling, and everything it installs are pinned by version and hash in
 `build-constraints.txt`; CI and the release build with `--build-constraints build-constraints.txt

@@ -50,6 +50,10 @@ metapackage, or any one component, now upgrades every sibling it needs, where be
 `pip install -U hkdfguard` left installed siblings at their old versions. Mixing components from
 different releases is refused by the installer; upgrade them together.
 
+The sdists now hold only each package's source, `pyproject.toml`, `README.md` and `LICENSE`. Tests,
+which couldn't run from an sdist, and their test data (certificates and keys among it) are no longer
+shipped, and the metapackage's sdist no longer carries every component's metadata files.
+
 DEKs from a store's pipeline are delivered to the host and wrapped there. See
 [Deliver a DEK from a pipeline to a host](how-to/deliver-a-dek.md). For certificate passwords,
 see [Protect a certificate's password](how-to/protect-a-certificate-password.md).
