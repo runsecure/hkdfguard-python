@@ -612,7 +612,7 @@ wheels = [
 
 [[package]]
 name = "hkdfguard"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "." }
 dependencies = [
     { name = "hkdfguard-abstractions" },
@@ -689,7 +689,7 @@ dist = [{ name = "twine", specifier = ">=7.0.0" }]
 
 [[package]]
 name = "hkdfguard-abstractions"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-abstractions" }
 dependencies = [
     { name = "hkdfguard-diagnostics" },
@@ -700,7 +700,7 @@ requires-dist = [{ name = "hkdfguard-diagnostics", editable = "packages/hkdfguar
 
 [[package]]
 name = "hkdfguard-cache"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-cache" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
@@ -717,7 +717,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-cache-awssecretsmanager"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-cache-awssecretsmanager" }
 dependencies = [
     { name = "botocore" },
@@ -736,7 +736,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-cache-azurekeyvault"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-cache-azurekeyvault" }
 dependencies = [
     { name = "azure-keyvault-secrets" },
@@ -755,7 +755,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-cache-googlesecretmanager"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-cache-googlesecretmanager" }
 dependencies = [
     { name = "google-cloud-secret-manager" },
@@ -774,7 +774,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-cache-hashicorpvault"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-cache-hashicorpvault" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
@@ -793,7 +793,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-cache-jsonsecretsfile"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-cache-jsonsecretsfile" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
@@ -812,7 +812,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-cryptoprovider-managed"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-cryptoprovider-managed" }
 dependencies = [
     { name = "cryptography" },
@@ -827,7 +827,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-dataencryptionkey"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-dataencryptionkey" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
@@ -838,7 +838,7 @@ requires-dist = [{ name = "hkdfguard-abstractions", editable = "packages/hkdfgua
 
 [[package]]
 name = "hkdfguard-diagnostics"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-diagnostics" }
 dependencies = [
     { name = "opentelemetry-api" },
@@ -849,7 +849,7 @@ requires-dist = [{ name = "opentelemetry-api", specifier = ">=1.45.1" }]
 
 [[package]]
 name = "hkdfguard-integration-configurationresolver"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-integration-configurationresolver" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
@@ -864,7 +864,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-integration-hashicorpvault"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-integration-hashicorpvault" }
 dependencies = [
     { name = "cryptography" },
@@ -879,7 +879,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-native"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-native" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
@@ -898,7 +898,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-native-interop"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-native-interop" }
 dependencies = [
     { name = "cryptography" },
@@ -913,7 +913,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-options"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-options" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
@@ -928,7 +928,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-options-certificate"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-options-certificate" }
 dependencies = [
     { name = "cryptography" },
@@ -945,7 +945,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-pipeline"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-pipeline" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
@@ -960,7 +960,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-pipeline-awssecretsmanager"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-pipeline-awssecretsmanager" }
 dependencies = [
     { name = "botocore" },
@@ -979,7 +979,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-pipeline-azurekeyvault"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-pipeline-azurekeyvault" }
 dependencies = [
     { name = "azure-keyvault-secrets" },
@@ -998,7 +998,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-pipeline-googlesecretmanager"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-pipeline-googlesecretmanager" }
 dependencies = [
     { name = "google-cloud-secret-manager" },
@@ -1017,7 +1017,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-pipeline-hashicorpvault"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-pipeline-hashicorpvault" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
@@ -1036,7 +1036,7 @@ requires-dist = [
 
 [[package]]
 name = "hkdfguard-securefile"
-version = "0.9.2"
+version = "0.9.4"
 source = { editable = "packages/hkdfguard-securefile" }
 dependencies = [
     { name = "hkdfguard-abstractions" },

@@ -37,8 +37,8 @@ _OID_FRIENDLY_NAME: Final = bytes.fromhex("2a864886f70d010914")  # 1.2.840.11354
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class VaultTlsOptions:
-    """Which certificates a Vault client - or the HashiCorp Vault transit key wrapper or secret cache
-    - trusts Vault's to be signed by, and which it presents for the cert auth method or a Vault
+    """Which certificates a Vault client - or the HashiCorp Vault secret cache or pipeline writer -
+    trusts Vault's to be signed by, and which it presents for the cert auth method or a Vault
     requiring mutual TLS: the Python counterpart of the .NET and Java ``VaultTlsOptions``. All unset,
     the system's trust store decides. Immutable; files are read by :meth:`create_ssl_context`, when
     the integration is created.

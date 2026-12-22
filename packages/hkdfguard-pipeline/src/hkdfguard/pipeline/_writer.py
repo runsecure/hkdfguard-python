@@ -94,8 +94,8 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
     the protector encrypts text. A JSON object's keys are read in place by
     :meth:`SecretJsonBody.capture_json_keys <hkdfguard.cache.SecretJsonBody.capture_json_keys>`, each
     value unescaped into a bytearray of its own that is zeroed once encrypted. The protector is the
-    caller's and is never closed, so its key can be handed to the wrap process once the files are
-    written. An instance isn't thread-safe.
+    caller's and is never closed, so its DEK can be delivered to the host (``hkdfguard wrap``) once
+    the files are written. An instance isn't thread-safe.
     """
 
     KEY_SEPARATOR: ClassVar[str] = _KEY_SEPARATOR

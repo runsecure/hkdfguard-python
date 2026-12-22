@@ -98,8 +98,8 @@ there is nothing to refuse, and `tls` or `ssl_context` covers what a supplied cl
 The token providers, `VaultTlsOptions`, `VaultRequestError` and the options' base,
 `VaultConnectionOptions`, are
 [hkdfguard-integration-hashicorpvault](https://pypi.org/project/hkdfguard-integration-hashicorpvault/)'s,
-which makes and reads each request the same way for this cache, the Vault transit key wrapper and
-the Vault client.
+which makes and reads each request the same way for this cache, the pipeline writer and the Vault
+client.
 
 Requires Python 3.12 or later. See the
 [repository README](https://github.com/runsecure/hkdfguard-python#readme) for the full package list,

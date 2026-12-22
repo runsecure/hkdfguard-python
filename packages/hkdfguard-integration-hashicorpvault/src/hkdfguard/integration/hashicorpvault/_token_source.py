@@ -19,9 +19,9 @@ MAX_TOKEN_LENGTH: Final = 2048
 
 
 class VaultTokenSource(ABC):
-    """Supplies the Vault token every transit request is made with. Getting that token - logging in
-    with AppRole, Kubernetes or a certificate, renewing it, replacing it before it expires - is the
-    source's job, not the wrapper's, so any auth method can sit behind it.
+    """Supplies the Vault token every request is made with. Getting that token - logging in with
+    AppRole, Kubernetes or a certificate, renewing it, replacing it before it expires - is the
+    source's job, not the cache's or the writer's, so any auth method can sit behind it.
     :class:`StaticVaultTokenSource` is a token you already hold.
 
     The token is copied into a bytearray the wrapper owns and zeroes once the request has been sent,

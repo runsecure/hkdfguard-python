@@ -1,0 +1,139 @@
+# Release notes
+
+## 0.9.4 (pre-release)
+
+The native HkdfGuard libraries now do the encryption and decryption. On a host, every data
+encryption key (DEK) stays inside the native library, in protected memory: Python hands the
+library a service name and a key file's path, never reads the key file, and never holds the DEK.
+Every DEK, from any pipeline, reaches the host through the `hkdfguard` tool, and certificate
+passwords on Linux come from `hkdfguard protect`. Each key uses AES-256-GCM or ChaCha20-Poly1305.
+
+This release matches hkdfguard-dotnet 0.9.4: values written by either decrypt with the other, and
+a pipeline in one language can deliver a DEK to a host running the other.
+
+### Host requirements
+
+- **The native library 0.9.4 or later** on every host: Linux, macOS and Windows. The loaders
+  refuse anything older on Windows and macOS. On Linux, an older library lacks the functions this
+  release calls, so it fails with `PlatformNotSupportedError`.
+- **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file
+  or protected-secret file written by an earlier build fails with `InvalidKeyFileError` (status
+  -35, "must be wrapped again"). Deliver the DEK to `hkdfguard wrap` again, or redeploy.
+- **Key files beneath a key file root.** The library opens a key file or protected-secret file
+  only beneath a folder its policy allows. On Linux the defaults are `/etc/hkdfguard/keys` and
+  `/var/lib/hkdfguard/keys` (`[key_files] roots`); on macOS `/Library/Application Support/HkdfGuard/keys`
+  (`KeyFileRoots`); on Windows `%SystemDrive%\HkdfGuardKeys` (`KeyRootPaths`). Any other path fails
+  with `PermissionError` (status -40, `FileOutsideRoots`). Give each service its own folder there,
+  such as `/etc/hkdfguard/keys/com.company.orders/`, or add its folder to the policy. Setting the
+  roots replaces the defaults.
+
+### Packages
+
+| 0.9.2 | 0.9.4 | |
+|---|---|---|
+| `hkdfguard-keywrapping-v1` | **`hkdfguard-native-interop`** (`hkdfguard.native.interop`) | Loads the native library, with its load protections, and binds its C API: `HkdfGuardNative`, `NativeCapabilities`, `NativeStatus` |
+| (new) | **`hkdfguard-native`** (`hkdfguard.native`) | `NativeCryptoProviderFactory` (key files and native ephemeral keys) and `NativeSecretSource` |
+| `hkdfguard-cryptoprovider-aesgcm256` | **`hkdfguard-cryptoprovider-managed`** (`hkdfguard.cryptoprovider.managed`) | In-memory keys: `InMemoryCryptoProvider` and `ManagedCryptoProviderFactory` for managed ephemeral keys, and the pipeline's `PipelineDataProtector` |
+| `hkdfguard-keywrapping-awskms`, `-azurekeyvault`, `-googlekms`, `-hashicorpvault` | removed | A DEK reaches a host only through `hkdfguard wrap` |
+
+The `hkdfguard` metapackage now installs twenty-two distributions. The removed and renamed
+distributions stay on PyPI at 0.9.2 and get no further releases; uninstall them when upgrading.
+
+DEKs from a store's pipeline are delivered to the host and wrapped there. See
+[Deliver a DEK from a pipeline to a host](how-to/deliver-a-dek.md). For certificate passwords,
+see [Protect a certificate's password](how-to/protect-a-certificate-password.md).
+
+### Building a ring
+
+```python
+from hkdfguard.dataencryptionkey import KeyRingBuilder
+from hkdfguard.native import NativeCryptoProviderFactory
+
+with (KeyRingBuilder()
+        .with_service_name("com.company.orders")
+        .with_crypto_provider_factory(NativeCryptoProviderFactory())
+        .with_key_file(1, "/etc/hkdfguard/keys/com.company.orders/v1.key")  # AES-256-GCM by default
+        .with_ephemeral_key(2)
+        .build()) as ring:
+    ...
+```
+
+- `with_algorithm(AeadAlgorithm)` sets the ring's default algorithm, which is `AES_256_GCM` if not
+  set. `with_key_file` and `with_ephemeral_key` can each name their own algorithm.
+  `with_ephemeral_key_storage(EphemeralKeyStorage)` chooses managed or native ephemeral keys.
+  `HkdfGuardOptions` has the same settings (`algorithm`, `ephemeral_key_storage`, and `algorithm`
+  on each `key_files` entry).
+- `with_service_name` is required whenever the ring has a key file or a native ephemeral key.
+- `build()` opens each key file in the native library straight away. A missing, untrusted or
+  unusable key file fails the build, not the first `encrypt`. It also refuses the same key file
+  (by full path) at two versions, and the same key file under two algorithms in one process.
+- **Removed:** `with_key_wrapper`, `with_key_refresh_interval`, `with_max_refresh_failures`,
+  `with_fail_open_on_refresh_failure` and `with_key_file_max_age_days`, with the matching
+  `HkdfGuardOptions` settings (`key_refresh_interval`, `max_refresh_failures`,
+  `fail_open_on_refresh_failure`, `key_file_max_age_days`), which are now refused as unknown.
+  `KeyWrapper`, `WrappedKeyLimits`, `RefreshFailurePolicy`, `AesGcmCryptoProvider` and
+  `TrustedKeyFile` are gone.
+
+### Set in the native policy, not in Python
+
+- **Refresh and fail-open.** The library refreshes each key's session itself, under the
+  `[session]` table: `refresh_seconds` (60 by default), `max_refresh_failures` (3),
+  `allow_fail_open` and `idle_seconds` (900). While a key is suspended, every `encrypt` and
+  `decrypt` raises `CryptographicError`, which says to see the native audit log.
+- **Key age.** The `[payloads]` limits measure the DEK's own authenticated creation time:
+
+  ```toml
+  [payloads]
+  encrypt_max_age_seconds = 31536000   # stop encrypting with a DEK after a year
+  ```
+
+  Past it, `encrypt` raises `EncryptionLimitReachedError`, and values still decrypt.
+  `max_age_seconds` stops decryption too. Neither limit is set by default. When a limit is
+  reached, the library writes audit event 2014.
+- **Sessions.** A process may hold the policy's `max_sessions` key file sessions (8 by default)
+  and `max_wrapped_sessions` native ephemeral keys (16 by default).
+
+### Values
+
+The stored format is unchanged: `enc::v<n>::<base64>`. Inside Python, a ciphertext is held as its
+value: the base64 of `nonce ‖ ciphertext ‖ tag` as ASCII bytes, exactly the text after
+`enc::v<n>::`. `CryptoProvider` and `DataEncryptionKey` take and return values, so a host does no
+base64 work of its own. `DefaultFormatProvider.parse` refuses base64 that isn't canonical (missing
+padding, or non-zero unused bits) with `EncryptedFormatError`, as the native library does.
+
+### Features
+
+- **ChaCha20-Poly1305** alongside AES-256-GCM, chosen per key: native keys, managed keys and the
+  pipeline. A ChaCha20-Poly1305 value from the pipeline decrypts on the host.
+- **Native ephemeral keys** (`EphemeralKeyStorage.NATIVE`): the library generates and wraps the
+  DEK, and the ring holds only the wrapped payload.
+- **Early rotation.** When the current ephemeral key can no longer encrypt, the ring rotates at
+  once on a worker thread, at most once a minute, instead of waiting for its schedule
+  (`HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_STARTED`).
+- **`PipelineDataProtector(format_provider, key_version, algorithm)`** replaces
+  `AesGcmPipelineDataProtector`. It generates its own DEK, and no public API accepts one, so no DEK
+  is ever shared by two pipeline runs. `write_dek` and `write_dek_async` feed `hkdfguard wrap
+  --dek-stdin` on the host, or `hkdfguard seal-dek --dek-stdin` for signed delivery; the host's
+  `hkdfguard wrap --dek-envelope-file` accepts an envelope only from a signer its policy pins.
+  They hand over the DEK itself, never the ChaCha20-Poly1305 subkey.
+- **`NativeSecretSource`** for certificate passwords, on Linux only (macOS and Windows keep the
+  certificate in the keychain or certificate store, which needs no password). Secret names are
+  1-64 lowercase `[a-z0-9._-]`.
+- **`HkdfGuardNative.capabilities()`**, which reports what the installed library supports.
+- **Native key logging** through the factory's logger: key access suspended (event 15) and resumed
+  (16), encryption limit reached (17), past `encrypt_max_age_seconds` (18) and past
+  `max_age_seconds` (19). Events 3-5 and 11-12, logged by the removed refresh loop and key-file
+  age check, are not reused.
+
+### Pipeline names and template escapes
+
+- **Secret names that can't collide.** A pipeline writer refuses, when it is made, a secret name
+  that holds `__`, has `_` beside a `/` or `#`, has an empty part, or has `/` or `#` in its key, and
+  any two names whose file names differ only in case: each would share a file with another name.
+- **`write_protected_secret_files(folder, replace_existing=False)`** writes nothing if any of its
+  files is already in the folder, in any case, so separate runs can't replace each other's files.
+  Each file is still written to a temporary file and renamed over it; the temporary file now has a
+  short random name, so a secret name near 255 characters writes.
+- **Template escapes.** `ResolvingProtectedCacheCollection` resolves a template source's value
+  when it holds the escape `$${`, not only when it holds a `${...}` item, so an escaped `${` is
+  unescaped there too.

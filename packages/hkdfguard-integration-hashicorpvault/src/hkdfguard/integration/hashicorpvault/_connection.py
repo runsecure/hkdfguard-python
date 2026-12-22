@@ -32,7 +32,7 @@ _PATH_SEGMENT: Final = re.compile(r"[A-Za-z0-9._-]+")
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VaultConnectionOptions:
     """What every Vault integration's options hold - the mount and namespace it calls, and how it
-    connects - and their limits: the base of the transit key wrapper's and the secret cache's options,
+    connects - and their limits: the base of the secret cache's and the pipeline writer's options,
     which add their own. Immutable; change some values with :func:`dataclasses.replace`. The values
     are checked by :func:`check_connection_options`, which the integration's constructor calls, not
     here."""
@@ -47,7 +47,7 @@ class VaultConnectionOptions:
     """The longest wait between retries, before the random 0-100 ms each adds."""
 
     mount_path: str
-    """Where the secrets engine is mounted, e.g. ``"transit/team-a"``; each integration's options
+    """Where the secrets engine is mounted, e.g. ``"secret/team-a"``; each integration's options
     default it to their engine's usual mount."""
 
     namespace: str | None = None

@@ -700,7 +700,7 @@ def test_pipeline_write_dek_async_writes_and_drains_from_a_buffer_it_zeroes(algo
 
 def test_pipeline_write_dek_reaches_a_real_process_from_popen_and_from_asyncio(tmp_path: Path) -> None:
     key = os.urandom(32)
-    # Copies its standard input to a file, as the wrap tool's --dek-stdin reads it.
+    # Copies its standard input to a file, as hkdfguard wrap --dek-stdin reads it.
     copy = ["-I", "-c", "import shutil, sys; shutil.copyfileobj(sys.stdin.buffer, open(sys.argv[1], 'wb'))"]
     with pipeline(dek=bytearray(key)) as protector:
         with subprocess.Popen([sys.executable, *copy, str(tmp_path / "popen.dek")], stdin=subprocess.PIPE, bufsize=0) as process:

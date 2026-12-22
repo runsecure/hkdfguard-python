@@ -1,7 +1,7 @@
 # The workspace root is also a metapackage for installing all twenty-two distributions.
 [project]
 name = "hkdfguard"
-version = "0.9.2"
+version = "0.9.4"
 description = "Install all HkdfGuard components for Python."
 license = "MPL-2.0"
 readme = "README.md"

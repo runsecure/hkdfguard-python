@@ -12,6 +12,13 @@ and the Windows file checks, use `ctypes`; the secret stores are reached through
 Secrets Manager), `azure-keyvault-secrets` (Azure Key Vault), `google-cloud-secret-manager` (Google
 Cloud Secret Manager) and the standard library's `http.client` (HashiCorp Vault).
 
+On a host, the native HkdfGuard library (0.9.4 or later) holds every key file's DEK in its own
+protected memory: Python hands it the path and never reads the key file or sees the DEK. A
+deployment pipeline encrypts the secrets under a DEK of its own and delivers that DEK to the host's
+`hkdfguard` tool, which wraps it into a key file - see
+[Deliver a DEK from a pipeline to a host](docs/how-to/deliver-a-dek.md). What changed in 0.9.4, and
+what a host needs, is in the [release notes](docs/release-notes.md).
+
 ## Packages
 
 Install individual distributions to use only the components you need; their required dependencies
@@ -85,7 +92,7 @@ from hkdfguard.native import NativeCryptoProviderFactory
 with (KeyRingBuilder()
         .with_service_name("com.example.orders")
         .with_crypto_provider_factory(NativeCryptoProviderFactory())
-        .with_key_file(3, "/var/lib/hkdfguard/keys/orders/v3.key", AeadAlgorithm.CHACHA20_POLY1305)
+        .with_key_file(3, "/etc/hkdfguard/keys/com.example.orders/v3.key", AeadAlgorithm.CHACHA20_POLY1305)
         .with_ephemeral_key_storage(EphemeralKeyStorage.NATIVE)
         .with_ephemeral_key(100)
         .build()) as ring:
@@ -456,7 +463,9 @@ reader into buffers that are wiped, re-encrypted under a throwaway password, and
 through a private temporary file; RC2/RC4 files are refused. The
 [package README](packages/hkdfguard-options-certificate/README.md) lists the differences from .NET, and
 [Open a certificate from a store, a provider or a file](docs/how-to/use-certificate-options.md) sets
-up each source and its opt-in tests.
+up each source and its opt-in tests;
+[Protect a certificate's password](docs/how-to/protect-a-certificate-password.md) keeps a file's
+password with `hkdfguard protect` on Linux.
 
 ## Caching secrets from a secret store
 
@@ -554,7 +563,7 @@ The archive is PAX, which GNU tar and bsdtar (macOS, Windows' `tar.exe`) both re
 per secret in file-name order, mode 0644, owned by whoever unpacks it with `--no-same-owner`. The
 JSON is laid out byte for byte as .NET's `WriteJsonSecrets` writes it (two-space indent, the
 platform's line ending, file-name order, no escaping of `+`), so either port's file is the other's.
-The key goes to the wrap tool the same way, from a `bytearray` zeroed once written - never a `str`:
+The DEK goes to `hkdfguard wrap` or `seal-dek` the same way, from a `bytearray` zeroed once written - never a `str`:
 `write_dek(popen.stdin)` or `await write_dek_async(process.stdin)`. Open a `Popen` pipe with
 `bufsize=0`, so the key isn't copied into a buffer of Popen's own; an asyncio transport copies what
 it is given until it is sent, which this library can't zero.
@@ -577,7 +586,10 @@ the caches, each value is taken out of the store's response before the SDK can p
 | HashiCorp Vault | `hkdfguard-pipeline-hashicorpvault` | GET on the KV path (version 1 or 2), with the token from a `VaultTokenSource` |
 
 `hkdfguard-pipeline`'s README shows how to add another store; each store's README covers its
-names, options and errors.
+names, options and errors. [Deliver a DEK from a pipeline to a host](docs/how-to/deliver-a-dek.md)
+walks through a whole run: the key file's folder beneath a key file root, the naming rules, signed
+delivery with `hkdfguard seal-dek` (recommended) or plaintext delivery to `hkdfguard wrap`, the
+`key_files` entry the pipeline emits, and reading the values on the host.
 
 ## Resolving configuration templates from the caches
 
@@ -645,6 +657,10 @@ Create a GitHub environment named `pypi` and configure its protection rules as n
 twenty-three projects (including `hkdfguard`), configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
 (or a pending publisher for a new project) with owner `runsecure`, repository `hkdfguard-python`,
 workflow `release.yml`, and environment `pypi`. Every project must authorize this publisher.
+0.9.4 adds three projects that need a pending publisher before its first release:
+`hkdfguard-native-interop`, `hkdfguard-native` and `hkdfguard-cryptoprovider-managed`. The projects
+0.9.4 removed (`hkdfguard-keywrapping-v1`, the four `hkdfguard-keywrapping-*` KMS wrappers and
+`hkdfguard-cryptoprovider-aesgcm256`) stay at 0.9.2 and get no further releases.
 
 PyPI uploads are not atomic: if publishing fails, the GitHub Release and some PyPI files may already
 exist. Inspect the PyPI projects and workflow logs before recovering; existing files cannot be

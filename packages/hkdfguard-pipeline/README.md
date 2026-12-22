@@ -72,7 +72,7 @@ caches:
   `write_json_secrets_to_stream` as the JSON (for `... tee /etc/app/secrets.json`), to a binary
   file-like object such as `Popen.stdin`; or `write_protected_secret_files_async` and
   `write_json_secrets_async` to an asyncio stream such as `asyncio.create_subprocess_exec(...).stdin`,
-  drained rather than flushed. The protector's key goes to the wrap tool the same way, with
+  drained rather than flushed. The protector's DEK goes to `hkdfguard wrap` or `seal-dek` the same way, with
   `PipelineDataProtector.write_dek` or `write_dek_async`.
 
 **A secret never becomes a `str`.** A store's writer takes the value out of the raw response with

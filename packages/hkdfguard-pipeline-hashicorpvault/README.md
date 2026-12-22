@@ -52,7 +52,7 @@ only reads.
   without an answer raises its `OSError`. A response that isn't Vault's JSON raises
   `InvalidSecretDataError`. Nothing is kept from a failed pull.
 - **The token** comes from a `VaultTokenSource` - `StaticVaultTokenSource` for one you hold - as the
-  transit key wrapper's does: in plaintext, since a pipeline has no key ring to protect it with. It
+  runtime cache's does: in plaintext, since a pipeline has no key ring to protect it with. It
   is asked for once per secret, copied into a bytearray, and zeroed once that secret's requests have
   been sent; a source's failure propagates unretried, and one that supplies no token, or one that
   isn't printable ASCII without spaces, fails the pull with `RuntimeError` before any request.
@@ -87,8 +87,8 @@ reading Vault; what it pulled can still be written.
 The token sources, `VaultTlsOptions`, `VaultRequestError` and the options' base,
 `VaultConnectionOptions`, are
 [hkdfguard-integration-hashicorpvault](https://pypi.org/project/hkdfguard-integration-hashicorpvault/)'s,
-which makes and reads each request the same way for this writer, the runtime cache, the transit key
-wrapper and the Vault client.
+which makes and reads each request the same way for this writer, the runtime cache and the Vault
+client.
 
 Requires Python 3.12 or later. See the
 [repository README](https://github.com/runsecure/hkdfguard-python#readme) for the full package list,

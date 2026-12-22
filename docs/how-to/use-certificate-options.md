@@ -117,6 +117,7 @@ The secret name is bound into the password's wrapping key exactly as given to `-
 1-64 lowercase ASCII letters, digits, `.`, `_` and `-`: rename a `PasswordSecretName` with uppercase
 letters. The file must lie beneath one of the native policy's key file roots, as a key file must.
 Any other `ProtectedReadOnlyCache` works too - a file in a `FilePerSecretCache` folder named
-`tls-pfx-password`, say. A PEM key must be encrypted PKCS#8
+`tls-pfx-password`, say. [Protect a certificate's password](protect-a-certificate-password.md)
+covers `hkdfguard protect` and what can go wrong. A PEM key must be encrypted PKCS#8
 (`openssl pkcs8 -topk8 -v2 aes-256-cbc`); re-export a legacy RC2/RC4 PKCS#12 with
 `openssl pkcs12 -export` (without `-legacy`).

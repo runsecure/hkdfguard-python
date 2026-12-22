@@ -64,7 +64,7 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
     raises :class:`~hkdfguard.cache.InvalidSecretDataError`.
 
     The token comes from a :class:`~hkdfguard.integration.hashicorpvault.VaultTokenSource`, as the
-    transit key wrapper's does - in plaintext, since a pipeline has no key ring to protect it with -
+    runtime cache's does - in plaintext, since a pipeline has no key ring to protect it with -
     copied into a bytearray for each secret's read and zeroed once its requests have been sent (a
     source's failure isn't retried; one that supplies no token, or one that isn't a token, fails the
     pull with ``RuntimeError`` without a request). ``http.client`` copies each header into ``bytes``

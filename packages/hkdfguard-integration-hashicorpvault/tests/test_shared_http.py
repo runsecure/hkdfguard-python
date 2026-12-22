@@ -1,4 +1,4 @@
-"""The helpers the transit key wrapper and the secret cache share to make a request."""
+"""The helpers the secret cache and the pipeline writer share to make a request."""
 
 from __future__ import annotations
 

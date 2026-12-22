@@ -1,4 +1,4 @@
-"""What the transit key wrapper, the secret cache and the client share to send a request and read
+"""What the secret cache, the pipeline writer and the client share to send a request and read
 Vault's answer: one attempt, its body read within the deadline, a refusal's errors, abandoning a
 cancelled call, the token provider waited for, the address and the options."""
 

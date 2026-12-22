@@ -1,7 +1,7 @@
 [project]
 name = "hkdfguard-cryptoprovider-managed"
-version = "0.9.2"
-description = "AES-256-GCM crypto provider with background key refresh and a fail-closed refresh-failure policy."
+version = "0.9.4"
+description = "In-memory AES-256-GCM and ChaCha20-Poly1305 crypto providers for ephemeral keys and the pipeline, with a per-key encryption budget."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"

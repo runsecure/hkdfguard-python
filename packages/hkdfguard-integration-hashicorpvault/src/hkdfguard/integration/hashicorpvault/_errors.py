@@ -15,13 +15,12 @@ Vault's JSON."""
 
 
 class VaultRequestError(Exception):
-    """Vault answered a request with a status it doesn't treat as success: 400 for a transit
-    ciphertext that doesn't authenticate or a key that doesn't exist, 403 for a token that is invalid
+    """Vault answered a request with a status it doesn't treat as success: 400 for a malformed
+    request, 403 for a token that is invalid
     or not allowed the path, a KV 404 naming an error (no such mount), 503 while Vault is sealed, a
     redirect, and so on - the counterpart of Java's VaultRequestException and .NET's
-    HttpRequestException. A cache raises it as is; a key wrapper raises it as the ``__cause__`` of its
-    :class:`~hkdfguard.abstractions.CryptographicError`. Its message holds the status and the errors
-    Vault listed, never the token, a secret or a DEK."""
+    HttpRequestException. The secret cache, the pipeline writer and the client raise it as is. Its
+    message holds the status and the errors Vault listed, never the token or a secret."""
 
     def __init__(self, message: str, status_code: int) -> None:
         super().__init__(message)

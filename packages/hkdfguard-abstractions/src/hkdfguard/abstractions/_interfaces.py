@@ -299,21 +299,24 @@ class PipelineDataProtector(_Closable):
 
     @abstractmethod
     def get_key_as_base64(self) -> memoryview:
-        """The key, base64-encoded as ASCII, for handing to the native platform's wrap process: a
-        read-only view of a buffer the protector zeroes on close. Pass it on standard input
-        (``--dek-stdin``), never as a command-line argument or environment variable."""
+        """The DEK, base64-encoded as ASCII, for handing to the ``hkdfguard`` tool - ``wrap`` on the
+        host, or ``seal-dek`` in the pipeline - on standard input (``--dek-stdin``): a read-only view
+        of a buffer the protector zeroes on close. Never pass it as a command-line argument or
+        environment variable, and never write it to a secret store, a pipeline variable, an artifact,
+        a cache or a log."""
 
     @abstractmethod
     def write_dek(self, destination: BinaryDestination) -> None:
-        """Writes the key to ``destination`` exactly as the wrap tool's ``--dek-stdin`` reads it -
-        its base64 form as ASCII, with no line ending - and flushes it. For the wrap tool's standard
-        input, local or remote: the stdin of ``hkdfguard wrap ... --dek-stdin``, or of
+        """Writes the DEK to ``destination`` exactly as ``hkdfguard wrap --dek-stdin`` and
+        ``hkdfguard seal-dek --dek-stdin`` read it - its base64 form as ASCII, with no line ending -
+        and flushes it. For the tool's standard input, local or remote: the stdin of
+        ``hkdfguard seal-dek ... --dek-stdin`` in the pipeline, or of
         ``ssh -T host sudo -n hkdfguard wrap ... --dek-stdin``, from :class:`subprocess.Popen`. The
         bytes are written from a ``bytearray`` zeroed once the write and flush complete, or fail; no
         ``str`` is ever made of them. ``destination`` is left open: close it afterwards, so the tool
         sees the end of its input. Blocks until the write and flush return.
 
-        :param destination: where to write the key: a process's standard input
+        :param destination: where to write the DEK: a process's standard input
         :raises TypeError: ``destination`` is ``None``
         :raises ObjectClosedError: the protector has been closed; nothing is written
         """
@@ -338,8 +341,9 @@ class SecretPipelineWriter(_Closable):
     it is created; :meth:`pull_secrets` reads each secret and encrypts it at once, bound to its file
     name, keeping only the encrypted value; :meth:`write_protected_secret_files` then writes one
     file per secret, or :meth:`write_json_secrets` one JSON file of them all - each also to a
-    process's standard input, as a tar archive of the files or as the JSON. No key ring is involved: the protector's key is the only one, and it is handed
-    to the native platform's wrap process once the files are written.
+    process's standard input, as a tar archive of the files or as the JSON. No key ring is involved:
+    the protector's DEK is the only key, and it is delivered to the host - ``hkdfguard wrap``, or
+    ``hkdfguard seal-dek`` for signed delivery - once the files are written.
 
     The protector belongs to the caller and is never closed by the writer. Closing the writer (or
     leaving its ``with`` block) releases its connection to the secret store.
