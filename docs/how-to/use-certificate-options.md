@@ -81,7 +81,10 @@ openssl genpkey -provider tpm2 -provider default -algorithm RSA -pkeyopt bits:20
 openssl req -provider tpm2 -provider default -new -x509 -key tls-key.pem -subj /CN=api.example.com -days 30 -out tls.crt
 ```
 
-`KeyUri` is the path of `tls-key.pem` - a key blob only that TPM can load, not the key itself. A
+`KeyUri` is the path of `tls-key.pem` - a key blob only that TPM can load, not the key itself -
+with `Provider` `tpm2`. The file is read through `TrustedFile`, like the certificate: keep both in a
+folder only root and the service's account can write. It must hold the one `TSS2 PRIVATE KEY` block
+and nothing else, and the key needs no password (a key with one is refused, not prompted for). A
 persistent handle (`handle:0x81000001`) can't be read by Python's `ssl` and is refused. For an EC key,
 have the certificate issued by a CA from a CSR (`openssl req -new ... -out tls.csr`, then
 `openssl x509 -req -CA ...`): tpm2-openssl writes a self-signed ECDSA certificate's signature
@@ -119,6 +122,28 @@ folders above it. When another account deploys them - `/etc/myapp` owned by a `d
 name it: `CertificateOptionsLoader(passwords, file_trust=KeyFileTrust(unix_user_ids=[1001]))`
 (`KeyFileTrust` from `hkdfguard.securefile`; `windows_principals=[sid]` on Windows). Each file may be
 at most 1 MiB.
+
+## A container: a secret the orchestrator mounts
+
+A Kubernetes TLS secret, a CSI secrets-store volume or a Docker secret arrives as a plain PEM key the
+orchestrator writes from its own secret store. Accept it with `AllowUnprotectedPrivateKey`:
+
+```json
+"Certificate": { "File": { "Path": "/etc/tls/tls.crt", "Format": "Pem", "KeyPath": "/etc/tls/tls.key", "AllowUnprotectedPrivateKey": true } }
+```
+
+```yaml
+volumes:
+  - name: tls
+    secret: { secretName: api-tls, defaultMode: 0400 }   # readable by the pod's runAsUser alone
+containers:
+  - volumeMounts: [{ name: tls, mountPath: /etc/tls, readOnly: true }]
+```
+
+`TrustedFile` follows the volume's `..data` links, which root owns, and checks who can write the key
+and every folder above it - not who can read it, so set the mode as above. It refuses a key under a
+folder every user can write, sticky or not: check the mount folder with `ls -ld /etc/tls` in the
+container.
 
 The secret name is bound into the password's wrapping key exactly as given to `-sid`, so it must be
 1-64 lowercase ASCII letters, digits, `.`, `_` and `-`: rename a `PasswordSecretName` with uppercase

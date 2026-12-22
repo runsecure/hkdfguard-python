@@ -176,6 +176,32 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   now be a plain version, and a path only the characters Vault's paths use; paths in docstrings are
   escaped as all other prose is.
 
+- **A crafted certificate file can't stall the loader.** The PKCS#12 and PEM parser re-read the
+  same bytes at every level of nesting and kept every element, so a file under 1 MiB took seconds of
+  CPU and over 200 MiB of memory to refuse. Each byte is now parsed once, a file may hold at most
+  10,000 DER elements in all its layers, a constructed OCTET STRING may nest at most 3 deep, and an
+  object identifier's arc at most 20 octets (a longer one raised `ValueError` in place of
+  `InvalidCertificateFileError`). Such files are refused in milliseconds.
+
+- **Linux provider keys: `tpm2` and `pkcs11` only, and the key file is read through `TrustedFile`.**
+  `LinuxOpenSslProviderOptions.provider` took any name, so `default` loaded a plaintext PEM key
+  without `AllowUnprotectedPrivateKey`, and `ssl` read the key file straight from its configured
+  path, with no check on who could write it. **`Provider` must now be `tpm2` or `pkcs11`**, with a
+  key of its own kind: a `pkcs11:` URI for pkcs11, a key file for tpm2. A tpm2 key file is read
+  through `TrustedFile` under the loader's `file_trust`, must hold one `TSS2 PRIVATE KEY` PEM block
+  and nothing else, and reaches `ssl` as a copy in the private temporary directory. `ssl` gets a
+  password callback that refuses, so a key wanting a password or PIN fails at load time instead of
+  OpenSSL prompting on the terminal. A `pin-value` is refused anywhere in a `pkcs11:` URI - in the
+  path as well as the query, in any case and percent-encoded - where only the query was checked, and
+  the scheme is matched in any case. No validation message repeats `KeyUri`.
+
+- **Certificate documentation.** `LoadedCertificate.decrypt` steers callers to OAEP: PKCS #1 v1.5
+  decryption of data an attacker sends is a Bleichenbacher oracle on the key, a store key included.
+  `create_ssl_context` notes that a server context leaves `verify_mode` at `CERT_NONE`, and
+  `AllowUnprotectedPrivateKey` that `TrustedFile` checks who can write a plain key, not who can read it.
+  `AllowUnprotectedPrivateKey` is no longer described as development-only: it is the setting for a
+  plain key a container's orchestrator mounts from its secret store, as a Kubernetes TLS secret is.
+
 - **Smaller hardening.** An `algorithm` outside a C `int` is refused before the native call, where
   ctypes kept only its low 32 bits. Managed decryption zeroes the result whatever stops it, not only
   a failed tag. Managed keys (`InMemoryCryptoProvider.create`, `PipelineDataProtector`) are generated

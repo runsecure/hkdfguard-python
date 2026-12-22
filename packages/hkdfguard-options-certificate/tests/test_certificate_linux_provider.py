@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import os
 import ssl
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -19,9 +20,11 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from hkdfguard.options.certificate import (
     CertificateOptions,
     CertificateOptionsLoader,
+    InvalidCertificateFileError,
     LinuxOpenSslProviderOptions,
     UnsupportedCertificateError,
     _der,
+    _openssl_provider,
 )
 from hkdfguard.options.certificate._openssl_provider import pkcs11_uri_pem
 from hkdfguard_test_support import current_user_trust, trusted_directory
@@ -56,6 +59,99 @@ def test_a_provider_key_this_python_cant_reach_is_refused_at_load_time(tmp_path:
     options = CertificateOptions(linux=LinuxOpenSslProviderOptions("tpm2", str(key), str(certificate)))
     with pytest.raises(UnsupportedCertificateError):
         loader(platform="linux").load(options)
+
+
+TSS2_BODY = base64.b64encode(bytes(range(256)) * 2)  # no TPM's key, but shaped as PEM wants: base64 in 64-character lines
+TSS2_KEY = (b"-----BEGIN TSS2 PRIVATE KEY-----\n" + b"\n".join(TSS2_BODY[i:i + 64] for i in range(0, len(TSS2_BODY), 64))
+            + b"\n-----END TSS2 PRIVATE KEY-----\n")
+
+
+class _Opened:
+    """What ssl was asked to open, in place of a provider this test can't count on: the key file's
+    path, its contents at the time, and the password callback."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[tuple[str, bytes, object]] = []
+        calls = self.calls
+
+        def load_cert_chain(context: ssl.SSLContext, certfile: str, keyfile: str, password: object = None) -> None:
+            calls.append((keyfile, Path(keyfile).read_bytes(), password))
+
+        monkeypatch.setattr(_openssl_provider, "ensure_loaded", lambda provider: None)
+        monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", load_cert_chain)
+
+
+def _provider_options(tmp_path: Path, provider: str, key_uri: str) -> CertificateOptions:
+    certificate = tmp_path / "tls.crt"
+    certificate.write_bytes(pem(self_signed(ec_key())))
+    return CertificateOptions(linux=LinuxOpenSslProviderOptions(provider, key_uri, str(certificate)))
+
+
+def test_ssl_reads_a_vetted_copy_of_the_tpm2_key_and_is_never_given_a_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = tmp_path / "tls.key"
+    key.write_bytes(b"A comment before the block is left behind.\n" + TSS2_KEY.replace(b"\n", b"\r\n"))
+    opened = _Opened(monkeypatch)
+    with loader(platform="linux").load(_provider_options(tmp_path, "tpm2", "file:" + str(key))) as loaded:
+        loaded.create_ssl_context(ssl.Purpose.CLIENT_AUTH)
+    assert len(opened.calls) == 2  # once at load time, once for the context
+    for key_file, contents, password in opened.calls:
+        # Not the configured path - which could change after TrustedFile checked it - but a copy in
+        # the private directory, holding the one block re-encoded; removed once ssl has read it.
+        assert key_file != str(key)
+        assert os.path.basename(key_file) == "key.pem"
+        assert not os.path.exists(key_file)
+        assert contents == TSS2_KEY
+        assert callable(password)
+        with pytest.raises(UnsupportedCertificateError, match="isn't read from a terminal"):
+            password()
+
+
+def test_a_pkcs11_uri_whose_scheme_is_in_capitals_is_still_written_as_a_uri(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    opened = _Opened(monkeypatch)
+    loader(platform="linux").load(_provider_options(tmp_path, "pkcs11", "PKCS11:token=t;object=k")).close()
+    [(key_file, contents, password)] = opened.calls
+    assert os.path.basename(key_file) == "key-uri.pem"
+    assert contents == pkcs11_uri_pem("PKCS11:token=t;object=k")
+    assert callable(password)
+
+
+@pytest.mark.parametrize(("contents", "labels"), [
+    (pem(self_signed(ec_key())).replace(b"CERTIFICATE", b"PRIVATE KEY"), "PRIVATE KEY"),  # a plain key the default decoder would take
+    (b"-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n", "EC PRIVATE KEY"),
+    (TSS2_KEY + TSS2_KEY, "TSS2 PRIVATE KEY, TSS2 PRIVATE KEY"),
+    (TSS2_KEY + b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", "TSS2 PRIVATE KEY, PRIVATE KEY"),
+    (TSS2_KEY.replace(b"KEY-----\n", b"KEY-----\nProc-Type: 4,ENCRYPTED\n\n", 1), "TSS2 PRIVATE KEY"),
+    (b"not a PEM file at all", "none"),
+])
+def test_a_tpm2_key_file_must_hold_one_tss2_private_key_and_nothing_else(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: bytes,
+                                                                          labels: str) -> None:
+    key = tmp_path / "tls.key"
+    key.write_bytes(contents)
+    opened = _Opened(monkeypatch)
+    with pytest.raises(InvalidCertificateFileError, match="must hold one TSS2 PRIVATE KEY PEM block") as raised:
+        loader(platform="linux").load(_provider_options(tmp_path, "tpm2", str(key)))
+    assert str(raised.value).endswith(f"its PEM blocks are: {labels}.")
+    assert opened.calls == []
+
+
+def test_an_empty_tss2_key_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = tmp_path / "tls.key"
+    key.write_bytes(b"-----BEGIN TSS2 PRIVATE KEY-----\n-----END TSS2 PRIVATE KEY-----\n")
+    opened = _Opened(monkeypatch)
+    with pytest.raises(InvalidCertificateFileError, match="empty"):
+        loader(platform="linux").load(_provider_options(tmp_path, "tpm2", str(key)))
+    assert opened.calls == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_a_tpm2_key_file_others_may_rewrite_is_refused_before_ssl_sees_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = tmp_path / "tls.key"
+    key.write_bytes(TSS2_KEY)
+    key.chmod(0o666)
+    opened = _Opened(monkeypatch)
+    with pytest.raises(PermissionError):
+        loader(platform="linux").load(_provider_options(tmp_path, "tpm2", str(key)))
+    assert opened.calls == []
 
 
 def _real_options(require_private_key: bool = True) -> CertificateOptions:

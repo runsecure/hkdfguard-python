@@ -140,7 +140,31 @@ defaults, and a long OID arc escapes as `ValueError`.
 and `base`, which today load a plaintext key without `AllowUnprotectedPrivateKey`. Recommended: limit
 it, matching .NET's documented providers. Check that .NET's validator does the same.
 
+**Status (2026-12-22): done, uncommitted.** `Provider` is limited to `tpm2` and `pkcs11` (.NET's
+validator still takes any name: worth matching there), and each takes only its own kind of key. M1:
+`_read` keeps the children it parses, `children()` caches, and one `ElementBudget` of 10,000 elements
+rides on `IterationBudget` across every read of a file, which also bounds `sequence()`, so it isn't
+checked separately while iterating. The crafted files are regression tests with a 5-second and 32 MiB
+ceiling: the flat one peaked at 214 MiB in 2.3 s on the old code; the nested one took 5-6 s here, not
+the review's 242 s, so my reconstruction may differ from its proof of concept. Both are refused in
+about 0.04 s now. Fuzzing `_pkcs12.decode` and `decrypt_pem_key` is not done: left for the auto-fuzz
+pass. Empty enum strings are left as they are: they fall back to the defaults, as .NET's binder does,
+and the review calls the direction safe. The new validator and provider tests fail on the old code;
+the certificate tests pass on Linux in Docker as a non-root user.
+
+L1 is kept as is. `ssl` loads the `default` provider beside `tpm2`, so without the label check a
+plaintext key at a tpm2 `KeyUri` would still load. `AllowUnprotectedPrivateKey` is reworded from
+development-only to the setting for a key a container's orchestrator mounts, and the validator's
+message too.
+
 ## Group 5. Trusted files
+
+**Raised in group 4: container secret mounts.** `TrustedFile` follows a Kubernetes-style secret
+volume's root-owned `..data` links and accepts the key under a `0755` mount folder. It refuses one
+under a `1777` folder ("writable by every user"); both were checked in Docker. If kubelet mounts secret
+volumes `1777`, as I recall but haven't confirmed, every Kubernetes secret is refused. Decide whether
+a sticky folder owned by a trusted user may hold a key whose own entry a trusted user owns: the sticky
+bit stops others from renaming or removing that entry. Confirm the real mount mode on a cluster first.
 
 **Findings:** M5, L10, L21, and these informational items: the `open_trusted` docstring, a trailing
 slash, and `NEVER_TRUSTED`'s missing SIDs.

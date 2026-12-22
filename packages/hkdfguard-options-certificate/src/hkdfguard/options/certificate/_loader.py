@@ -41,7 +41,7 @@ from hkdfguard.options.certificate._options import (
     StoreLocation,
     StoreName,
 )
-from hkdfguard.options.certificate._validator import CertificateOptionsValidator
+from hkdfguard.options.certificate._validator import CertificateOptionsValidator, is_pkcs11_uri, key_file_path
 from hkdfguard.securefile import KeyFileTrust
 
 
@@ -290,10 +290,10 @@ class CertificateOptionsLoader:
         if not require_private_key:
             return LoadedCertificate(certificates, None)
         assert linux.key_uri is not None
-        if linux.key_uri.startswith("pkcs11:"):
-            source = ProviderKeySource(linux.provider, None, pkcs11_uri_pem(linux.key_uri))
+        if is_pkcs11_uri(linux.key_uri):
+            source = ProviderKeySource(linux.provider, "key-uri.pem", bytearray(pkcs11_uri_pem(linux.key_uri)))
         else:
-            source = ProviderKeySource(linux.provider, linux.key_uri.removeprefix("file:"), None)
+            source = ProviderKeySource(linux.provider, "key.pem", _files.tss2_key(key_file_path(linux.key_uri), trust))
         loaded = LoadedCertificate(certificates, source)
         try:
             # Opens the key through the provider once, now, so a key that isn't there - or isn't the
