@@ -59,8 +59,9 @@ only reads.
   `http.client` copies each header line into `bytes` of its own, which Python can't zero.
 - **The address** must be https, except on a loopback address (a local Vault Agent or dev server);
   a path is kept as a prefix. Set `tls` (a `VaultTlsOptions` from PEM files: a password-protected
-  PKCS#12 key store needs a key ring) or `ssl_context` to trust a private CA or present a client
-  certificate. Every request has a connection of its own, through no proxy.
+  PKCS#12 key store needs a key ring; each file is read through `TrustedFile` with its
+  `file_trust`, administrators only by default) or `ssl_context` to trust a private CA or present a
+  client certificate. Every request has a connection of its own, through no proxy.
 
 **The secret never becomes a `str`.** As `hkdfguard-cache-hashicorpvault` does, the response body
 is read straight off the socket into a bytearray of the library's own, and each key's value is

@@ -57,6 +57,21 @@ To trust a private CA or present a client certificate, set `tls` to a `VaultTlsO
 PEM, as vault-client-go does, or a password-protected PKCS#12 trust store (`trust_store_file`) and
 client key store (`client_key_store_file`). JKS isn't read.
 
+Every TLS file must come from where only administrators could put it. The CA certificate file
+(`VAULT_CACERT`), each file in the CA directory (`VAULT_CAPATH`), the client certificate and key
+(`VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY`) and both key stores are read through `TrustedFile`. Each
+is refused unless only administrators, and the principals `VaultTlsOptions.file_trust` names, could
+have written or replaced it and every folder above it. Whoever can add a CA certificate can have the
+client trust their own server and send it the token. Add the account or group that deploys the
+files to `file_trust` (`from_environment`'s `tls_file_trust`), never the account the application
+runs as, except on a developer machine:
+
+```python
+from hkdfguard.securefile import KeyFileTrust
+
+options = VaultClientOptions.from_environment(token_protector, tls_file_trust=KeyFileTrust(unix_group_ids=[deploy_gid]))
+```
+
 A store's password is given encrypted, by a protector on your key ring created for
 `VaultTlsOptions.PASSWORD_PURPOSE` (`VaultTlsOptions.protect_password`). It's decrypted only while
 the store is read. To supply your own `ssl.SSLContext` instead, set `ssl_context`. You can't combine

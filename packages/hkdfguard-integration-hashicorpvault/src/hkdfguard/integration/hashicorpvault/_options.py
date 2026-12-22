@@ -19,6 +19,7 @@ from hkdfguard.integration.hashicorpvault._duration import parse_go_duration
 from hkdfguard.integration.hashicorpvault._replication import ReplicationForwardingMode
 from hkdfguard.integration.hashicorpvault._retry import VaultRateLimiter, VaultRetryOptions
 from hkdfguard.integration.hashicorpvault._token_provider import StaticVaultToken, VaultTokenProvider
+from hkdfguard.securefile import KeyFileTrust
 
 if TYPE_CHECKING:
     from hkdfguard.integration.hashicorpvault._tls import VaultTlsOptions
@@ -129,7 +130,8 @@ class VaultClientOptions:
     Vault Enterprise."""
 
     @staticmethod
-    def from_environment(token_protector: DataProtector | None = None, environ: Mapping[str, str] | None = None) -> VaultClientOptions:  # noqa: PLR0912, PLR0915 - one per variable
+    def from_environment(token_protector: DataProtector | None = None, environ: Mapping[str, str] | None = None,  # noqa: PLR0912, PLR0915 - one per variable
+                         *, tls_file_trust: KeyFileTrust | None = None) -> VaultClientOptions:
         """Options from the environment variables vault-client-go reads, over the defaults:
 
         - VAULT_ADDR, VAULT_AGENT_ADDR - :attr:`address` (VAULT_AGENT_ADDR wins if both are set)
@@ -145,8 +147,14 @@ class VaultClientOptions:
         :param token_protector: the protector the client will be given, to protect VAULT_TOKEN with;
             ``None`` to ignore VAULT_TOKEN
         :param environ: the variables; ``None`` for ``os.environ``
+        :param tls_file_trust: who besides administrators may have written the files VAULT_CACERT,
+            VAULT_CAPATH, VAULT_CLIENT_CERT and VAULT_CLIENT_KEY name (:attr:`VaultTlsOptions.file_trust`);
+            ``None`` for administrators only
         :raises ValueError: a variable is set to a value that isn't one
+        :raises TypeError: ``tls_file_trust`` isn't a KeyFileTrust
         """
+        if tls_file_trust is not None and not isinstance(tls_file_trust, KeyFileTrust):
+            raise TypeError("tls_file_trust must be a KeyFileTrust.")
         variables = os.environ if environ is None else environ
 
         def value(name: str) -> str | None:
@@ -196,6 +204,9 @@ class VaultClientOptions:
             tls["server_name"] = server_name
         if tls:
             from hkdfguard.integration.hashicorpvault._tls import VaultTlsOptions  # noqa: PLC0415 - only when the environment configures TLS
+
+            if tls_file_trust is not None:
+                tls["file_trust"] = tls_file_trust
 
             settings["tls"] = VaultTlsOptions(**tls)
 

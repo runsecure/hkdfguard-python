@@ -64,7 +64,8 @@ a local Vault Agent or dev server), and must not hold credentials, a query or a 
 kept as a prefix (Vault behind a reverse proxy). Set `tls` to trust a private CA or present a client
 certificate: a `VaultTlsOptions`, from PEM files or PKCS#12 stores whose passwords are held protected
 by the key ring (`VaultTlsOptions.protect_password`, with
-`key_ring.create_protector(VaultTlsOptions.PASSWORD_PURPOSE)` as its `password_protector`) - or an
+`key_ring.create_protector(VaultTlsOptions.PASSWORD_PURPOSE)` as its `password_protector`), each
+file read through `TrustedFile` with its `file_trust` (administrators only by default) - or an
 `ssl_context` of your own instead. Otherwise the system's trust store verifies the certificate and
 host name. Every request has a connection of its
 own, through no proxy. `namespace` sends `X-Vault-Namespace` (Vault Enterprise).

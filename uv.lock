@@ -869,12 +869,14 @@ source = { editable = "packages/hkdfguard-integration-hashicorpvault" }
 dependencies = [
     { name = "cryptography" },
     { name = "hkdfguard-abstractions" },
+    { name = "hkdfguard-securefile" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=50" },
     { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
+    { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
 ]
 
 [[package]]

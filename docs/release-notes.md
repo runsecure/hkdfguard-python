@@ -127,6 +127,17 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 
 ### Fixes
 
+- **Vault TLS files are read through `TrustedFile`.** `VaultTlsOptions`' CA certificate file and
+  directory, client certificate and key, and trust and client key stores (`VAULT_CACERT`,
+  `VAULT_CAPATH`, `VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY`) were read with no check on who could
+  write them, so whoever could add a CA certificate could intercept the token. Each is now refused,
+  with a `ValueError` caused by the `PermissionError`, unless only administrators, and the
+  principals the new `VaultTlsOptions.file_trust` names, could have written it and the folders
+  above it. **This refuses files a deployment or developer owns until `file_trust` names that
+  account** (`VaultClientOptions.from_environment(..., tls_file_trust=...)` for the environment's
+  files). Each file may be at most 1 MiB. The client key and the key stores are read into a buffer
+  zeroed once parsed. `hkdfguard-integration-hashicorpvault` now depends on `hkdfguard-securefile`.
+
 - **Cached values outlive their key's retirement.** Once the ring retired a superseded ephemeral
   key, a value cached under it raised `KeyNotFoundError` for the rest of the process. Now
   `ProtectedCache` re-encrypts its values under the new key when the ring rotates, before the old
