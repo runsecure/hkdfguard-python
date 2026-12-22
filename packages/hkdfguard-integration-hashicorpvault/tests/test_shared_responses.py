@@ -339,13 +339,17 @@ def test_http_to_a_localhost_that_resolves_elsewhere_is_refused(monkeypatch: pyt
     ("admin:s3cret@vault.example.com", "(not shown beyond its scheme, 'admin')"),
     ("https://admin:s3cret@vault.example.com:notaport", "(not shown: it can't be read as scheme://host)"),
     ("s3cret", "(not shown: it can't be read as scheme://host)"),
+    # The user info cut short by '?', '#' or '/': "admin:1234" reads as the host and port.
+    ("https://admin:1234?x@vault.example.com", "(not shown: it may hold credentials)"),
+    ("https://admin:1234#x@vault.example.com", "(not shown: it may hold credentials)"),
+    ("https://admin:12/34@vault.example.com", "(not shown: it may hold credentials)"),
 ])
 def test_an_address_refused_is_named_without_its_credentials_query_or_fragment(address: str, shown: str) -> None:
     assert redacted(address) == shown
     with pytest.raises(ValueError) as raised:
         parse_address(address)
     assert shown in str(raised.value)
-    assert "s3cret" not in str(raised.value)
+    assert "s3cret" not in str(raised.value) and "1234" not in str(raised.value) and ":12" not in str(raised.value)
 
 
 @pytest.mark.parametrize(("url", "expected"), [

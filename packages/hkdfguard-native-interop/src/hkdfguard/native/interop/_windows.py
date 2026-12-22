@@ -72,8 +72,10 @@ class WindowsNativeLibraryLoader:
     })
 
     # Any right that changes what this path loads: write/append data, write EAs, delete-child,
-    # delete, take over the ACL - plus generic bits an ACE can carry unmapped.
-    GUARDED_RIGHTS: Final = 0x0002 | 0x0004 | 0x0010 | 0x0040 | 0x00010000 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
+    # write attributes (clearing read-only or hidden, setting times), delete, take over the ACL -
+    # plus generic bits an ACE can carry unmapped. No default ACL grants write attributes alone.
+    GUARDED_RIGHTS: Final = (0x0002 | 0x0004 | 0x0010 | 0x0040 | 0x0100 | 0x00010000 | 0x00040000 | 0x00080000 | 0x10000000
+                             | 0x40000000)
     # On the drive root, only what renames or deletes an entry beneath it: delete-child, WRITE_DAC,
     # WRITE_OWNER, GENERIC_ALL. Creating new entries there can't affect this path.
     GUARDED_ROOT_RIGHTS: Final = 0x0040 | 0x00040000 | 0x00080000 | 0x10000000
@@ -260,15 +262,23 @@ class WindowsNativeLibraryLoader:
 
     CERT_E_REVOKED: Final = 0x800B010C
     """WinVerifyTrust's answer when a certificate in the signer's chain has definitely been revoked."""
+    CRYPT_E_REVOKED: Final = 0x80092010
+    """The same answer as the revocation provider gives it (CertVerifyRevocation), which WinVerifyTrust
+    can pass through."""
+    TRUST_E_EXPLICIT_DISTRUST: Final = 0x800B0111
+    """A certificate in the chain is marked distrusted, as Windows marks one it has withdrawn trust
+    in: in the Disallowed store, or untrusted by an administrator."""
+    REVOKED_STATUSES: Final = frozenset({CERT_E_REVOKED, CRYPT_E_REVOKED, TRUST_E_EXPLICIT_DISTRUST})
 
     @classmethod
     def verify_not_revoked(cls, path: str, status: int) -> None:
-        """The rule for the revocation pass: refuse only a definite revocation. Every other result -
-        success, revocation servers offline (CRYPT_E_REVOCATION_OFFLINE), no revocation check possible
-        (CRYPT_E_NO_REVOCATION_CHECK), CERT_E_REVOCATION_FAILURE, or anything else - lets the load
-        continue: the first pass already validated the signature and its pins, and an offline host must
-        still start."""
-        if status & 0xFFFFFFFF == cls.CERT_E_REVOKED:
+        """The rule for the revocation pass: refuse only a definite revocation - CERT_E_REVOKED,
+        CRYPT_E_REVOKED, or TRUST_E_EXPLICIT_DISTRUST for a certificate distrusted outright. Every
+        other result - success, revocation servers offline (CRYPT_E_REVOCATION_OFFLINE), no
+        revocation check possible (CRYPT_E_NO_REVOCATION_CHECK), CERT_E_REVOCATION_FAILURE, or
+        anything else - lets the load continue: the first pass already validated the signature and
+        its pins, and an offline host must still start."""
+        if status & 0xFFFFFFFF in cls.REVOKED_STATUSES:
             raise PermissionError(f"'{path}' is signed with a certificate that has been revoked; refusing to load it. "
                                   "Install a current release.")
 

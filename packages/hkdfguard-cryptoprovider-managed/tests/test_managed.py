@@ -925,3 +925,51 @@ def test_encrypt_accepts_adjacent_views_of_one_buffer() -> None:
     plaintext = bytearray(6)
     assert cipher.decrypt(view[6 : 6 + written], plaintext) == 6
     assert plaintext == b"secret"
+
+
+# --- Random keys and decrypt failures -------------------------------------------------------------
+
+
+def test_a_random_key_is_written_straight_into_its_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hkdfguard.cryptoprovider.managed import _random
+
+    if sys.platform != "win32":
+        # The device is read into the buffer: os.urandom, and its immutable bytes, is never called.
+        def no_urandom(_: int) -> bytes:
+            raise AssertionError("os.urandom was called")
+
+        monkeypatch.setattr(os, "urandom", no_urandom)
+    first, second = _random.random_key(32), _random.random_key(32)
+    assert type(first) is bytearray and len(first) == len(second) == 32
+    assert first != second
+    assert _random.random_key(0) == bytearray()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the /dev/urandom path")
+def test_without_dev_urandom_a_random_key_still_comes_from_os_urandom(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hkdfguard.cryptoprovider.managed import _random
+
+    def no_device(path: str, *_: object) -> int:
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(os, "open", no_device)
+    key = _random.random_key(32)
+    assert len(key) == 32 and any(key)
+
+
+@pytest.mark.parametrize("algorithm", list(AeadAlgorithm), ids=lambda a: a.name)
+def test_a_decrypt_that_fails_other_than_by_its_tag_still_zeroes_the_result(algorithm: AeadAlgorithm) -> None:
+    from hkdfguard.cryptoprovider.managed._session import create_session
+
+    session = create_session(algorithm, bytearray(range(1, 33)))
+
+    class Failing:
+        def decrypt_into(self, nonce: Buffer, data: Buffer, aad: Buffer, output: memoryview) -> None:
+            output[:] = b"\x55" * len(output)  # plaintext written before the failure
+            raise MemoryError("out of memory")
+
+    session._aes = Failing()  # type: ignore[assignment]
+    result = bytearray(16)
+    with pytest.raises(MemoryError):
+        session.decrypt(bytes(12 + 16 + 16), result)
+    assert result == bytearray(16)

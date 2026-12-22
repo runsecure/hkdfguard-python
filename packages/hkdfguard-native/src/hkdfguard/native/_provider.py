@@ -245,8 +245,10 @@ class NativeCryptoProvider(CryptoProvider):
             _quietly(action)
 
     def _enter(self) -> bool:
+        # Closed refuses at once: a call still in flight holds a reference, and admitting new calls
+        # on it would keep a closed key working for as long as calls overlap.
         with self._lock:
-            if self._references <= 0:
+            if self._closed or self._references <= 0:
                 return False
             self._references += 1
             return True

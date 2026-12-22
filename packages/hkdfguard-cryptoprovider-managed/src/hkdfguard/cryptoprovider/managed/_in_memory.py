@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from collections.abc import Buffer
 
@@ -17,6 +16,7 @@ from hkdfguard.abstractions import (
     PlatformNotSupportedError,
     WritableBuffer,
 )
+from hkdfguard.cryptoprovider.managed._random import random_key
 from hkdfguard.cryptoprovider.managed._session import KEY_LENGTH, AeadCryptoSession, EncryptionBudget, create_session
 
 
@@ -97,7 +97,7 @@ class InMemoryCryptoProvider(CryptoProvider):
         :param logger: receives a warning when the key nears its encryption limit
         :raises ValueError: ``algorithm`` is not an AeadAlgorithm
         """
-        return cls(algorithm, bytearray(os.urandom(KEY_LENGTH)), logger=logger)
+        return cls(algorithm, random_key(KEY_LENGTH), logger=logger)
 
     @classmethod
     def _from_dek(cls, algorithm: AeadAlgorithm, dek: bytearray) -> InMemoryCryptoProvider:

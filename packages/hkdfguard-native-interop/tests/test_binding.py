@@ -159,6 +159,17 @@ def test_an_algorithm_that_is_not_an_int_is_refused(bad: object) -> None:
     assert api.calls == []
 
 
+@pytest.mark.parametrize("bad", [2**31, 2**32 + 1, -(2**31) - 1], ids=["int32-max-plus-one", "wraps-to-1", "below-int32-min"])
+def test_an_algorithm_out_of_the_c_int_range_is_refused_rather_than_truncated(bad: int) -> None:
+    api = FakeApi()
+    binding = NativeBinding(api)
+    with pytest.raises(ValueError, match="out of the native library's range"):
+        binding.decrypt("svc", "/k", bad, b"", b"v", bytearray(8))
+    with pytest.raises(ValueError, match="out of the native library's range"):
+        binding.encrypt_wrapped("svc", b"w", bad, b"", bytearray(b"p"), bytearray(64))
+    assert api.calls == []
+
+
 def test_a_none_input_is_refused() -> None:
     api = FakeApi()
     with pytest.raises(TypeError, match="aad must not be None"):

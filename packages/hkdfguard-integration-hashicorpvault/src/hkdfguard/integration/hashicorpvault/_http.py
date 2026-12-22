@@ -44,7 +44,9 @@ class VaultConnector:
         check_tls_options(ssl_context, tls)
         self._https = https
         self._host = host
-        self._port = port
+        # Always explicit: given None, http.client reads a port off the host, and a bare IPv6 host
+        # ("::ffff:7f00:1") would connect to its last group as a port, not to the address checked.
+        self._port = port if port is not None else (http.client.HTTPS_PORT if https else http.client.HTTP_PORT)
         self._timeout_seconds = timeout.total_seconds()
         self._server_name = tls.server_name if tls is not None else None
         if not https:

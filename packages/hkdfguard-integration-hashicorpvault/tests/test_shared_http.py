@@ -268,6 +268,17 @@ def test_an_http_address_connects_in_the_clear_and_https_over_the_default_contex
     assert secure.ssl_context is not None and secure.ssl_context.check_hostname
 
 
+@pytest.mark.parametrize(("https", "host", "port"), [
+    (False, "::1", 80), (False, "::ffff:7f00:1", 80), (True, "::1", 443), (True, "2001:db8::8200", 443),
+    (False, "127.0.0.1", 80), (True, "vault.example.com", 443),
+])
+def test_an_address_without_a_port_connects_to_its_schemes_port_on_the_whole_host(https: bool, host: str, port: int) -> None:
+    # Given no port, http.client would read one off the host: "::ffff:7f00:1" would become host
+    # "::ffff:7f00", port 1 - not the loopback address the address was checked as.
+    connection = VaultConnector(https, host, None, timedelta(seconds=3)).connect()
+    assert (connection.host, connection.port) == (host, port)
+
+
 def test_an_ssl_context_given_is_used_as_it_is() -> None:
     context = ssl.create_default_context()
     connector = VaultConnector(True, "vault.example.com", 8200, timedelta(seconds=3), context)

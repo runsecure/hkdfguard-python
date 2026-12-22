@@ -279,6 +279,11 @@ def test_a_body_that_cant_be_trusted_is_refused_and_nothing_is_cached(ring: Defa
     ('{"secretString":"s3cret"}', "SecretString", "SecretBinary", (), "secretString"),
     ('{"SECRETBINARY":"czNjcmV0"}', "SecretString", "SecretBinary", (), "SECRETBINARY"),
     ('{"secret\\u0053tring":"s3cret"}', "SecretString", "SecretBinary", (), "secretString"),
+    # Every character escaped: 6 bytes each, the longest a name can be written.
+    ('{"\\u0073\\u0065\\u0063\\u0072\\u0065\\u0074\\u0053\\u0074\\u0072\\u0069\\u006e\\u0067":"s3cret"}', "SecretString", "SecretBinary", (), "secretString"),
+    ('{"\\u0064\\u0061\\u0074\\u0061":{"value":"s3cret"}}', "value", None, ("Data",), "data"),
+    # A character that casefolds to an ASCII letter: the long s, refused as casefold compares it.
+    ('{"\u017fecretString":"s3cret"}', "SecretString", "SecretBinary", (), "\u017fecretString"),
     ('{"Data":{"data":{"value":"s3cret"}}}', "value", None, ("data", "data"), "Data"),
     ('{"data":{"DATA":{"value":"s3cret"}}}', "value", None, ("data", "data"), "DATA"),
 ])

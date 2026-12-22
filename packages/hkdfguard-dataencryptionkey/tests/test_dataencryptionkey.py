@@ -256,6 +256,18 @@ def test_anything_but_the_canonical_form_and_a_canonical_value_is_malformed(text
         PROVIDER.get_max_decrypted_length(text)
 
 
+@pytest.mark.parametrize("digits", ["1" * 12, "-" + "1" * 11, "1" * 5000], ids=["12", "minus-11", "5000"])
+def test_a_version_too_long_for_any_key_is_malformed_even_under_a_raised_limit(digits: str) -> None:
+    # Past 4,300 digits int() raises a ValueError of its own: the length is refused first.
+    roomy = DefaultFormatProvider(100_000)
+    text = f"enc::v{digits}::{_V}"
+    with pytest.raises(EncryptedFormatError):
+        roomy.parse(text)
+    with pytest.raises(EncryptedFormatError):
+        roomy.get_max_decrypted_length(text)
+    assert roomy.parse(f"enc::v-2147483648::{_V}").key_version == -2147483648
+
+
 def test_a_value_with_nonzero_trailing_bits_is_not_canonical() -> None:
     # "x=" carries two unused bits and "==" four: any of them set is another spelling of the same bytes.
     value = base64.b64encode(bytes(29)).decode()  # ends "AA="

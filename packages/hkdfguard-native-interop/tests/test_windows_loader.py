@@ -74,13 +74,19 @@ def test_load_from_a_user_writable_folder_is_refused(tmp_path: Path) -> None:
         WindowsNativeLibraryLoader.load_from(str(planted), WindowsNativeLibraryLoader.EXPECTED_PUBLISHER)
 
 
+def test_write_attributes_is_a_guarded_right_everywhere_but_the_drive_root() -> None:
+    assert WindowsNativeLibraryLoader.GUARDED_RIGHTS & 0x0100  # FILE_WRITE_ATTRIBUTES
+    assert not WindowsNativeLibraryLoader.GUARDED_ROOT_RIGHTS & 0x0100
+    assert not 0x1200A9 & WindowsNativeLibraryLoader.GUARDED_RIGHTS  # read and execute, as BUILTIN\Users has it
+
+
 @windows_only
 def test_a_trusted_owner_and_read_only_for_everyone_else_passes() -> None:
     WindowsNativeLibraryLoader.verify_trusted_only(sddl(f"O:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{TRUSTED_INSTALLER})(A;;0x1200a9;;;BU)"), "test")
 
 
 @windows_only
-@pytest.mark.parametrize("right", ["0x2", "0x4", "0x10", "0x40", "0x10000", "WD", "WO", "0x1301bf", "GA", "GW"])
+@pytest.mark.parametrize("right", ["0x2", "0x4", "0x10", "0x40", "0x100", "0x10000", "WD", "WO", "0x1301bf", "GA", "GW"])
 def test_any_write_right_for_an_untrusted_principal_is_refused(right: str) -> None:
     with pytest.raises(PermissionError, match=USERS):
         WindowsNativeLibraryLoader.verify_trusted_only(sddl(f"O:BAD:(A;;{right};;;BU)"), "test")
@@ -394,6 +400,11 @@ def test_the_revocation_pass_refuses_only_a_definite_revocation() -> None:
         WindowsNativeLibraryLoader.verify_not_revoked(path, 0x800B010C)  # CERT_E_REVOKED
     with pytest.raises(PermissionError, match="revoked"):
         WindowsNativeLibraryLoader.verify_not_revoked(path, 0x800B010C - (1 << 32))  # as a signed LONG
+    for status in (0x80092010, 0x800B0111):  # CRYPT_E_REVOKED, TRUST_E_EXPLICIT_DISTRUST
+        with pytest.raises(PermissionError, match="revoked"):
+            WindowsNativeLibraryLoader.verify_not_revoked(path, status)
+        with pytest.raises(PermissionError, match="revoked"):
+            WindowsNativeLibraryLoader.verify_not_revoked(path, status - (1 << 32))
     # Success, offline, no revocation data, revocation status unknown, anything else: the load continues.
     for status in (0, 0x80092013, 0x80092012, 0x800B010E, 0x80096010):
         WindowsNativeLibraryLoader.verify_not_revoked(path, status)

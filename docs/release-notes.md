@@ -136,6 +136,28 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   matched `SecretString`, `SecretBinary`, `value` and path steps by exact case, and skipped a
   property that differed only in case, which an SDK might still have read into a `str`. Such a
   property is now refused with `InvalidSecretDataError`; other properties are left alone, as before.
+  A name written entirely in `\uXXXX` escapes is refused too.
+
+- **A closed `NativeCryptoProvider` refuses new calls at once.** While another call was still in
+  flight, `close()` left the provider admitting new `encrypt` and `decrypt` calls, so under steady
+  concurrent traffic a closed or retired key kept working. They now raise `ObjectClosedError`.
+
+- **A Vault address without a port connects to the host it was checked as.** `http.client` read a
+  port off a bare IPv6 host, so `http://[::ffff:7f00:1]/` passed the loopback check and then
+  connected to `[::ffff:7f00]:1`, and `http://[::1]` failed. The scheme's port is now always given.
+  An address with an `@` anywhere is refused, not only in its host part, and a message quotes none
+  of it: `https://admin:1234?x@vault.example.com` was quoted as `'https://admin:1234'`.
+
+- **The Windows native loader refuses every definite revocation.** Besides `CERT_E_REVOKED`, the
+  revocation pass now refuses `CRYPT_E_REVOKED` and `TRUST_E_EXPLICIT_DISTRUST`, which it treated as
+  "couldn't check". An ACE granting write attributes on the library's path is refused too.
+
+- **Smaller hardening.** An `algorithm` outside a C `int` is refused before the native call, where
+  ctypes kept only its low 32 bits. Managed decryption zeroes the result whatever stops it, not only
+  a failed tag. Managed keys (`InMemoryCryptoProvider.create`, `PipelineDataProtector`) are generated
+  straight into their `bytearray`, from `/dev/urandom` or `BCryptGenRandom`, rather than through an
+  immutable `bytes`. A value's version longer than 11 characters is `EncryptedFormatError`, where a
+  raised `max_encrypted_length` let `int()` raise its own `ValueError`.
 
 - **AWS and Azure responses must be for the secret asked for.** The caches and pipeline writers
   check the response's secret name (Secrets Manager's `Name`, exactly; the name in Key Vault's

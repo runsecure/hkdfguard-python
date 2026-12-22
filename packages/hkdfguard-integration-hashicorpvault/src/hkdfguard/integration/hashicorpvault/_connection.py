@@ -154,7 +154,8 @@ def parse_address(address: str, *, allow_unencrypted_http: bool | None = None) -
         option = "" if allow_unencrypted_http is None else ", or with allow_unencrypted_http"
         raise ValueError(f"Vault's address {redacted(address)} must be https; http is allowed only on a loopback address (a local Vault Agent or "
                          f"dev server){option}, since every request carries a token.")
-    if "@" in parts.netloc or "?" in address or "#" in address:
+    # '@' anywhere, not only in the host part: "https://admin:12/34@host" reads as host "admin", port 12.
+    if "@" in address or "?" in address or "#" in address:
         raise ValueError(f"Vault's address {redacted(address)} must not hold credentials, a query or a fragment.")
 
     return scheme == "https", host, port, parts.path.rstrip("/")
@@ -188,7 +189,9 @@ def redacted(address: str) -> str:
     """``address`` as a message may quote it: its scheme, host, port and path, in quotes - never its
     user info, query or fragment, any of which can hold a secret. One that can't be read as
     scheme://host isn't quoted at all, nor is one with a scheme other than http, https or unix,
-    whose path can be anything: "admin:password@host" reads as the scheme "admin"."""
+    whose path can be anything: "admin:password@host" reads as the scheme "admin". Nor is one with an
+    '@' outside what reads as its host: in "https://admin:1234?x@host" the user info is cut short by
+    the '?', and "admin:1234" would read as a host and port."""
     try:
         parts = urlsplit(address)
         port = parts.port
@@ -199,6 +202,8 @@ def redacted(address: str) -> str:
         return "(not shown: it can't be read as scheme://host)"
     if scheme not in {"http", "https", "unix"}:
         return f"(not shown beyond its scheme, '{scheme}')"
+    if "@" in address and "@" not in parts.netloc:
+        return "(not shown: it may hold credentials)"
     host = parts.netloc.rpartition("@")[2].rpartition(":")[0] if port is not None else parts.netloc.rpartition("@")[2]
     return f"'{scheme}://{host}{'' if port is None else f':{port}'}{parts.path}'"
 

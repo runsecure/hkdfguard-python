@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import threading
 from collections.abc import Buffer
 
@@ -21,6 +20,7 @@ from hkdfguard.abstractions import (
     WritableBuffer,
 )
 from hkdfguard.cryptoprovider.managed._in_memory import open_value, seal
+from hkdfguard.cryptoprovider.managed._random import random_key
 from hkdfguard.cryptoprovider.managed._session import KEY_LENGTH, AeadCryptoSession, EncryptionBudget, create_session
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
 
@@ -105,7 +105,7 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
         :raises TypeError: ``format_provider`` is ``None``
         :raises ValueError: ``algorithm`` isn't an :class:`~hkdfguard.abstractions.AeadAlgorithm`
         """
-        self._start(format_provider, key_version, algorithm, bytearray(os.urandom(KEY_LENGTH)), EncryptionBudget())
+        self._start(format_provider, key_version, algorithm, random_key(KEY_LENGTH), EncryptionBudget())
 
     @classmethod
     def _with_dek(cls, format_provider: EncryptedFormatProvider, key_version: int, dek: bytearray,

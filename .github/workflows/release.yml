@@ -30,6 +30,10 @@ jobs:
           fetch-depth: 0 # the tag's commit is compared with main
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          # The attested artifacts are built from nothing a cache restores: a cache another run
+          # wrote could hold an unpacked build backend that --require-hashes never re-hashes.
+          enable-cache: false
 
       - name: A release tag must be on main
         if: github.ref_type == 'tag'

@@ -233,9 +233,13 @@ class AeadCryptoSession:
 
             try:
                 aes.decrypt_into(source[:NONCE_SIZE], source[NONCE_SIZE:], memoryview(aad), output[:length])
-            except InvalidTag:
+            except BaseException as error:
+                # Whatever stopped it, plaintext may already be in result: written before the tag
+                # was checked (InvalidTag), or part way through.
                 ArrayUtility.zero_memory(output[:length])
-                raise AuthenticationTagMismatchError() from None
+                if isinstance(error, InvalidTag):
+                    raise AuthenticationTagMismatchError() from None
+                raise
             return length
 
     def close(self) -> None:

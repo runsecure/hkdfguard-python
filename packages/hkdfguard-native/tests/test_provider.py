@@ -285,6 +285,32 @@ def test_a_call_in_flight_keeps_the_payload_until_it_finishes() -> None:
     assert provider._payload_is_zeroed
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["key-file", "wrapped"])
+def test_a_call_after_close_is_refused_even_while_another_is_in_flight(wrapped: bool) -> None:
+    native = FakeNativeAead()
+    provider: NativeCryptoProvider | None = None
+    later: list[bytearray] = []
+
+    def close_then_call_again(call: NativeCall) -> NativeStatus | None:
+        if not call.is_probe and call.kind is CallKind.ENCRYPT and provider is not None and not later:
+            value = bytearray(provider.get_value_buffer_length(len(SECRET)))
+            provider.close()
+            later.append(plaintext())
+            with pytest.raises(ObjectClosedError):
+                provider.encrypt(later[0], AAD, value)
+            with pytest.raises(ObjectClosedError):
+                provider.decrypt(bytearray(b"v1:AAAA"), AAD, bytearray(64))
+        return None
+
+    native.intercept = close_then_call_again
+    provider = open_provider(native, AeadAlgorithm.AES_256_GCM, wrapped=wrapped)
+
+    provider.encrypt(plaintext(), AAD, bytearray(provider.get_value_buffer_length(len(SECRET))))
+
+    assert is_zero(later[0])
+    assert len(native.operations()) == 1  # the refused calls never reached native code
+
+
 @pytest.mark.parametrize("algorithm", ALGORITHMS, ids=lambda a: a.name)
 def test_suspension_is_logged_once_then_resumption_once(algorithm: AeadAlgorithm) -> None:
     native = FakeNativeAead()

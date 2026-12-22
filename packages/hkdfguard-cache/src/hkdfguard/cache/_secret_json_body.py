@@ -243,8 +243,9 @@ def _refuse_other_case(reader: JsonReader, expected: str, also_expected: str | N
     # "SecretString") is refused: matched exactly, it would be passed over, and an SDK that matches
     # names ignoring case would read the secret from it into a str. No store sends one, so it means
     # the body isn't what this was written for. Property names are short and not secret; only a name
-    # of about the right length is decoded.
-    if reader.value_length > 4 * max(len(expected), len(also_expected or "")):
+    # that could unescape to the right length is decoded: escaped, a character is at most 6 bytes
+    # (\uXXXX), so a name written wholly in escapes is still compared.
+    if reader.value_length > 6 * max(len(expected), len(also_expected or "")):
         return
     name = reader.get_string()
     for candidate in (expected, also_expected):

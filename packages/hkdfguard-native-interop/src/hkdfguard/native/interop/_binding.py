@@ -38,6 +38,9 @@ def _utf8(value: object, name: str) -> bytes:
 def _algorithm(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"algorithm must be an int (an AeadAlgorithm); it is {type(value).__name__}.")
+    # ctypes keeps only the low 32 bits of an int argument: 2**32 + 1 would reach the library as 1.
+    if not -_INT32_MAX - 1 <= value <= _INT32_MAX:
+        raise ValueError(f"algorithm {value} is out of the native library's range.")
     return int(value)
 
 

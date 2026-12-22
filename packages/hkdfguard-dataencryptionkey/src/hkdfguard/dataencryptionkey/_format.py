@@ -143,7 +143,9 @@ class DefaultFormatProvider(EncryptedFormatProvider):
             raise EncryptedFormatError(self._MALFORMED)
 
         digits = parts[1][1:]
-        if _VERSION.fullmatch(digits) is None or not KeyVersions.is_valid(int(digits)):
+        # No version needs more than 11 characters ("-2147483648"); a longer run of digits is refused
+        # before int(), which raises its own ValueError past 4,300 digits.
+        if len(digits) > 11 or _VERSION.fullmatch(digits) is None or not KeyVersions.is_valid(int(digits)):
             raise EncryptedFormatError(self._MALFORMED)
 
         if not AeadValue.is_canonical(parts[2]):

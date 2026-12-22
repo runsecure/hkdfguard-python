@@ -1,0 +1,288 @@
+# Remediation plan: security review of 2026-12-22
+
+Plan for resolving the findings in [security-review-2026-12-22.md](../security-review-2026-12-22.md).
+Finding IDs (M1-M6, L1-L26) refer to that document; "info" means one of its informational items.
+
+## How the findings are grouped
+
+Findings are grouped by the code they touch and by what is needed to fix them: a Linux container, a
+Mac, a Windows host, a release setting, or a decision shared with the .NET and Java ports. Each group
+is meant to land as one change. Groups are listed in the order to resolve them.
+
+Spot-checked against the code before planning (2026-12-22, commit `17a9ef7`): L3, L15, L20, M5, M6
+and the M4 dependency lists match the review. L20 is in the other-case guard ported from .NET
+`6d6fdbe`, and .NET has the same bound (`SecretJsonBody.cs` line 215).
+
+| # | Group | Findings | Needs | Why this position |
+|---|---|---|---|---|
+| 1 | Quick fixes | L3, L20, L15, L16, L23, L26; info: `GUARDED_RIGHTS`, `algorithm` range check, managed decrypt scratch buffer, DEK generated straight into a `bytearray`, version digit bound | Code and a test each | Each is a few lines with a clear test. L20 is in code that has just landed, and L26 must be fixed before the next tag. |
+| 2 | Release and packaging | M4; info: `check-dist.py` gaps, tag on main | `pyproject.toml` and `check-dist.py` changes; repository settings; PyPI accounts | A published version can't be replaced, and the 23 names must be registered before the first public release. |
+| 3 | Vault generator and reprs | M2, M3 | Generator change, then regenerate the client | M2 is code injection into every consumer, and M3 leaks credentials and KV plaintext into logs. Both are fixed in the generator, so they land together. |
+| 4 | Certificates | M1, L1, L2, L24; info: keyless `verify_mode`, readable plain keys, empty enum strings, OID arc size | Code, fuzz regressions; Linux container | M1 is the most expensive medium finding to exploit against. L1 and L2 are claims the README makes that the code doesn't keep. |
+| 5 | Trusted files | M5, L10, L21; info: `open_trusted` docstring, trailing slash, `NEVER_TRUSTED` SIDs | Linux container with ACL support; Windows host for L10 | `TrustedFile` now guards the Vault TLS files, secrets files and certificates, so a gap here weakens every one of them. |
+| 6 | Native loaders | M6, L9, L22; info: `NativeSessionMemory.reserve` flags | A Mac for M6 and L22; Linux for L9 | Defence in depth around the code that sees every DEK. M6 and L22 can only be checked on a Mac. |
+| 7 | Vault client transport | L4, L5, L13, L14; info: retries, redirect port, `decimal.InvalidOperation`, body size | Code; local hostile-server tests | Robustness against a hostile Vault or proxy. L5 makes secrets silently missing. |
+| 8 | Remote stores and logging | L8, L17; info: Azure `verify_challenge_resource` and `connection_verify`, endpoints from the environment | Code | The one path where a plaintext value becomes a `str` (L8), and the Azure option that sent the bearer token to a hostile URL. |
+| 9 | Pipeline delivery | L7, L18, L19; info: partial sets, `write_dek_async` | Code; Windows host for L19's effects | A truncated delivery reported as complete (L7) and an unchecked output folder (L18). |
+| 10 | Configuration resolver | L11, L12; info: per-case cache, unpickling | Code and docs | Opt-in features (nested expansion, async lookups). The default settings are not affected. |
+| 11 | Format decisions shared with .NET and Java | L6; info: one AAD namespace, key version not authenticated, no freshness | A decision across all three ports | Any change to the AAD changes the wire format. Correct the docstrings now; decide the format change together. |
+| 12 | Scripts | L25 | Linux as root; Windows with a non-admin test account | Test provisioning only, and only exploitable with a misconfigured folder. |
+| 13 | Coverage gaps | The review's "Not covered" list | Each item's own environment | Checks rather than fixes, run alongside the groups above. |
+
+## Group 1. Quick fixes
+
+**Findings:** L3, L20, L15, L16, L23, L26, and these informational items: `GUARDED_RIGHTS` is missing
+`FILE_WRITE_ATTRIBUTES`, `algorithm` is truncated by ctypes, managed decrypt leaves plaintext on a
+non-`InvalidTag` error, the DEK goes through `bytes` at generation, and an unbounded version digit
+count reaches `int()`.
+
+**Why together.** Each is a few lines with an obvious test, and none needs a decision. Each can be its
+own commit if that reads better.
+
+**Status (2026-12-22): done, uncommitted.** Every item has a test that fails without its fix, except
+L23 and `GUARDED_RIGHTS`, whose Windows-only tests didn't run here (their rule is tested everywhere),
+and L26, a workflow setting. Beyond the review: `parse_address` now refuses an `@` anywhere in the
+address (`https://admin:12/34@host` read as host `admin`, port 12), and the random key falls back to
+`os.urandom` where `/dev/urandom` can't be opened. Still to do in .NET: L20's bound in
+`SecretJsonBody`.
+
+**Notes.**
+
+- **L3.** `_enter` must also refuse when `_closed` is set. Test: close with a call in flight, then a
+  new call raises `ObjectClosedError`.
+- **L20.** Compare the unescaped length, or bound by `6 * len` since `\uXXXX` is 6 bytes per
+  character. Test: a `secretString` property written entirely as escapes is refused. Fix .NET's
+  `SecretJsonBody` too.
+- **L15.** Always pass an explicit port, and bracket IPv6 hosts. Tests: `http://[::1]` and
+  `http://[::ffff:7f00:1]/` connect to the address that was validated.
+- **L16.** If the raw address contains `@` anywhere, quote none of it.
+- **L23.** Add `CRYPT_E_REVOKED` and `TRUST_E_EXPLICIT_DISTRUST` to the refusal set. This is testable
+  through the policy function; the real `WinVerifyTrust` result needs Windows (group 13).
+- **L26.** `enable-cache: false` on `setup-uv` in the release `build` job.
+
+## Group 2. Release and packaging
+
+**Findings:** M4, and the `check-dist.py` and tag-on-main informational items.
+
+**Order inside the group.**
+
+1. Pin every sibling dependency to the release (`== X.Y.Z`) in each `pyproject.toml` and in the
+   metapackage. `scripts/check-dist.py` then requires every sibling `Requires-Dist` to name the
+   build's version.
+2. Extend `check-dist.py`: a wheel installs only files under its own subpackage, and the sdist's
+   contents are what is intended (decide whether `tests/` and the encrypted test keys should ship).
+3. Settings, outside the code: a tag ruleset for `v*`, required reviewers on the `pypi` and
+   `github-release` environments, and the trusted-publisher configuration.
+4. Register all 23 distribution names on PyPI before the first public release.
+
+**Decision needed.** Exact pins (`==`) or a range (`>=X.Y.Z,<X.Y+1`). Exact pins match "the 23
+distributions are released together" and make untested mixes impossible; the cost is that every
+release republishes every package.
+
+## Group 3. Vault generator and reprs
+
+**Findings:** M2, M3.
+
+**Order inside the group.**
+
+1. **M2.** Validate `info.version` against `^[0-9A-Za-z.+-]{1,32}$`, pass every path through `doc()`,
+   and refuse path keys outside `^[/A-Za-z0-9_{}.\-]+$`. Add a test that generates from a spec with
+   hostile strings in every field and checks the AST holds only the expected node types.
+2. **M3.** Have the generator emit `repr=False` and a `__repr__` showing the class name and which
+   fields are set, never their values. `JsonValue.__repr__` shows only the kind and size, and
+   serialisation moves from `__str__` to an explicit method (check every caller of `str(json_value)`).
+   `VaultResponse` gets `field(repr=False)` on `data`, `auth` and `wrap_info`.
+3. Regenerate, and review the diff by pattern: it should change only the dataclass decorators and add
+   `__repr__` methods.
+
+**Cross-port.** .NET's generated models are plain classes, so their default `ToString` is the type
+name. Check Java's.
+
+## Group 4. Certificates
+
+**Findings:** M1, L1, L2, L24, and these informational items: keyless server contexts leave
+`verify_mode` at `CERT_NONE`, readable plain keys aren't flagged, empty enum strings fall back to
+defaults, and a long OID arc escapes as `ValueError`.
+
+**Order inside the group.**
+
+1. **M1.** Parse each byte once: keep the children `_read` already parsed rather than re-parsing in
+   `children()` and `octets()`. Add a per-file element budget shared like `IterationBudget`, check
+   `sequence()`'s maximum while iterating, refuse constructed OCTET STRINGs nested more than 3 deep,
+   and bound the OID arc size. Keep the review's two crafted inputs (about 1 MiB each) as regression
+   tests with a time and memory ceiling, and fuzz `_pkcs12.decode` and `decrypt_pem_key`.
+2. **L2.** Split `KeyUri` on `;`, `?` and `&`, and refuse `pin-value` anywhere, ignoring case. Never
+   echo `KeyUri` in a message.
+3. **L1.** Read a provider key file through `TrustedFile` with `file_trust`, require its PEM label
+   (`TSS2 PRIVATE KEY`), and hand `ssl` the vetted bytes through the private temporary folder, as
+   `chain.pem` is. Pass a password callback that fails, so OpenSSL never prompts on the TTY.
+4. **L24, and the informational items.** Document PKCS #1 v1.5 decryption as legacy and steer callers
+   to OAEP; add the `verify_mode` docstring line.
+
+**Decision needed.** L1 suggests limiting `Provider` to `tpm2` and `pkcs11`. That refuses `default`
+and `base`, which today load a plaintext key without `AllowUnprotectedPrivateKey`. Recommended: limit
+it, matching .NET's documented providers. Check that .NET's validator does the same.
+
+## Group 5. Trusted files
+
+**Findings:** M5, L10, L21, and these informational items: the `open_trusted` docstring, a trailing
+slash, and `NEVER_TRUSTED`'s missing SIDs.
+
+**Order inside the group.**
+
+1. **M5.** On Linux, read `system.posix_acl_access` with `os.getxattr` for every component that isn't
+   a symbolic link. Apply the macOS rule to each `ACL_USER` and `ACL_GROUP` entry that grants write,
+   masked by `ACL_MASK`: refuse a grant to anyone but root, a trusted user or a trusted group. Then
+   `fstat` the opened file and compare device, inode, owner and mode with the checked status, which
+   closes the race between the check and the open. Tests run in Docker with real `setfacl` entries on
+   a file and on a folder, as the macOS ACL tests do.
+2. **L10.** Check the path's form on the `GetFullPathNameW` result before expanding short names. Walk
+   the ancestors before opening, and open with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`. Run
+   the path-form check before the constructor probes in `FilePerSecretCache` and
+   `JsonSecretsFileCache`, or drop those probes.
+3. **L21, and the informational items.** Document that POSIX trust relies on what the filesystem
+   reports and that NFSv4 ACLs aren't visible, or refuse network and FUSE mounts using
+   `/proc/self/mountinfo`. Correct the `open_trusted` docstring for POSIX.
+
+**Decisions needed.**
+
+- M5: evaluate ACL entries (recommended: it matches macOS and accepts a harmless ACL), or refuse any
+  component with an extended ACL (simpler, but it refuses legitimate setups).
+- L21: document, or refuse network filesystems. Refusing them may break deployments that keep
+  secrets on NFS.
+- `NEVER_TRUSTED`: add `S-1-5-64-10`, `S-1-18-1`, `S-1-5-80-0` and `S-1-5-13`. This only refuses an
+  operator who names one of them.
+
+**Cross-port.** .NET's `TrustedFile` probably has the same Linux ACL gap: check it.
+
+## Group 6. Native loaders
+
+**Findings:** M6, L9, L22, and the `NativeSessionMemory.reserve` informational item.
+
+**Order inside the group.**
+
+1. **L9** (Linux). Treat an unreadable `/proc/self/environ` as a refusal, or read it once at import.
+   Test: the `None` case is refused.
+2. **M6** (macOS). Call `refuse_shadowing` first, before anything loads a library. Refuse
+   `DYLD_LIBRARY_PATH` and the `DYLD_FALLBACK_*` variables, or check every directory in them as
+   `verify_location` does. After loading, walk `_dyld_image_count` and `_dyld_get_image_name` and
+   require each image to be in the shared cache or a trusted path. Correct the README's claim that
+   dependencies are checked.
+3. **L22** (macOS). Refuse a fat file with more than one ARM64 entry, and check `cpusubtype`. Or read
+   the version from the mapped image after loading.
+4. `NativeSessionMemory.reserve`: pass the "disable hard limit" flags only when asked to.
+
+**Cross-port.** .NET's macOS loader shares M6 and L22's design: fix both together.
+
+## Group 7. Vault client transport
+
+**Findings:** L4, L5, L13, L14, and these informational items: retries, the redirect port,
+`decimal.InvalidOperation`, and building a whole `JsonValue` from a 32 MiB body.
+
+**Notes.**
+
+- **L4.** A watchdog shuts the socket down at the deadline, and the deadline is checked after
+  `getresponse()` and after each `readinto`, so a late success is refused. Test against the local
+  slow server the review describes.
+- **L5.** A 404 means "missing" only with Vault's error shape (an empty `errors` array) or KV v2's
+  `data.metadata`. Anything else raises `VaultRequestError`. This is in the cache and pipeline
+  packages.
+- **L13.** Move the "certificate isn't verified" warning into `VaultConnector.__init__`, and include
+  `check_hostname=False`.
+- **L14.** Cap the error entries used in messages (for example 8 entries of 512 characters), replace
+  control characters, and keep the full list on `.errors`.
+- **Retries.** Match the single-use paths after normalising them (trailing slash, namespace prefix),
+  and don't replay a non-idempotent POST.
+
+## Group 8. Remote stores and logging
+
+**Findings:** L8, L17, and these informational items: Azure's `verify_challenge_resource` and
+`connection_verify`, and endpoints taken from the environment.
+
+**Notes.**
+
+- **L8.** On a capturing request, blank a top-level `value` whatever the status. This is in both
+  Azure `_capture.py` copies.
+- **L17.** Drop the name from `ValueError` messages, or format it with `!r`. This includes the
+  "answered a request for secret" errors added from .NET `6d6fdbe`, which interpolate a name the
+  store supplied.
+- **Azure options.** Add `verify_challenge_resource` and `connection_verify` to `_REFUSED_OPTIONS`.
+  The review saw a hostile `vault_url` receive the bearer token with the first one off, so treat it as
+  a low finding, not informational. Also refuse a `vault_url` with a path or query.
+- **Endpoints.** Document that the AWS writer honours `AWS_ENDPOINT_URL` and `AWS_CA_BUNDLE`, and the
+  Google writer any `api_endpoint`. Consider refusing `http://`.
+
+## Group 9. Pipeline delivery
+
+**Findings:** L7, L18, L19, and these informational items: partial sets and `write_dek_async`.
+
+**Notes.**
+
+- **L7.** Loop until every byte is written when `write` returns a count; raise on a short count that
+  makes no progress. The same applies to `write_dek` in the managed provider. Fix the README examples
+  to check the child's exit code.
+- **L18.** Create the folder with an explicit mode. Refuse a folder that is a symbolic link or not
+  owned by the current user, and write and rename with `dir_fd`.
+- **L19.** Refuse names ending in `.` and the DOS device names, with or without an extension, in both
+  the writer and `FilePerSecretCache.is_valid_name`. Refusing them on every platform keeps the rule the
+  same everywhere. Check .NET's rule.
+- **Partial sets (decision).** A strict mode that refuses to deliver a partial set, and a
+  write-to-sibling-then-rename for the folder. Recommended: strict by default, to match "a set is
+  delivered whole".
+
+## Group 10. Configuration resolver
+
+**Findings:** L11, L12, and the per-case cache and unpickling informational items.
+
+- **L11.** Add a security warning to the `max_resolution_depth` docstring and how-to. Consider
+  allowing nested expansion only for providers marked as template-trusted (decision).
+- **L12.** Decrypt each key from the source `_find_source_async` already found, rather than asking
+  every source again synchronously.
+- `invalidate` drops every case spelling of a name; `ConfigurationKeyError` gets `__reduce__`.
+
+## Group 11. Format decisions shared with .NET and Java
+
+**Findings:** L6, and these informational items: one AAD namespace, key version not authenticated,
+no freshness.
+
+- **Now:** correct the `FilePerSecretCache` docstring, which says each case spelling is
+  authenticated separately. Decide whether the cache refuses a folder holding two files that differ
+  only in case. Recommended: refuse it, since it changes no format.
+- **Later, across the three ports:** whether the AAD should carry the exact name, the key version, or
+  a namespace per use. Any of these is a format version step.
+
+## Group 12. Scripts
+
+**Findings:** L25.
+
+- Linux: assert `KEY_DIR` is root-owned with no group or other write, refuse symbolic links, and use
+  `chgrp -h`.
+- Windows: remove the test account's ACE before deleting, so it can't swap in a junction.
+
+## Group 13. Coverage gaps
+
+Checks from the review's "Not covered" list, run alongside the groups above:
+
+- [ ] `uv audit` or `pip-audit` against `uv.lock`, and check the lower bounds in each `pyproject.toml`
+  (can run now).
+- [ ] Repository and PyPI settings, and PyPI name ownership (group 2).
+- [ ] Windows runs of L10, L19, L23, L24 and L25's Windows half; Mac runs of M6, L22 and L24.
+- [ ] Whether a TCTI environment variable or config can name an arbitrary tpm2-tss module path.
+- [ ] The native library's C ABI: the `int` length types, hardening calls and memory locking (in the
+  native library's repository).
+- [ ] Real services: Vault, the cloud stores, `tpm2` and `pkcs11` providers, an on-path TLS setup.
+- [ ] Cross-port: which findings the .NET and Java ports share. Known so far: L20 (.NET, confirmed).
+  Likely: M5, M6, L22, L3, L4, L5, L7, L17.
+
+## Decisions to make before starting
+
+| Group | Decision | Recommended |
+|---|---|---|
+| 2 | Exact sibling pins, or a range | Exact (`==`) |
+| 2 | Whether sdists ship `tests/` and the encrypted test keys | Decide before the first public release |
+| 4 | Limit `Provider` to `tpm2` and `pkcs11` | Yes |
+| 5 | Evaluate Linux ACL entries, or refuse any extended ACL | Evaluate, as macOS does |
+| 5 | Document or refuse network filesystems | Document |
+| 9 | Strict delivery that refuses a partial set | Strict by default |
+| 10 | Nested expansion only for template-trusted providers | Warning now; restrict if the option is used |
+| 11 | Refuse a folder holding two files that differ only in case | Yes |
