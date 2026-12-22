@@ -116,6 +116,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
             ``max_file_length`` isn't an ``int``
         :raises ValueError: ``file_path`` is empty or holds a NUL, or ``max_file_length`` isn't positive
         :raises FileNotFoundError: ``file_path`` doesn't name an existing file
+        :raises PermissionError: on Windows, ``file_path`` isn't on a local fixed drive
         """
         path = TrustedFile.require_path(file_path, "secrets file")
         TrustedFile.require_trust(trust)
@@ -129,6 +130,8 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
             raise ValueError(f"max_file_length must be positive; it is {max_file_length}.")
 
         self._file_path: Final = os.path.abspath(path)
+        # On Windows, a UNC or network path is refused before it's looked up, so no server it names is contacted.
+        TrustedFile.require_local_path(self._file_path)
         if not os.path.isfile(self._file_path):
             raise FileNotFoundError(f"The secrets file '{self._file_path}' doesn't exist.")
 

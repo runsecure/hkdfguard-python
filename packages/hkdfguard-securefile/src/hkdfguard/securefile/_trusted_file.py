@@ -129,14 +129,15 @@ class TrustedFile:
     @staticmethod
     @contextmanager
     def open_trusted(path: str, trust: KeyFileTrust) -> Iterator[OpenedFile]:
-        """Opens ``path`` for reading once the platform's checks have passed, refusing it if another
-        process has it open for writing; while it's open, no one can open it for writing. Closed when
-        the ``with`` block ends. ``path`` must already have passed :meth:`require_path`, and ``trust``
+        """Opens ``path`` for reading once the platform's checks have passed. On Windows it is refused
+        if another process has it open for writing, and while it's open no one can open it for
+        writing. On Linux and macOS neither holds - POSIX has no such sharing mode - but only root
+        and trusted principals could write it. Closed when the ``with`` block ends. ``path`` must already have passed :meth:`require_path`, and ``trust``
         :meth:`require_trust`.
 
         :raises FileNotFoundError: the file, or a folder in its path, doesn't exist
         :raises PermissionError: this account may not read it, or its location isn't trusted
-        :raises OSError: another process has it open for writing
+        :raises OSError: another process has it open for writing (Windows)
         :raises ValueError: ``trust`` names a principal that can't be trusted
         :raises NotImplementedError: not Windows, Linux or an Apple silicon Mac
         """
@@ -164,35 +165,56 @@ class TrustedFile:
         # Wires the WindowsKeyFileChecks policy to real files; exercised by the Windows-only real-file tests.
         trusted = WindowsKeyFileChecks.trusted_principals(trust, _win32.canonical_sid, _win32.account_name)
         # GetFullPathNameW resolves a relative path against the working directory, as .NET's
-        # Path.GetFullPath does, and the short names in it are then expanded.
-        full = _win32.full_path(path)
-        WindowsKeyFileChecks.verify_path_form(full, DriveType.NETWORK if full.startswith("\\\\")
-                                              else DriveType.from_win32(_win32.drive_type(PureWindowsPath(full).anchor)))
+        # Path.GetFullPath does. Its form is checked before anything looks the path up - expanding a
+        # short name included, which would contact the server a UNC path names - and the short names
+        # are expanded only then.
+        full = _win32.expand_short_names(TrustedFile._windows_local_path(path))
+
+        # The folders first, by path, from the file's own up to the drive root: a file in a folder an
+        # untrusted principal controls is refused whether or not it's there, and before it's opened.
+        # No untrusted principal can then change them, and the final-path check ties them to the
+        # folders the file is opened through.
+        folder = PureWindowsPath(full).parent
+        while True:
+            name = str(folder)
+            security = _win32.security_descriptor_of(name)
+            if folder.parent == folder:
+                WindowsKeyFileChecks.verify_trusted_only(security, full, name, WindowsKeyFileChecks.GUARDED_ROOT_RIGHTS, trusted,
+                                                         account_name=_win32.account_name)
+                break
+
+            WindowsKeyFileChecks.verify_not_reparse_point(_win32.file_attributes(name), full, name)
+            WindowsKeyFileChecks.verify_trusted_only(security, full, name, WindowsKeyFileChecks.GUARDED_RIGHTS, trusted,
+                                                     account_name=_win32.account_name)
+            folder = folder.parent
 
         # Read sharing only: refused if another process has it open for writing, and no one can open
         # it for writing while it's read.
         with _win32.open_file(full) as file:
             WindowsKeyFileChecks.verify_final_path(full, file.final_path())
-
-            # The file through its own handle; the folders by path, which the final-path check ties to
-            # the folders it was opened through, and which no untrusted principal can then change.
+            # The file through its own handle.
             WindowsKeyFileChecks.verify_trusted_only(file.security_descriptor(), full, full, WindowsKeyFileChecks.GUARDED_FILE_RIGHTS, trusted,
                                                      account_name=_win32.account_name)
-            folder = PureWindowsPath(full).parent
-            while True:
-                name = str(folder)
-                security = _win32.security_descriptor_of(name)
-                if folder.parent == folder:
-                    WindowsKeyFileChecks.verify_trusted_only(security, full, name, WindowsKeyFileChecks.GUARDED_ROOT_RIGHTS, trusted,
-                                                             account_name=_win32.account_name)
-                    break
-
-                WindowsKeyFileChecks.verify_not_reparse_point(_win32.file_attributes(name), full, name)
-                WindowsKeyFileChecks.verify_trusted_only(security, full, name, WindowsKeyFileChecks.GUARDED_RIGHTS, trusted,
-                                                         account_name=_win32.account_name)
-                folder = folder.parent
-
             yield OpenedFile(file.readinto, full)
+
+    @staticmethod
+    def _windows_local_path(path: str) -> str:
+        absolute = _win32.absolute_path(path)
+        WindowsKeyFileChecks.verify_path_form(absolute, DriveType.NETWORK if absolute.startswith(("\\\\", "//"))
+                                              else DriveType.from_win32(_win32.drive_type(PureWindowsPath(absolute).anchor)))
+        return absolute
+
+    @staticmethod
+    def require_local_path(path: str) -> None:
+        """On Windows, refuses a path that isn't on a local fixed drive - a UNC or device path, or a
+        network, removable or optical drive - as :meth:`read` would, without looking it up: for a
+        caller about to probe the path itself. Elsewhere it does nothing; :meth:`read` checks there.
+
+        :raises PermissionError: it isn't on a local fixed drive
+        :raises OSError: it can't be made absolute
+        """
+        if sys.platform == "win32":
+            TrustedFile._windows_local_path(path)
 
     @staticmethod
     @contextmanager
@@ -204,12 +226,24 @@ class TrustedFile:
         else:
             working_directory = os.getcwd()
             absolute = working_directory + path if working_directory.endswith("/") else f"{working_directory}/{path}"
-        resolved = UnixKeyFileChecks.resolve_trusted(absolute, trust, _unix.status_or_none, _unix.read_link)
+        checked: dict[str, _unix.UnixFileStatus | None] = {}
+
+        def status(candidate: str) -> _unix.UnixFileStatus | None:
+            checked[candidate] = found = _unix.status_or_none(candidate)
+            return found
+
+        resolved = UnixKeyFileChecks.resolve_trusted(absolute, trust, status, _unix.read_link)
 
         # resolved holds no symbolic link, so O_NOFOLLOW changes nothing for a file that passed; it
-        # only makes certain the last component is still not one when it is opened.
-        descriptor = os.open(resolved, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        # only makes certain the last component is still not one when it is opened. O_NONBLOCK: a
+        # FIFO swapped in after the check opens at once, to be refused below, rather than blocking.
+        descriptor = os.open(resolved, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
         with open(descriptor, "rb", buffering=0) as file:
+            final = checked[resolved]
+            if final is None or not _unix.same_file(final, os.fstat(descriptor)):
+                raise PermissionError(f"Key file '{path}' changed between its checks and its opening: '{resolved}' is no longer the file "
+                                      "that was checked. Keep key files where only root (or a trusted deployer, see KeyFileTrust) can write.")
+            os.set_blocking(descriptor, True)
             yield OpenedFile(file.readinto, path)
 
     @staticmethod

@@ -103,6 +103,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
             or ``folder_path`` isn't a ``str`` path, or ``trust`` isn't a ``KeyFileTrust``
         :raises ValueError: ``folder_path`` is empty or holds a NUL
         :raises FileNotFoundError: ``folder_path`` doesn't name an existing folder
+        :raises PermissionError: on Windows, ``folder_path`` isn't on a local fixed drive
         """
         folder = TrustedFile.require_path(folder_path, "secrets folder")
         TrustedFile.require_trust(trust)
@@ -112,6 +113,8 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
             raise TypeError("format_provider must not be None.")
 
         self._folder_path: Final = os.path.abspath(folder)
+        # On Windows, a UNC or network path is refused before it's looked up, so no server it names is contacted.
+        TrustedFile.require_local_path(self._folder_path)
         if not os.path.isdir(self._folder_path):
             raise FileNotFoundError(f"The secrets folder '{self._folder_path}' doesn't exist.")
 

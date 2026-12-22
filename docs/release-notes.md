@@ -228,6 +228,28 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   read-only grants and inherit-only entries are ignored. **A key file, TLS file or install folder
   with such an entry is now refused**; remove it with `chmod -a`.
 
+- **Linux POSIX ACLs are enforced, and the opened file must be the one checked.** On Linux,
+  `TrustedFile` read only the mode bits. With an ACL those show only the mask, so a folder
+  `root:deploy 0775`, with `deploy` trusted and a leftover `setfacl -m u:www-data:rwx`, passed while
+  `www-data` could replace what was in it. `TrustedFile` now reads each path's
+  `system.posix_acl_access` and refuses a named user or group entry with write, after the mask, for
+  anyone but root, a trusted user or a trusted group. **A file or folder with such an entry is now
+  refused**; remove it with `setfacl -x`. On Linux and macOS the opened file is then matched to the
+  checked one (device, inode, owner and mode), and is opened without blocking, so a FIFO swapped in
+  can't hang the read. A path that names a file as a folder (`/etc/app/key/`) is refused, as the
+  kernel refuses it. The checks trust what the filesystem reports: keep these files off NFS, SMB and
+  FUSE mounts, whose NFSv4 ACLs and ownership the checks can't vouch for.
+
+- **Windows `TrustedFile` checks a path's form before looking it up.** A UNC path holding a short
+  name (`\\server\share\x~1`) went to `GetLongPathNameW`, which contacts the server, before UNC
+  paths were refused; the file was opened before its folders were checked, so a missing file in an
+  untrusted folder was reported missing rather than refused. Now the form is checked on
+  `GetFullPathNameW`'s string alone, the folders before the open, and the file is opened with
+  `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`. `FilePerSecretCache` and `JsonSecretsFileCache`
+  check the form before their constructors look the path up (`TrustedFile.require_local_path`).
+  `NEVER_TRUSTED` adds All Services, Terminal Server User, NTLM Authentication and Authentication
+  authority asserted identity.
+
 - **macOS checks the native library's revocation.** After the signature check, the loader runs it
   again with `kSecCSEnforceRevocationChecks`. A signing certificate or notarization macOS reports
   revoked is refused; any other result, such as no network, lets the library load, as on Windows.

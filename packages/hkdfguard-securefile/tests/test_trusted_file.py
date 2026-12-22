@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import errno
 import io
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hkdfguard.securefile import FileTooLargeError, KeyFileTrust, TrustedFile
+from hkdfguard.securefile._unix import UnixKeyFileChecks
 from hkdfguard_test_support import current_user_trust, trusted_directory
 
 IS_WINDOWS = sys.platform == "win32"
@@ -285,3 +289,79 @@ def test_an_acl_entry_that_denies_or_only_reads_is_accepted() -> None:
         _chmod_acl(directory, "user:nobody allow list")
         _chmod_acl(directory, "user:nobody allow add_file,only_inherit,file_inherit")
         assert bytes(TrustedFile.read(file, current_user_trust(), 1024)) == b"key"
+
+
+# --- Linux POSIX ACLs -----------------------------------------------------------------------------
+
+
+def _set_posix_acl(path: Path, *named: tuple[int, int, int], mask: int = 7) -> None:
+    """setfacl's own write: the base entries from the path's mode, the named entries, and a mask, in
+    the order the kernel requires - by tag, then id."""
+    mode = path.stat().st_mode
+    no_id = 0xFFFFFFFF
+    entries = sorted([(0x01, (mode >> 6) & 7, no_id), *named, (0x04, (mode >> 3) & 7, no_id), (0x10, mask, no_id), (0x20, mode & 7, no_id)],
+                     key=lambda entry: (entry[0], entry[2]))
+    data = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+    try:
+        os.setxattr(path, "system.posix_acl_access", data)  # type: ignore[attr-defined,unused-ignore]
+    except OSError as error:
+        if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            pytest.skip("This filesystem has no POSIX ACLs.")
+        raise
+
+
+linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux only: POSIX ACLs")
+NOBODY = 65534
+
+
+@linux_only
+@pytest.mark.parametrize("on_folder", [False, True])
+def test_a_posix_acl_entry_letting_another_account_write_is_refused_where_the_mode_bits_pass(on_folder: bool) -> None:
+    # The review's case: the folder's group is trusted, so its group-write bit - the ACL's mask - passes.
+    with trusted_directory() as directory:
+        file = directory / "v1.key"
+        file.write_bytes(b"key")
+        target = directory if on_folder else file
+        target.chmod(0o775 if on_folder else 0o664)
+        assert TrustedFile.read(file, current_user_trust(), 1024) == b"key"
+        for named in ((0x02, 7, NOBODY), (0x08, 6, NOBODY)):
+            _set_posix_acl(target, named)
+            with pytest.raises(PermissionError, match=f"lets (uid|group) {NOBODY} change it \\(remove it with setfacl -x\\)"):
+                TrustedFile.read(file, current_user_trust(), 1024)
+
+
+@linux_only
+def test_a_posix_acl_entry_that_only_reads_or_is_masked_is_accepted() -> None:
+    with trusted_directory() as directory:
+        file = directory / "v1.key"
+        file.write_bytes(b"key")
+        _set_posix_acl(file, (0x02, 4, NOBODY))
+        _set_posix_acl(directory, (0x02, 7, NOBODY), (0x08, 7, NOBODY), mask=5)
+        assert TrustedFile.read(file, current_user_trust(), 1024) == b"key"
+
+
+# --- The file opened is the file checked -------------------------------------------------------------
+
+
+@unix_only
+@pytest.mark.parametrize("swap", ["replace", "fifo"])
+def test_a_file_swapped_between_the_checks_and_the_open_is_refused(monkeypatch: pytest.MonkeyPatch, swap: str) -> None:
+    resolve = UnixKeyFileChecks.resolve_trusted
+
+    def resolve_then_swap(*arguments: Any) -> str:
+        resolved = resolve(*arguments)
+        # Made beside it, then moved over it, so it can't be given the checked file's freed inode.
+        replacement = resolved + ".new"
+        if swap == "fifo":
+            os.mkfifo(replacement)  # type: ignore[attr-defined,unused-ignore]
+        else:
+            Path(replacement).write_bytes(b"other")
+        os.replace(replacement, resolved)
+        return resolved
+
+    with trusted_directory() as directory:
+        file = directory / "v1.key"
+        file.write_bytes(b"key")
+        monkeypatch.setattr(UnixKeyFileChecks, "resolve_trusted", staticmethod(resolve_then_swap))
+        with pytest.raises(PermissionError, match="changed between its checks and its opening"):
+            TrustedFile.read(file, current_user_trust(), 1024)

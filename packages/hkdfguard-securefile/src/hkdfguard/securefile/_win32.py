@@ -38,6 +38,8 @@ _FILE_SHARE_READ: Final = 0x1
 _OPEN_EXISTING: Final = 3
 _FILE_ATTRIBUTE_NORMAL: Final = 0x80
 _FILE_FLAG_SEQUENTIAL_SCAN: Final = 0x08000000
+_SECURITY_SQOS_PRESENT: Final = 0x00100000
+_SECURITY_IDENTIFICATION: Final = 0x00010000
 _FINAL_PATH_FLAGS: Final = 0  # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
 
 _SE_FILE_OBJECT: Final = 1
@@ -132,11 +134,9 @@ def _local_free(pointer: int | None) -> None:
 # --- Paths ---------------------------------------------------------------------------------------
 
 
-def full_path(path: str) -> str:
-    """What .NET's Path.GetFullPath returns: GetFullPathNameW's absolute, normalized form (a relative
-    path resolved against the working directory), with every 8.3 short name that exists on disk
-    expanded to its long name. A short name for something that doesn't exist stays short, and the
-    final-path check then refuses it.
+def absolute_path(path: str) -> str:
+    """GetFullPathNameW's absolute, normalized form of ``path`` (a relative path resolved against the
+    working directory): string work alone, which touches no file, drive or server.
 
     :raises OSError: the path can't be made absolute
     """
@@ -144,13 +144,19 @@ def full_path(path: str) -> str:
     length = _kernel32().GetFullPathNameW(path, _MAX_PATH_CHARS, buffer, None)
     if length <= 0 or length >= _MAX_PATH_CHARS:
         raise OSError(f"Could not make '{path}' an absolute path (error {_last_error()}).")
-    full = buffer.value
-    return full if "~" not in full else _expand_short_names(full)
+    return buffer.value
 
 
-def _expand_short_names(full: str) -> str:
-    """Expands the longest leading part of ``full`` that exists, as .NET does: GetLongPathNameW fails
-    outright for a path whose last component is missing."""
+def expand_short_names(full: str) -> str:
+    """What .NET's Path.GetFullPath returns for :func:`absolute_path`'s answer: every 8.3 short name
+    that exists on disk expanded to its long name. GetLongPathNameW looks each one up, so ``full``
+    must already have passed the path-form check - a UNC path would reach its server. A short name
+    for something that doesn't exist stays short, and the final-path check then refuses it.
+
+    Expands the longest leading part that exists, as .NET does: GetLongPathNameW fails outright for
+    a path whose last component is missing."""
+    if "~" not in full:
+        return full
     prefix = full
     rest = ""
     while True:
@@ -194,8 +200,11 @@ def open_file(path: str) -> OpenFile:
     :raises PermissionError: this account may not read it (or it is a folder)
     :raises OSError: another process has it open for writing, or it can't be opened
     """
+    # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: should the path ever reach a named pipe, its
+    # server may identify this process but not act as it.
     handle = _kernel32().CreateFileW(path, _GENERIC_READ, _FILE_SHARE_READ, None, _OPEN_EXISTING,
-                                     _FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_SEQUENTIAL_SCAN, None)
+                                     _FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_SEQUENTIAL_SCAN | _SECURITY_SQOS_PRESENT | _SECURITY_IDENTIFICATION,
+                                     None)
     error = _last_error()
     # INVALID_HANDLE_VALUE is -1: all bits set in a pointer-sized value.
     if handle is not None and handle != c_void_p(-1).value:

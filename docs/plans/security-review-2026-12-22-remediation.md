@@ -196,6 +196,23 @@ slash, and `NEVER_TRUSTED`'s missing SIDs.
 
 **Cross-port.** .NET's `TrustedFile` probably has the same Linux ACL gap: check it.
 
+**Status (2026-12-22): done, uncommitted.** Decisions taken: M5 evaluates ACL entries; L21 is
+documented, not refused; the four SIDs are added; sticky folders are unchanged until a cluster's
+secret-mount mode is confirmed. .NET has no `posix_acl` read either: the same gap is there.
+
+- M5: `_linux_acl.py` parses `system.posix_acl_access` (named entries after the mask; an unknown
+  version, tag or length grants an unknown principal, never trusted). `_open_unix` matches `fstat` to
+  the checked status (device, inode, owner, group, mode, regular file) and opens with `O_NONBLOCK`,
+  restored after the match. In Docker the ACL and swap tests fail on the old code, and its FIFO case
+  hung the old read.
+- A trailing slash (or `/.`) after a file is now `FileNotFoundError`, as the kernel's `ENOTDIR`.
+- L10: `absolute_path` (string work only), the form check, then `expand_short_names`; the folder walk
+  moved before `CreateFileW`, which now passes the SQOS flags. `FILE_FLAG_OPEN_REPARSE_POINT` and a
+  `GetFileType` check were not added: the final-path check already refuses a redirected open, and a
+  pipe needs a device path the form check refuses. Tested with the Win32 calls faked; **not run on
+  Windows**.
+- `open_trusted`'s docstring no longer claims POSIX write exclusion.
+
 ## Group 6. Native loaders
 
 **Findings:** M6, L9, L22, and the `NativeSessionMemory.reserve` informational item.

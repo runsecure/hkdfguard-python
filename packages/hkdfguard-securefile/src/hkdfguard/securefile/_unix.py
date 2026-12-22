@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import ClassVar, Final
 
-from hkdfguard.securefile._macos_acl import AclWriteGrant, write_grants
+from hkdfguard.securefile import _linux_acl, _macos_acl
+from hkdfguard.securefile._macos_acl import AclWriteGrant
 from hkdfguard.securefile._trust import KeyFileTrust
 
 
@@ -41,8 +42,11 @@ class UnixFileStatus:
     type: UnixFileType
     """What kind of file it is - a symbolic link is reported as such, never followed."""
     acl_write_grants: tuple[AclWriteGrant, ...] = ()
-    """Whom an allow entry of its macOS extended ACL gives a write right; empty when nobody, and
-    always on Linux."""
+    """Whom its ACL lets write that the mode bits don't show: an allow entry of a macOS extended
+    ACL, or a named entry of a Linux POSIX access ACL that its mask lets through; empty when nobody."""
+    device: int = 0
+    inode: int = 0
+    """Which file it is (``st_dev`` and ``st_ino``), so the file opened can be matched to the one checked."""
 
 
 class UnixKeyFileChecks:
@@ -50,13 +54,19 @@ class UnixKeyFileChecks:
     kernel would, from ``/``, checking everything it passes through. Every directory and the file
     itself must be owned by root or a :attr:`KeyFileTrust.unix_user_ids` user, must not be writable by
     others, and may be writable by its group only if that is a :attr:`KeyFileTrust.unix_group_ids`
-    group. A symbolic link is followed only if a trusted user owns it, and its target is then checked
+    group. An ACL entry - macOS extended, or Linux POSIX - that lets anyone else write is refused
+    too. A symbolic link is followed only if a trusted user owns it, and its target is then checked
     in turn - so macOS's root-owned /etc to private/etc works, and a link anyone else made doesn't.
     Nothing under /tmp, /var/tmp or another world-writable directory passes, sticky or not.
 
-    The path is checked before it is opened, not through the opened descriptor. That is enough:
-    nobody untrusted can write to any directory on the resolved path, or to the file, so nobody
-    untrusted can change what it resolves to between the check and the open.
+    The path is checked before it is opened: nobody untrusted can write to any directory on the
+    resolved path, or to the file, so nobody untrusted can change what it resolves to between the
+    check and the open. The opened file is then matched to the one checked, by device, inode,
+    owner and mode, in case something the checks can't see did.
+
+    The checks trust what the filesystem reports. On NFS, SMB, FUSE or removable media, the owner and
+    mode come from another machine, a user-space process or whoever made the medium, and NFSv4 ACLs
+    aren't read at all: keep key files on a local filesystem.
     """
 
     MAX_SYMBOLIC_LINKS: Final = 40
@@ -93,11 +103,13 @@ class UnixKeyFileChecks:
 
         while pending:
             name = pending.pop()
-            if name in ("", "."):
-                continue
-
+            # Checked before "" and "." are skipped: "file/" and "file/." name no directory, and the
+            # kernel refuses them (ENOTDIR).
             if resolved_type != UnixFileType.DIRECTORY:
                 raise FileNotFoundError(f"Key file '{path}' runs through '{resolved}', which is not a directory.")
+
+            if name in ("", "."):
+                continue
 
             if name == "..":
                 # resolved never contains a symbolic link, so its parent is its lexical parent.
@@ -150,8 +162,9 @@ class UnixKeyFileChecks:
             trusted = (grant.id in trust.unix_group_ids if grant.is_group
                        else grant != AclWriteGrant.UNKNOWN and UnixKeyFileChecks._is_trusted_user(grant.id, trust))
             if not trusted:
+                remedy = "setfacl -x" if sys.platform.startswith("linux") else "chmod -a"
                 raise UnixKeyFileChecks._untrusted(path, f"'{candidate}' has an access control list entry that lets {grant} change it (remove it "
-                                                         "with chmod -a)")
+                                                         f"with {remedy})")
 
     @staticmethod
     def _is_trusted_user(uid: int, trust: KeyFileTrust) -> bool:
@@ -202,8 +215,20 @@ def status_or_none(path: str) -> UnixFileStatus | None:
     kind = (UnixFileType.REGULAR_FILE if stat.S_ISREG(mode) else UnixFileType.DIRECTORY if stat.S_ISDIR(mode)
             else UnixFileType.SYMBOLIC_LINK if stat.S_ISLNK(mode) else UnixFileType.OTHER)
     # A symbolic link's own ACL decides nothing: only its owner is checked, then its target.
-    grants = write_grants(path) if sys.platform == "darwin" and kind is not UnixFileType.SYMBOLIC_LINK else ()
-    return UnixFileStatus(info.st_uid, info.st_gid, stat.S_IMODE(mode), kind, grants)
+    grants: tuple[AclWriteGrant, ...] = ()
+    if kind is not UnixFileType.SYMBOLIC_LINK:
+        if sys.platform == "darwin":
+            grants = _macos_acl.write_grants(path)
+        elif sys.platform.startswith("linux"):
+            grants = _linux_acl.write_grants(path)
+    return UnixFileStatus(info.st_uid, info.st_gid, stat.S_IMODE(mode), kind, grants, info.st_dev, info.st_ino)
+
+
+def same_file(checked: UnixFileStatus, opened: os.stat_result) -> bool:
+    """Whether ``opened`` (fstat of the descriptor) is the regular file ``checked`` described, with
+    the owner and mode it was checked with."""
+    return (stat.S_ISREG(opened.st_mode) and checked.type is UnixFileType.REGULAR_FILE and (opened.st_dev, opened.st_ino) == (checked.device, checked.inode)
+            and opened.st_uid == checked.owner_id and opened.st_gid == checked.group_id and stat.S_IMODE(opened.st_mode) == checked.mode)
 
 
 def read_link(path: str) -> str | None:
