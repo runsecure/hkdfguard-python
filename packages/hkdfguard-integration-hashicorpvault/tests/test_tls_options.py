@@ -263,8 +263,10 @@ def test_a_store_of_several_keys_needs_an_alias_and_presents_the_one_it_names(pk
     store.unlink(missing_ok=True)
     keytool = shutil.which("keytool")
     assert keytool is not None
+    # RSA, not EC: keytool before JDK 15 writes ecdsa-with-SHA256 with NULL parameters, which RFC 5758
+    # forbids and cryptography refuses before the loader ever counts the keys.
     for alias in ("first", "second"):
-        subprocess.run([keytool, "-genkeypair", "-alias", alias, "-keyalg", "EC", "-groupname", "secp256r1", "-dname", f"CN={alias}",
+        subprocess.run([keytool, "-genkeypair", "-alias", alias, "-keyalg", "RSA", "-keysize", "2048", "-dname", f"CN={alias}",
                         "-storetype", "PKCS12", "-keystore", str(store), "-storepass", PASSWORD, "-validity", "2"], check=True, capture_output=True)
     password = VaultTlsOptions.protect_password(protector, PASSWORD)
     with pytest.raises(ValueError, match="more than one private key"):

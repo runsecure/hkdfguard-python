@@ -465,10 +465,11 @@ def wrap_from(directory: Path, service: str, write_dek: Callable[[IO[bytes]], No
     with subprocess.Popen([tool, "wrap", "--key-file-path", path, "--service-name", service, "--dek-stdin"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0) as wrap:
         assert wrap.stdin is not None
-        try:
+        # A broken pipe means the tool exited before reading it all: its exit status and output, below, say why.
+        with contextlib.suppress(BrokenPipeError):
             write_dek(wrap.stdin)
-        finally:
-            wrap.stdin.close()
+        # communicate() closes stdin, so the tool sees the end of its input, then collects its output.
+        # (Closing stdin here first would make communicate() flush a closed pipe and raise ValueError.)
         output, _ = wrap.communicate(timeout=HKDFGUARD_TOOL_TIMEOUT)
     assert wrap.returncode == 0, f"hkdfguard wrap exited {wrap.returncode}: {output.decode(errors='replace')}"
     return path

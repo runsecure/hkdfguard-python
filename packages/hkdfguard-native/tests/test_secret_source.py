@@ -253,7 +253,8 @@ def test_a_certificate_loader_opens_a_pfx_with_its_password_from_the_source() ->
     from hkdfguard_test_support import trusted_directory
 
     certificate = self_signed(rsa_key())
-    # A folder TrustedFile accepts: on Windows pytest's tmp_path grants OWNER RIGHTS, which it refuses.
+    # A folder TrustedFile accepts: on Windows pytest's tmp_path grants OWNER RIGHTS, and on Linux it is
+    # beneath a /tmp every account can write to; TrustedFile refuses both.
     with trusted_directory() as directory:
         path = directory / "tls.pfx"
         path.write_bytes(pkcs12.serialize_key_and_certificates(b"tls", rsa_key(), certificate, None,
