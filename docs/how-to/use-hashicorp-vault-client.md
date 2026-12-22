@@ -62,8 +62,8 @@ A store's password is given encrypted, by a protector on your key ring created f
 the store is read. To supply your own `ssl.SSLContext` instead, set `ssl_context`. You can't combine
 the two.
 
-The transit key wrapper and the secret cache take the same `VaultTlsOptions` through their own
-`tls` option.
+The secret cache and the pipeline writer take the same `VaultTlsOptions` through their own `tls`
+option.
 
 > **Security:** The address must be `https`. Plain `http` is allowed only on a loopback address (a
 > local Vault Agent or dev server), or when you set `allow_unencrypted_http`, because every request
@@ -91,8 +91,7 @@ asks it for a protected token on every request.
 These are the same token types `HashiCorpVaultSecretCache` takes. A protected token only works for
 the protector it was protected with, though. The cache's purpose
 (`HashiCorpVaultSecretCache.TOKEN_PURPOSE`) isn't the client's, so protect a token separately for
-each. The transit key wrapper takes a `VaultTokenSource` instead, because it runs before there is a
-key ring.
+each. The pipeline writer takes a `VaultTokenSource` instead, because a pipeline has no key ring.
 
 ## 4. Call Vault
 
@@ -184,7 +183,7 @@ can't use it as it is.
 
 A request fails with `VaultResponseError` when Vault refuses it, carrying Vault's status and error
 messages. A redirect the client won't follow fails with `VaultRedirectError`. Both are a
-`VaultRequestError`, which the cache and the transit key wrapper fail with too.
+`VaultRequestError`, which the cache and the pipeline writer fail with too.
 
 A request that gets no answer fails with the `OSError` or `http.client.HTTPException` the
 connection raised. One that outlives `request_timeout` (60 seconds by default) fails with

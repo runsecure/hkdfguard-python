@@ -8,16 +8,16 @@ event ids are identical.
 
 Requires **Python 3.12** or later. Cryptography is [`cryptography`](https://cryptography.io);
 telemetry is the OpenTelemetry API; logging is the standard `logging` module; native KMS calls, and
-the Windows key-file checks, use `ctypes`; AWS KMS calls go through `botocore`, Azure Key Vault calls
-through `azure-keyvault-keys`, Google Cloud KMS calls through `google-cloud-kms`, and HashiCorp Vault
-calls through the standard library's `http.client`.
+the Windows key-file checks, use `ctypes`; the secret stores are reached through `botocore` (AWS
+Secrets Manager), `azure-keyvault-secrets` (Azure Key Vault), `google-cloud-secret-manager` (Google
+Cloud Secret Manager) and the standard library's `http.client` (HashiCorp Vault).
 
 ## Packages
 
 Install individual distributions to use only the components you need; their required dependencies
-are installed automatically. For example, `pip install hkdfguard-keywrapping-awskms` installs the
-AWS KMS wrapper and its dependencies. Alternatively, `pip install hkdfguard` installs all twenty-five
-distributions, including every cloud integration. The `hkdfguard` metapackage contains no code.
+are installed automatically. For example, `pip install hkdfguard-cache-awssecretsmanager` installs
+the AWS Secrets Manager cache and its dependencies. Alternatively, `pip install hkdfguard` installs all
+twenty-one distributions, including every cloud integration. The `hkdfguard` metapackage contains no code.
 
 Each component distribution installs one subpackage of the `hkdfguard` namespace package.
 
@@ -28,11 +28,7 @@ Each component distribution installs one subpackage of the `hkdfguard` namespace
 | `hkdfguard-cryptoprovider-managed`  | `hkdfguard.cryptoprovider.managed`    | HkdfGuard.CryptoProvider.Managed   | `AesGcmCryptoProvider`, `AesGcmCryptoProviderFactory`, `AesGcmPipelineDataProtector` |
 | `hkdfguard-keywrapping-v1`            | `hkdfguard.keywrapping.v1`              | HkdfGuard.KeyWrapping.V1             | `NativeHkdfKeyWrapperV1` over the native KMS library |
 | `hkdfguard-securefile`                | `hkdfguard.securefile`                  | HkdfGuard.SecureFile                 | `TrustedKeyFile`, `KeyFileTrust`: the native library's key-file location and content checks, in Python; `TrustedFile`, `FileTooLargeError`: the same location checks for any file of a bounded size |
-| `hkdfguard-keywrapping-awskms`        | `hkdfguard.keywrapping.awskms`          | HkdfGuard.KeyWrapping.AwsKms         | `AwsKmsKeyWrapper` over one symmetric AWS KMS key, through a botocore client |
-| `hkdfguard-keywrapping-azurekeyvault` | `hkdfguard.keywrapping.azurekeyvault`   | HkdfGuard.KeyWrapping.AzureKeyVault  | `AzureKeyVaultKeyWrapper` over an RSA wrapping key and an EC P-256 signing key in Azure Key Vault |
-| `hkdfguard-keywrapping-googlekms`     | `hkdfguard.keywrapping.googlekms`       | HkdfGuard.KeyWrapping.GoogleKms      | `GoogleKmsKeyWrapper` over one symmetric Google Cloud KMS key, through a Cloud KMS client |
 | `hkdfguard-integration-hashicorpvault` | `hkdfguard.integration.hashicorpvault` | HkdfGuard.Integration.HashiCorpVault | The Vault client library, and what every Vault integration shares: `VaultTlsOptions` (PEM or PKCS#12 trust and client keys, store passwords protected by the key ring), the token sources, the address, path and token checks, the retries, and `VaultRequestError` |
-| `hkdfguard-keywrapping-hashicorpvault` | `hkdfguard.keywrapping.hashicorpvault` | HkdfGuard.KeyWrapping.HashiCorpVault | `HashiCorpVaultTransitKeyWrapper` over one key in a HashiCorp Vault transit secrets engine, through the standard library's HTTP client |
 | `hkdfguard-dataencryptionkey`         | `hkdfguard.dataencryptionkey`           | HkdfGuard.DataEncryptionKey          | `KeyRing`, `KeyRingBuilder`, `DataEncryptionKey`, `DefaultFormatProvider` |
 | `hkdfguard-cache`                     | `hkdfguard.cache`                       | HkdfGuard.Cache                      | `ProtectedCache`, `ProtectedCacheCollection`; `FilePerSecretCache` over a trusted folder of one already encrypted file per secret; `RemoteSecretCache`, `SecretValueSink`, `SecretJsonBody` (and the `SecretValueReceiver` it hands values to) for caches - and pipeline writers - over a secret store |
 | `hkdfguard-cache-jsonsecretsfile`     | `hkdfguard.cache.jsonsecretsfile`       | HkdfGuard.Cache.JsonSecretsFile      | `JsonSecretsFileReadOnlyCache` over one trusted JSON file holding every secret already encrypted, as `SecretPipelineWriter.write_json_secrets` writes it: the whole file loaded and every value authenticated under its name on the first lookup, any failure refusing the whole file |
@@ -204,14 +200,7 @@ silently fall back to a default.
   refresh, unless a budget is passed in) looks up its key's shared budget by an HMAC-SHA256 of the
   DEK under a per-process random key (`EncryptionBudget.for_key`), which feeds the DEK into
   `cryptography`'s HMAC context. This library can't zero that context's copy of it either; whether
-  it is wiped when the context is finalized and freed is up to `cryptography` and OpenSSL. Likewise
-  `AwsKmsKeyWrapper`: botocore returns Decrypt's plaintext as an immutable `bytes`, which is copied
-  into the caller's buffer but can't be zeroed (see *Wrapping under AWS KMS instead*), and
-  `AzureKeyVaultKeyWrapper` hands the Azure SDK, and gets back from it, keys as immutable `bytes`
-  (see *Wrapping under Azure Key Vault instead*), as `GoogleKmsKeyWrapper` does with the Cloud KMS
-  client (see *Wrapping under Google Cloud KMS instead*). `HashiCorpVaultTransitKeyWrapper` keeps
-  its DEKs and token in bytearrays it zeroes, but `http.client` copies the token's header line into
-  `bytes` of its own (see *Wrapping under HashiCorp Vault transit instead*). Process
+  it is wiped when the context is finalized and freed is up to `cryptography` and OpenSSL. Process
   hardening, which blocks core dumps and debugger attachment, is what keeps such copies out of
   reach.
 - **Logging:** a `None` logger means the package's own logger (e.g. `hkdfguard.cache`). The event id
@@ -333,8 +322,7 @@ turned off. `read_key_file` has no default implementation: a custom key wrapper 
 files itself, and must refuse a file another account could have written or replaced, since whoever
 can replace a key file chooses the key new data is encrypted under. A key wrapper with no native
 library to read through can use `TrustedKeyFile.read` from `hkdfguard-securefile`, which makes the
-same location and content checks in Python, as `AwsKmsKeyWrapper`, `AzureKeyVaultKeyWrapper`,
-`GoogleKmsKeyWrapper` and `HashiCorpVaultTransitKeyWrapper` do.
+same location and content checks in Python.
 
 ### Process hardening
 
@@ -383,272 +371,6 @@ process, until something starts one: `threading`, `concurrent.futures`, asyncio'
 (`run_in_executor`, `asyncio.to_thread`), or a library's background thread (a metrics exporter, a
 gRPC or database driver). A long-running program almost always does, so **use
 `REQUIRE_PROTECTED_SIGNATURE` for a Windows service**: it closes later threads too.
-
-## Wrapping under AWS KMS instead
-
-`AwsKmsKeyWrapper` (distribution `hkdfguard-keywrapping-awskms`) is a `KeyWrapper` over one
-symmetric AWS KMS key. Use it in place of `NativeHkdfKeyWrapperV1` wherever a wrapper is taken.
-Every call is a KMS request, authorized by the process's IAM credentials and recorded in CloudTrail:
-
-```python
-import boto3
-from hkdfguard.keywrapping.awskms import AwsKmsKeyWrapper
-
-# The application creates the client, keeps it while anything uses the wrapper, and closes it.
-kms = boto3.client("kms")                                # default credential and region chain
-wrapper = AwsKmsKeyWrapper(kms,
-                           "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
-                           {"purpose": "my.service"})
-```
-
-- `generate_and_wrap` calls `GenerateDataKeyWithoutPlaintext` for an AES-256 key, so the plaintext
-  DEK never leaves KMS on that call. `wrap` calls `Encrypt` and `unwrap` calls `Decrypt`.
-- The key is pinned on every `Decrypt`. A symmetric ciphertext names its own key, and without the pin
-  a substituted key file wrapped under any other key the principal may use would still be revealed.
-  Prefer a key ARN to an alias: `Decrypt` resolves an alias when it is called, so re-pointing the
-  alias makes DEKs wrapped under the old key unreadable. KMS's automatic key rotation keeps the
-  ARN and needs nothing here.
-- The optional encryption context is KMS's AAD. It is bound into every wrapped DEK, required again
-  to reveal it, and can be required by the key policy (`kms:EncryptionContext:purpose`). CloudTrail
-  logs it in plaintext, so it must never hold a secret.
-- Calls block until KMS answers (botocore is synchronous; there is nothing to cancel). Failures raise
-  `CryptographicError` naming the operation, the key, KMS's error code (for example
-  `AccessDeniedException` or `InvalidCiphertextException`) and the HTTP status, with botocore's
-  `ClientError` as its `__cause__`; a client-side failure (`BotoCoreError`: no credentials, an
-  unreachable endpoint) raises `CryptographicError` with botocore's message. Argument errors raise
-  `ValueError` or `TypeError`. A failed unwrap zeroes the caller's buffer.
-- Key files are read only from where no untrusted account could have written or replaced them, by
-  the native library's rules, checked in Python by `hkdfguard-securefile`: on Windows, a local fixed
-  drive, reached through no link, junction or substituted drive, with the file and every folder
-  above it owned and modifiable only by SYSTEM, Administrators or TrustedInstaller; on Linux and
-  macOS (Apple silicon), the file and every directory above it owned by root and writable by no one
-  else, following only root-owned links. A `KeyFileTrust` passed to the constructor adds the
-  deployment's own account or group. A file that looks like an unwrapped key is refused too. A KMS
-  ciphertext is about 184 bytes, well inside `WrappedKeyLimits.MAX_BYTES`.
-- Plaintext the wrapper owns is zeroed: its `bytearray` copy of the key sent to `Encrypt` (passed to
-  botocore as is, never turned into `bytes`), once the call has returned, and the caller's buffer
-  when an unwrap fails. botocore base64-encodes that key into the JSON request body, and returns
-  `Decrypt`'s plaintext as an immutable `bytes` decoded from the response's base64; neither is
-  exposed to be zeroed, and both live until collected.
-- The principal needs `kms:Encrypt`, `kms:Decrypt` and `kms:GenerateDataKeyWithoutPlaintext` on the key.
-  A process that only reads existing key files needs only `kms:Decrypt`.
-
-**Dependencies.** The distribution depends on `botocore` (with its own `jmespath`,
-`python-dateutil` and `urllib3`), not on `boto3`: the wrapper makes three calls on a client, and the
-client is a botocore client whether the application creates it with `boto3.client("kms")` or
-`botocore.session.get_session().create_client("kms")`, so `boto3`'s resource layer and `s3transfer`
-would be dead weight for an application that doesn't already use them. The client is typed with
-`KmsClient`, a `Protocol` of those three calls, rather than with a stub package: botocore ships no
-type information, and a typed `mypy_boto3_kms.KMSClient` satisfies `KmsClient` too. There is no
-configuration integration for it (as in .NET, whose dependency-injection package doesn't wire AWS
-either): create the wrapper and pass it to `KeyRingBuilder.with_key_wrapper`.
-
-[Wrap keys with AWS KMS](docs/how-to/use-aws-kms.md) walks through creating the key, the IAM
-permissions for each role, credentials, and creating key files.
-[Run the AWS KMS integration tests](docs/how-to/run-aws-kms-integration-tests.md) sets up a key of
-your own for `test_awskms_integration.py`, which is otherwise reported as skipped.
-
-## Wrapping under Azure Key Vault instead
-
-`AzureKeyVaultKeyWrapper` (distribution `hkdfguard-keywrapping-azurekeyvault`) is a `KeyWrapper`
-over two Azure Key Vault keys: an RSA key (2048 or 3072 bits) that wraps each DEK with RSA-OAEP-256,
-and a separate EC P-256 key that signs each wrapped DEK with ES256. Use it in place of
-`NativeHkdfKeyWrapperV1` wherever a wrapper is taken:
-
-```python
-from azure.identity import DefaultAzureCredential
-from hkdfguard.keywrapping.azurekeyvault import AzureKeyVaultKeyWrapper
-
-wrapper = AzureKeyVaultKeyWrapper("https://myvault.vault.azure.net/keys/myapp-wrap",
-                                  "https://myvault.vault.azure.net/keys/myapp-sign",
-                                  DefaultAzureCredential(),            # a managed identity, deployed
-                                  "com.example.myapp")                 # the context
-```
-
-- **Why two keys.** RSA-OAEP wrapping needs only the public key, so on its own anyone could make a
-  wrapped DEK holding a key they chose. Signing needs the signing key's private half, which never
-  leaves Key Vault, and `unwrap` verifies the signature before it unwraps anything. Give `sign` to
-  the pipeline that creates key files, never to the application. The wrapper refuses the same key
-  for both jobs.
-- **Both keys are pinned.** A wrapped DEK records only the two key versions it was made with; the
-  vault and key names always come from the constructor. Rotating either key needs nothing here, as
-  long as the versions existing key files name stay enabled. Give identifiers without a version so
-  new key files use the current ones.
-- **The context** is bound into every signature and must be given again, exactly, to reveal a DEK;
-  `None` and `""` are the same. It isn't secret.
-- **Key files are interchangeable between ports**, byte for byte: one made by the .NET
-  `AzureKeyVaultKeyWrapper` or the Java `AzureKeyVaultKeyWrapperImpl` is read by this wrapper, and
-  the other way round, given the same keys and context. They aren't interchangeable with other kinds
-  of wrapper. An RSA-2048 key's wrapped DEK is 359 bytes and an RSA-3072 key's 487, inside
-  `WrappedKeyLimits.MAX_BYTES`; a 4096-bit key's wouldn't fit, and wrapping under one is refused.
-- **What is local.** The Azure SDK's `CryptographyClient` reads each key's public half once (the
-  identity needs `get` on both keys), then wraps and verifies in this process; signing and
-  unwrapping are always Key Vault calls. Without `get`, every operation is a call, and a key
-  identifier must then name its version: the SDK can't report which version it used otherwise, and
-  a wrapped DEK must record it.
-- `generate_and_wrap` generates the DEK in this process, since Key Vault has no "generate data key".
-- **Memory.** The caller's buffer is zeroed when an unwrap fails. The SDK wraps with
-  `cryptography`'s RSA, which takes only an immutable `bytes` (given a `bytearray`, the SDK sends the
-  key to Key Vault instead), so `wrap` copies the key into one `bytes`, which lives until collected;
-  `generate_and_wrap` hands over `os.urandom`'s. The revealed key comes back from the SDK as a
-  `bytes` too, copied into the caller's buffer but never zeroed. This is less than the .NET and Java
-  wrappers can zero; process hardening is what keeps these copies out of reach.
-- Calls block until Key Vault answers. Failures raise `CryptographicError` naming the operation,
-  the key, Key Vault's error code (for example `Forbidden` or `KeyNotFound`) and the HTTP status,
-  with the SDK's `HttpResponseError` as its `__cause__`; a client-side failure (a credential that
-  can't get a token, an unreachable vault) raises `CryptographicError` with its message. Argument
-  errors raise `ValueError` or `TypeError`.
-- **Clients.** The wrapper creates one `CryptographyClient` per key version it uses and keeps it, so
-  a key ring's refresh doesn't fetch the public keys again. `close()` closes them; the wrapper is a
-  context manager. The keyword-only `client_options` are passed to each client (`api_version`,
-  `transport`, retry and logging options).
-- Key files are read through `hkdfguard-securefile` by the same rules as `AwsKmsKeyWrapper`'s, with
-  a `KeyFileTrust` for the deployment's own account or group.
-
-**Dependencies.** The distribution depends on `azure-keyvault-keys` (with `azure-core`, `isodate`
-and `cryptography`). The credential is the application's: `azure-identity` provides
-`DefaultAzureCredential` and `ManagedIdentityCredential`, and is not a dependency, since any
-`TokenCredential` will do.
-
-[Wrap keys with Azure Key Vault](docs/how-to/use-azure-key-vault.md) walks through creating the two
-keys, the permissions for each identity, credentials, and creating key files.
-[Run the Azure Key Vault integration tests](docs/how-to/run-azure-key-vault-integration-tests.md)
-sets up a test vault for `test_azurekeyvault_integration.py`, which is otherwise reported as skipped.
-
-## Wrapping under Google Cloud KMS instead
-
-`GoogleKmsKeyWrapper` (distribution `hkdfguard-keywrapping-googlekms`) is a `KeyWrapper` over one
-symmetric Google Cloud KMS key (purpose `ENCRYPT_DECRYPT`). Use it in place of
-`NativeHkdfKeyWrapperV1` wherever a wrapper is taken. Every call is a Cloud KMS request, authorized by
-the process's Google credential through IAM and recorded in Cloud Audit Logs:
-
-```python
-from google.cloud import kms
-from hkdfguard.keywrapping.googlekms import GoogleKmsKeyWrapper
-
-# The application creates the client, keeps it while anything uses the wrapper, and closes it.
-client = kms.KeyManagementServiceClient()                # Application Default Credentials
-wrapper = GoogleKmsKeyWrapper(client,
-                              "projects/my-project/locations/us-east1/keyRings/myapp/cryptoKeys/myapp-wrap",
-                              "com.example.myapp")       # the context
-```
-
-- `wrap` calls `Encrypt` and `unwrap` calls `Decrypt`. Cloud KMS has no "generate data key", so
-  `generate_and_wrap` generates the DEK in this process and wraps it.
-- **The key is pinned.** `Decrypt` is always called against the key given at construction, and Cloud
-  KMS refuses a ciphertext made under any other key. The key name must be a key's, not a key
-  version's. A ciphertext records the version that made it, so rotating the key needs nothing here,
-  as long as the versions existing key files were made with stay enabled.
-- **The context** is bound into every wrapped DEK as additional authenticated data, after a fixed
-  HkdfGuard label, and must be given again, exactly, to reveal it; `None` and `""` are the same. The
-  label stops a ciphertext the key made for another purpose being taken for a DEK. Neither is secret.
-- **Checksums.** Every request and response carries a CRC32C checksum, as Google recommends, so data
-  corrupted in transit is refused rather than stored or used. A response naming a version of any
-  other key is refused too.
-- **Key files are interchangeable between ports**, byte for byte: one made by the .NET
-  `GoogleKmsKeyWrapper` or the Java `GoogleKmsKeyWrapperImpl` is read by this wrapper, and the other
-  way round, given the same key and context. A wrapped DEK is about 113 bytes, inside
-  `WrappedKeyLimits.MAX_BYTES`.
-- **Anyone allowed to encrypt can make a key file.** Symmetric encryption needs no secret beyond
-  permission to use the key, so give the application decrypt only
-  (`roles/cloudkms.cryptoKeyDecrypter`) and the pipeline that creates key files encrypt only
-  (`roles/cloudkms.cryptoKeyEncrypter`). Key files are read through `hkdfguard-securefile` by the
-  same rules as `AwsKmsKeyWrapper`'s, with a `KeyFileTrust` for the deployment's own account or group.
-- **Memory.** The caller's buffer is zeroed when an unwrap fails. The client's request messages take
-  only an immutable `bytes`, so `wrap` copies the key into one `bytes`, which lives until collected;
-  `generate_and_wrap` hands over `os.urandom`'s. The revealed key comes back from the client as a
-  `bytes` too, copied into the caller's buffer but never zeroed. This is less than the .NET and Java
-  wrappers can zero; process hardening is what keeps these copies out of reach. The gRPC client
-  starts threads of its own, so on Windows use `REQUIRE_PROTECTED_SIGNATURE` (see *Process
-  hardening*).
-- Calls block until Cloud KMS answers, the client's own retries included (by default it retries
-  `UNAVAILABLE` and `DEADLINE_EXCEEDED` for up to 60 seconds; a retry resends the same bytes).
-  Failures raise `CryptographicError` naming the operation, the key and the gRPC status, for example
-  `INVALID_ARGUMENT: Decryption failed.` for a key file that was tampered with or made under another
-  key or context, with the client's `GoogleAPICallError` as its `__cause__`. Over the REST transport
-  the HTTP status is named instead. A client-side failure (no credentials, retries that ran out of
-  time) raises `CryptographicError` with its message. Argument errors raise `ValueError` or
-  `TypeError`.
-
-**Dependencies.** The distribution depends on `google-cloud-kms` (with `google-api-core`,
-`google-auth`, `grpcio`, `proto-plus` and `protobuf`). The client is typed with `CloudKmsClient`, a
-`Protocol` of the two calls the wrapper makes, which `KeyManagementServiceClient` satisfies over
-gRPC or REST (`KeyManagementServiceClient(transport="rest")`). CRC32C is computed in Python, so
-`google-crc32c` isn't needed. There is no configuration integration for it: create the wrapper and
-pass it to `KeyRingBuilder.with_key_wrapper`.
-
-[Wrap keys with Google Cloud KMS](docs/how-to/use-google-kms.md) walks through creating the key, the
-IAM roles for each principal, credentials, and creating key files.
-[Run the Google Cloud KMS integration tests](docs/how-to/run-google-kms-integration-tests.md) sets up
-a key of your own for `test_googlekms_integration.py`, which is otherwise reported as skipped.
-
-## Wrapping under HashiCorp Vault transit instead
-
-`HashiCorpVaultTransitKeyWrapper` (distribution `hkdfguard-keywrapping-hashicorpvault`) is a
-`KeyWrapper` over one key in a HashiCorp Vault transit secrets engine. Use it in place of
-`NativeHkdfKeyWrapperV1` wherever a wrapper is taken. Every call is a request to Vault's HTTP API,
-authorized by the token's policy and recorded in Vault's audit log:
-
-```python
-import os
-
-from hkdfguard.integration.hashicorpvault import StaticVaultTokenSource
-from hkdfguard.keywrapping.hashicorpvault import HashiCorpVaultTransitKeyWrapper
-
-token = StaticVaultTokenSource(os.environ["VAULT_TOKEN"])     # or your own VaultTokenSource
-wrapper = HashiCorpVaultTransitKeyWrapper("https://vault.example.com:8200", "myapp-kek", token,
-                                          "com.example.myapp")  # the context
-```
-
-- `wrap` calls `transit/encrypt/{key}` and `unwrap` calls `transit/decrypt/{key}`. Without a context,
-  `generate_and_wrap` calls `transit/datakey/wrapped/{key}`, so the plaintext DEK never leaves Vault;
-  with one, which that endpoint ignores, it generates the DEK in this process and calls `encrypt`.
-- **The key is pinned by its path**, and a ciphertext carries only its key version, so a key file
-  wrapped under another transit key fails to authenticate. Rotating the key needs nothing here; old
-  key files reveal while their version is at or above `min_decryption_version`. The key must be an
-  AEAD key that isn't derived (`aes256-gcm96`, the default).
-- **The context** is bound into every wrapped DEK as Vault's `associated_data` and must be given
-  again, exactly, to reveal it; `None` and `""` are the same. A Vault that answers that it ignored a
-  parameter (one too old for `associated_data`) is refused, so a context is never silently dropped.
-- **Key files are interchangeable between ports**, byte for byte: a wrapped DEK is Vault's
-  ciphertext, `vault:v1:...` in ASCII (about 89 bytes), and the request bodies are the .NET
-  `HashiCorpVaultTransitKeyWrapper`'s. Anyone whose policy allows `encrypt` on the key can make a key
-  file, so give the application `update` on `decrypt` only, never `create`; key files are read
-  through `hkdfguard-securefile` by the same rules as `AwsKmsKeyWrapper`'s.
-- **No third-party dependency.** HashiCorp ships no Python SDK, and `hvac` decodes responses into
-  `str`, which would leave each revealed DEK unzeroable, so requests go through `http.client`, as the
-  Vault cache's do: https only, except on loopback; no proxy; no redirect ever followed (it would
-  carry the token elsewhere); `X-Vault-Request`, and `X-Vault-Namespace` for a namespace.
-- **The token** comes from a `VaultTokenSource`, asked once per call on a thread of its own within
-  the timeout, which copies it into a bytearray the wrapper zeroes once the request is sent.
-  `StaticVaultTokenSource` holds one you already have, zeroed by `close()`. Unlike the cache's
-  `VaultTokenProvider`, it isn't protected by the key ring: a key wrapper runs before there is one.
-- **Memory.** The request body `encrypt` is sent (the DEK, base64-encoded straight into a bytearray),
-  the response (read into a bytearray of the wrapper's own, at most 16 KiB), the value read out of it
-  and the decoded DEK are all zeroed, and so is the caller's buffer when an unwrap fails. Out of
-  reach: `http.client`'s copy of each header line (the token's among them) and of the request head,
-  the buffered reader it reads the response through, the socket's and OpenSSL's buffers, and, with a
-  context, the `bytes` `os.urandom` returns for `generate_and_wrap`'s DEK. Process hardening is what
-  keeps those out of reach.
-- Calls block until Vault answers. A request that gets no answer, loses its connection, times out
-  (30 seconds per attempt), or is answered 429 or a 5xx other than 501 is retried 3 times, backing off
-  from 200 ms, plus up to 100 ms of jitter. Failures raise `CryptographicError` naming the operation,
-  the key and Vault's status and errors, for example `Vault answered 400 Bad Request: cipher: message
-  authentication failed`, with a `VaultRequestError` (its `status_code`), `OSError` or
-  `http.client.HTTPException` as its `__cause__`. A token source's own failure propagates as it is.
-  Argument errors raise `ValueError` or `TypeError`.
-
-`HashiCorpVaultTransitKeyWrapperOptions` sets the mount, a Vault Enterprise namespace, the timeout,
-the retries, and the TLS settings: `tls` (a `VaultTlsOptions`: a CA bundle or PKCS#12 trust store, a
-client certificate from PEM or a PKCS#12 key store, a server name), or an `ssl_context` of your own.
-There is no configuration
-integration for it: create the wrapper and pass it to `KeyRingBuilder.with_key_wrapper`.
-
-[Wrap keys with HashiCorp Vault transit](docs/how-to/use-hashicorp-vault-transit.md) walks through
-creating the key, the policy for each role, tokens, and creating key files.
-[Run the HashiCorp Vault transit integration tests](docs/how-to/run-hashicorp-vault-transit-integration-tests.md)
-sets up a dev Vault for `test_hashicorpvault_transit_integration.py`, which is otherwise reported as
-skipped.
 
 ## Reading secrets from a folder, one file per secret
 
@@ -988,95 +710,6 @@ and only where the platform's native library is installed. Run them in their own
 ```bash
 HKDFGUARD_TEST_PROCESS_HARDENING=1 uv run pytest -k "apply_on_windows or apply_on_linux"
 ```
-
-## AWS KMS integration tests
-
-`test_awskms_integration.py` in `hkdfguard-keywrapping-awskms` makes real calls against a symmetric
-KMS key. Its tests are reported as skipped, never passed, unless `HKDFGUARD_TEST_AWS_KMS_KEY_ID`
-names one - the same variable the .NET and Java integration tests read. Credentials and region come
-from botocore's usual chain. The tests never create, alter or delete a key:
-
-```bash
-HKDFGUARD_TEST_AWS_KMS_KEY_ID=arn:aws:kms:us-east-1:111122223333:key/... AWS_REGION=us-east-1 \
-uv run pytest packages/hkdfguard-keywrapping-awskms
-```
-
-[Run the AWS KMS integration tests](docs/how-to/run-aws-kms-integration-tests.md) sets up a test
-key and a low-privilege IAM user for them. Every other AWS KMS test runs against an in-process fake
-KMS, or a real botocore client whose responses are stubbed, and sends nothing to AWS.
-
-## Azure Key Vault integration tests
-
-`test_azurekeyvault_integration.py` in `hkdfguard-keywrapping-azurekeyvault` makes real calls
-against an RSA wrapping key and an EC P-256 signing key. Its tests are reported as skipped, never
-passed, until both are named by `HKDFGUARD_TEST_AZURE_WRAP_KEY_ID` and
-`HKDFGUARD_TEST_AZURE_SIGN_KEY_ID` - the variables the .NET and Java integration tests read - in the
-environment or in `azure.test.properties` at the repository root, this repository's counterpart of
-hkdfguard-dotnet's `azure.runsettings`. The file names keys only, never a credential, and `.gitignore`
-excludes it:
-
-```properties
-HKDFGUARD_TEST_AZURE_WRAP_KEY_ID=https://<key vault name>.vault.azure.net/keys/hkdfguard-test-wrap
-HKDFGUARD_TEST_AZURE_SIGN_KEY_ID=https://<key vault name>.vault.azure.net/keys/hkdfguard-test-sign
-```
-
-`DefaultAzureCredential` signs in with your `az login`. The tests never create, change or delete a
-key:
-
-```bash
-uv run pytest packages/hkdfguard-keywrapping-azurekeyvault
-```
-
-[Run the Azure Key Vault integration tests](docs/how-to/run-azure-key-vault-integration-tests.md)
-sets up a test vault and both keys. Every other Azure Key Vault test runs against an in-process fake
-vault, or the Azure SDK's own client over a stubbed HTTP transport, and sends nothing to Azure.
-
-## Google Cloud KMS integration tests
-
-`test_googlekms_integration.py` in `hkdfguard-keywrapping-googlekms` makes real calls against a
-symmetric Cloud KMS key. Its tests are reported as skipped, never passed, until
-`HKDFGUARD_TEST_GOOGLE_KMS_KEY_NAME` - the variable the .NET and Java integration tests read - names
-it, in the environment or in `google.test.properties` at the repository root, this repository's
-counterpart of hkdfguard-dotnet's `google.runsettings`. The file names the key only, never a
-credential, and `.gitignore` excludes it:
-
-```properties
-HKDFGUARD_TEST_GOOGLE_KMS_KEY_NAME=projects/<project>/locations/<location>/keyRings/hkdfguard-test/cryptoKeys/hkdfguard-test-wrap
-```
-
-Application Default Credentials sign in with your `gcloud auth application-default login`. The
-tests never create, change or destroy a key:
-
-```bash
-uv run pytest packages/hkdfguard-keywrapping-googlekms
-```
-
-[Run the Google Cloud KMS integration tests](docs/how-to/run-google-kms-integration-tests.md) sets up
-a test key and its permissions. Every other Google Cloud KMS test runs against a fake Cloud KMS on
-the loopback address, reached through Google's own client, and sends nothing to Google.
-
-## HashiCorp Vault transit integration tests
-
-`test_hashicorpvault_transit_integration.py` in `hkdfguard-keywrapping-hashicorpvault` makes real
-calls against a transit key. Its tests are reported as skipped, never passed, until
-`HKDFGUARD_TEST_VAULT_TRANSIT_KEY` names one - the variables are the .NET integration tests' - in
-the environment or in `vault.test.properties` at the repository root, the file the Vault cache's
-integration tests read. `HKDFGUARD_TEST_VAULT_TRANSIT_OTHER_KEY` names a second key for the
-cross-key test, `HKDFGUARD_TEST_VAULT_TRANSIT_MOUNT` a mount other than `transit`,
-`HKDFGUARD_TEST_VAULT_ADDR` the address (`http://127.0.0.1:8200` by default) and
-`HKDFGUARD_TEST_VAULT_CACERT` a CA to trust. The token, `HKDFGUARD_TEST_VAULT_TOKEN`, is read from the
-environment only. `scripts/provision-vault-transit-test-key.sh` creates both keys on a dev server and
-prints a token that may use only them; the tests never create, rotate or delete a key:
-
-```bash
-HKDFGUARD_TEST_VAULT_TOKEN=<printed token> HKDFGUARD_TEST_VAULT_TRANSIT_KEY=hkdfguard-test \
-HKDFGUARD_TEST_VAULT_TRANSIT_OTHER_KEY=hkdfguard-test-other \
-uv run pytest packages/hkdfguard-keywrapping-hashicorpvault
-```
-
-[Run the HashiCorp Vault transit integration tests](docs/how-to/run-hashicorp-vault-transit-integration-tests.md)
-starts the dev server and provisions it. Every other transit test runs against a fake transit
-engine on the loopback address, reached through the wrapper's real `http.client`.
 
 ## Secret cache integration tests
 

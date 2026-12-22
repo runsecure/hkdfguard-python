@@ -1,4 +1,4 @@
-# The workspace root is also a metapackage for installing all twenty-five distributions.
+# The workspace root is also a metapackage for installing all twenty-one distributions.
 [project]
 name = "hkdfguard"
 version = "0.9.2"
@@ -12,11 +12,7 @@ dependencies = [
     "hkdfguard-cryptoprovider-managed",
     "hkdfguard-keywrapping-v1",
     "hkdfguard-securefile",
-    "hkdfguard-keywrapping-awskms",
-    "hkdfguard-keywrapping-azurekeyvault",
-    "hkdfguard-keywrapping-googlekms",
     "hkdfguard-integration-hashicorpvault",
-    "hkdfguard-keywrapping-hashicorpvault",
     "hkdfguard-dataencryptionkey",
     "hkdfguard-cache",
     "hkdfguard-cache-jsonsecretsfile",
@@ -53,7 +49,7 @@ dev = [
     "opentelemetry-sdk>=1.45",
     "ruff>=0.17",
     "mypy>=2.4",
-    # DefaultAzureCredential, for hkdfguard-keywrapping-azurekeyvault's integration tests.
+    # DefaultAzureCredential, for hkdfguard-cache-azurekeyvault's integration tests.
     "azure-identity>=1.25",
 ]
 dist = [
@@ -69,11 +65,7 @@ hkdfguard-abstractions = { workspace = true }
 hkdfguard-cryptoprovider-managed = { workspace = true }
 hkdfguard-keywrapping-v1 = { workspace = true }
 hkdfguard-securefile = { workspace = true }
-hkdfguard-keywrapping-awskms = { workspace = true }
-hkdfguard-keywrapping-azurekeyvault = { workspace = true }
-hkdfguard-keywrapping-googlekms = { workspace = true }
 hkdfguard-integration-hashicorpvault = { workspace = true }
-hkdfguard-keywrapping-hashicorpvault = { workspace = true }
 hkdfguard-dataencryptionkey = { workspace = true }
 hkdfguard-cache = { workspace = true }
 hkdfguard-cache-jsonsecretsfile = { workspace = true }
@@ -132,11 +124,7 @@ mypy_path = [
     "packages/hkdfguard-cryptoprovider-managed/src",
     "packages/hkdfguard-keywrapping-v1/src",
     "packages/hkdfguard-securefile/src",
-    "packages/hkdfguard-keywrapping-awskms/src",
-    "packages/hkdfguard-keywrapping-azurekeyvault/src",
-    "packages/hkdfguard-keywrapping-googlekms/src",
     "packages/hkdfguard-integration-hashicorpvault/src",
-    "packages/hkdfguard-keywrapping-hashicorpvault/src",
     "packages/hkdfguard-dataencryptionkey/src",
     "packages/hkdfguard-cache/src",
     "packages/hkdfguard-options/src",
@@ -164,15 +152,14 @@ mypy_path = [
 namespace_packages = true
 explicit_package_bases = true
 
-# botocore ships no type information. hkdfguard-keywrapping-awskms types the KMS client with a small
-# Protocol of the three calls it makes (KmsClient) instead of depending on a stub package, so only
-# its two exception imports are untyped.
+# botocore ships no type information. hkdfguard-cache-awssecretsmanager imports only its exceptions
+# and types the client it calls itself, rather than depending on a stub package.
 [[tool.mypy.overrides]]
 module = ["botocore", "botocore.*"]
 ignore_missing_imports = true
 
-# grpcio ships no type information either. Only hkdfguard-keywrapping-googlekms's tests import it, to
-# serve a fake Cloud KMS; the wrapper itself uses google-cloud-kms's typed client.
+# grpcio ships no type information either. The Google Secret Manager cache and pipeline writer, and
+# their tests, import it; the clients they call are google-cloud-secret-manager's, which are typed.
 [[tool.mypy.overrides]]
 module = ["grpc", "grpc.*"]
 ignore_missing_imports = true

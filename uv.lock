@@ -22,10 +22,6 @@ members = [
     "hkdfguard-diagnostics",
     "hkdfguard-integration-configurationresolver",
     "hkdfguard-integration-hashicorpvault",
-    "hkdfguard-keywrapping-awskms",
-    "hkdfguard-keywrapping-azurekeyvault",
-    "hkdfguard-keywrapping-googlekms",
-    "hkdfguard-keywrapping-hashicorpvault",
     "hkdfguard-keywrapping-v1",
     "hkdfguard-options",
     "hkdfguard-options-certificate",
@@ -128,21 +124,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/cf/33/0b881d0093d64c965bb20fcf71b806c7097881b544a2a55d519cdcf3bab9/azure_identity-1.27.0.tar.gz", hash = "sha256:6a4c50e25e8e9a47b324a95ad024897e56cb3c6241e0094e93b126a2bf71edc5", size = 331360, upload-time = "2026-10-26T21:17:39.095Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/29/1e/6a2fe486576f41884a120ef7b2c3774f334f9143402fb73650c67db94ddd/azure_identity-1.27.0-py3-none-any.whl", hash = "sha256:92fd2a93c0d2f777dac6c04e5fd7d5734f6643582b983544ef66b4575844e46d", size = 203474, upload-time = "2026-10-26T21:17:40.92Z" },
-]
-
-[[package]]
-name = "azure-keyvault-keys"
-version = "4.11.3"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "azure-core" },
-    { name = "cryptography" },
-    { name = "isodate" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/6e/d4/e0ba8e8d661fcb2f536e1ba572369053aa37e3bc5c0bdb9aaab6603248ab/azure_keyvault_keys-4.11.3.tar.gz", hash = "sha256:abe258a46937ab69b148d1832150192f6a300578451d69304a0c3be24b9881aa", size = 279998, upload-time = "2026-10-02T23:09:56.188Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/c9/8c/068322e5b6803cf2babde45a9a20d61697bc584a52710ac1f75d1c350bcb/azure_keyvault_keys-4.11.3-py3-none-any.whl", hash = "sha256:c492fa29cc2f437d1ad2464e7ddf5f40196c8ec8e25fad94dae5d474e0432d0a", size = 202493, upload-time = "2026-10-02T23:09:58.018Z" },
 ]
 
 [[package]]
@@ -516,23 +497,6 @@ wheels = [
 ]
 
 [[package]]
-name = "google-cloud-kms"
-version = "3.18.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "google-api-core", extra = ["grpc"] },
-    { name = "google-auth" },
-    { name = "grpc-google-iam-v1" },
-    { name = "grpcio" },
-    { name = "proto-plus" },
-    { name = "protobuf" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/0f/db/f2d72c861ad87a423fc3982de8b2244947c01ae65861aac9e5a1a45134e0/google_cloud_kms-3.18.0.tar.gz", hash = "sha256:019754cbcd57d032027d288e9c138c062c7870585c461b2e2772c1bc61c6d40a", size = 436172, upload-time = "2026-10-01T18:16:55.484Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/5e/8f6d9a5f633ad5b768899859654d4af11384ae7a2b47fc5246f1eb0c5c35/google_cloud_kms-3.18.0-py3-none-any.whl", hash = "sha256:475d3d8fd4e2697cab71493b99e48dcb5e0bbf347a663907942df1eaa009b5f6", size = 352300, upload-time = "2026-10-01T18:10:43.499Z" },
-]
-
-[[package]]
 name = "google-cloud-secret-manager"
 version = "2.31.0"
 source = { registry = "https://pypi.org/simple" }
@@ -662,10 +626,6 @@ dependencies = [
     { name = "hkdfguard-diagnostics" },
     { name = "hkdfguard-integration-configurationresolver" },
     { name = "hkdfguard-integration-hashicorpvault" },
-    { name = "hkdfguard-keywrapping-awskms" },
-    { name = "hkdfguard-keywrapping-azurekeyvault" },
-    { name = "hkdfguard-keywrapping-googlekms" },
-    { name = "hkdfguard-keywrapping-hashicorpvault" },
     { name = "hkdfguard-keywrapping-v1" },
     { name = "hkdfguard-options" },
     { name = "hkdfguard-options-certificate" },
@@ -703,10 +663,6 @@ requires-dist = [
     { name = "hkdfguard-diagnostics", editable = "packages/hkdfguard-diagnostics" },
     { name = "hkdfguard-integration-configurationresolver", editable = "packages/hkdfguard-integration-configurationresolver" },
     { name = "hkdfguard-integration-hashicorpvault", editable = "packages/hkdfguard-integration-hashicorpvault" },
-    { name = "hkdfguard-keywrapping-awskms", editable = "packages/hkdfguard-keywrapping-awskms" },
-    { name = "hkdfguard-keywrapping-azurekeyvault", editable = "packages/hkdfguard-keywrapping-azurekeyvault" },
-    { name = "hkdfguard-keywrapping-googlekms", editable = "packages/hkdfguard-keywrapping-googlekms" },
-    { name = "hkdfguard-keywrapping-hashicorpvault", editable = "packages/hkdfguard-keywrapping-hashicorpvault" },
     { name = "hkdfguard-keywrapping-v1", editable = "packages/hkdfguard-keywrapping-v1" },
     { name = "hkdfguard-options", editable = "packages/hkdfguard-options" },
     { name = "hkdfguard-options-certificate", editable = "packages/hkdfguard-options-certificate" },
@@ -916,74 +872,6 @@ dependencies = [
 requires-dist = [
     { name = "cryptography", specifier = ">=50" },
     { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
-]
-
-[[package]]
-name = "hkdfguard-keywrapping-awskms"
-version = "0.9.2"
-source = { editable = "packages/hkdfguard-keywrapping-awskms" }
-dependencies = [
-    { name = "botocore" },
-    { name = "hkdfguard-abstractions" },
-    { name = "hkdfguard-securefile" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "botocore", specifier = ">=1.40" },
-    { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
-    { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
-]
-
-[[package]]
-name = "hkdfguard-keywrapping-azurekeyvault"
-version = "0.9.2"
-source = { editable = "packages/hkdfguard-keywrapping-azurekeyvault" }
-dependencies = [
-    { name = "azure-keyvault-keys" },
-    { name = "hkdfguard-abstractions" },
-    { name = "hkdfguard-securefile" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "azure-keyvault-keys", specifier = ">=4.11" },
-    { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
-    { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
-]
-
-[[package]]
-name = "hkdfguard-keywrapping-googlekms"
-version = "0.9.2"
-source = { editable = "packages/hkdfguard-keywrapping-googlekms" }
-dependencies = [
-    { name = "google-cloud-kms" },
-    { name = "hkdfguard-abstractions" },
-    { name = "hkdfguard-securefile" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "google-cloud-kms", specifier = ">=3.18" },
-    { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
-    { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
-]
-
-[[package]]
-name = "hkdfguard-keywrapping-hashicorpvault"
-version = "0.9.2"
-source = { editable = "packages/hkdfguard-keywrapping-hashicorpvault" }
-dependencies = [
-    { name = "hkdfguard-abstractions" },
-    { name = "hkdfguard-integration-hashicorpvault" },
-    { name = "hkdfguard-securefile" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
-    { name = "hkdfguard-integration-hashicorpvault", editable = "packages/hkdfguard-integration-hashicorpvault" },
-    { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
 ]
 
 [[package]]

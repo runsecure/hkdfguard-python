@@ -46,8 +46,7 @@ HOW_TO = "docs/how-to/run-azure-key-vault-secret-cache-integration-tests.md"
 def settings() -> dict[str, str]:
     """The settings file at the repository root - the nearest directory above this file that holds
     uv.lock - as ``NAME=value`` lines, ``#`` and ``!`` starting a comment; empty if there is none. The
-    same local file, ignored by git, that hkdfguard-keywrapping-azurekeyvault's integration tests and
-    hkdfguard-java's read: it names a secret only - DefaultAzureCredential signs in with az login, so
+    same local file, ignored by git, that hkdfguard-java's integration tests read: it names a secret only - DefaultAzureCredential signs in with az login, so
     no credential ever goes in it."""
     for directory in Path(__file__).resolve().parents:
         if (directory / "uv.lock").exists():

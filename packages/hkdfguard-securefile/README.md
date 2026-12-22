@@ -14,8 +14,8 @@ pip install hkdfguard-securefile
 from hkdfguard.securefile import FileTooLargeError, KeyFileTrust, TrustedFile, TrustedKeyFile
 ```
 
-`TrustedKeyFile.read` is what a key wrapper with no native library to read through - a network KMS's,
-such as `hkdfguard-keywrapping-awskms` - uses for `KeyWrapper.read_key_file`. It runs on Windows,
+`TrustedKeyFile.read` is what a key wrapper with no native library to read through can use for
+`KeyWrapper.read_key_file`. It runs on Windows,
 Linux and Apple silicon Macs, with no native HkdfGuard library installed: the checks are system calls
 made through `ctypes` (Windows) and `os.lstat` (Linux and macOS).
 

@@ -31,7 +31,7 @@ See [Call Vault's API with the HashiCorp Vault client](https://github.com/runsec
 ## What the other Vault integrations share
 
 [hkdfguard-cache-hashicorpvault](https://pypi.org/project/hkdfguard-cache-hashicorpvault/) and
-[hkdfguard-keywrapping-hashicorpvault](https://pypi.org/project/hkdfguard-keywrapping-hashicorpvault/)
+[hkdfguard-pipeline-hashicorpvault](https://pypi.org/project/hkdfguard-pipeline-hashicorpvault/)
 depend on this distribution - though not on the client itself, since each makes its few requests its
 own way, never holding a secret in a `str`. Both make each attempt the same way: a connection of its
 own with the headers every Vault request carries, the token added from a bytearray that is zeroed,
