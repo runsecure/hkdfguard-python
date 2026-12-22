@@ -95,7 +95,28 @@ with `HKDFGUARD_TEST_OPENSSL_PROVIDER=tpm2` and the key file's path as the key U
 "Certificate": { "File": { "Path": "/etc/myapp/tls.crt", "Format": "Pem", "KeyPath": "/etc/myapp/tls.key", "PasswordSecretName": "tls-key-password" } }
 ```
 
-The password is a secret in the `ProtectedReadOnlyCache` given to the loader - a file in a
-`FilePerSecretCache` folder named `tls-pfx-password`, say. A PEM key must be encrypted PKCS#8
+The password is a secret in the `ProtectedReadOnlyCache` given to the loader. On Linux, protect it
+with the native library and read it with `hkdfguard-native`'s `NativeSecretSource`:
+
+```sh
+printf '%s' "$PFX_PASSWORD" | sudo hkdfguard protect -sn com.company.orders \
+    -sid tls-pfx-password --secret-stdin \
+    -kf /etc/hkdfguard/keys/com.company.orders/tls-pfx-password.secret -g orders
+```
+
+```python
+from hkdfguard.native import NativeSecretSource
+
+passwords = NativeSecretSource("com.company.orders", {
+    "tls-pfx-password": "/etc/hkdfguard/keys/com.company.orders/tls-pfx-password.secret",
+})
+loader = CertificateOptionsLoader(passwords)
+```
+
+The secret name is bound into the password's wrapping key exactly as given to `-sid`, so it must be
+1-64 lowercase ASCII letters, digits, `.`, `_` and `-`: rename a `PasswordSecretName` with uppercase
+letters. The file must lie beneath one of the native policy's key file roots, as a key file must.
+Any other `ProtectedReadOnlyCache` works too - a file in a `FilePerSecretCache` folder named
+`tls-pfx-password`, say. A PEM key must be encrypted PKCS#8
 (`openssl pkcs8 -topk8 -v2 aes-256-cbc`); re-export a legacy RC2/RC4 PKCS#12 with
 `openssl pkcs12 -export` (without `-legacy`).

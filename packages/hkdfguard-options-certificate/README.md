@@ -31,7 +31,8 @@ and underscores; enums by name, ignoring case, or by .NET's number; an unknown k
 
 `RequirePrivateKey` defaults to true; set it false for a certificate only to be trusted. A file's
 password never appears in configuration: `PasswordSecretName` names a secret in a
-`ProtectedReadOnlyCache` (a `FilePerSecretCache`, a remote secret cache), which the loader decrypts
+`ProtectedReadOnlyCache` (on Linux, `hkdfguard-native`'s `NativeSecretSource` over a file
+`hkdfguard protect` wrote; a `FilePerSecretCache`, a remote secret cache), which the loader decrypts
 into a `bytearray` and zeroes as soon as the key is read. An unprotected key file is refused unless
 `AllowUnprotectedPrivateKey` is set, for development. With `PasswordSecretName` set, a PKCS#12 file
 must be protected by that password: one without an integrity MAC (`openssl pkcs12 -nomac`), or holding

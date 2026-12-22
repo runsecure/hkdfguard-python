@@ -167,3 +167,12 @@ def map_status(status: NativeStatus, phase: Phase, key: NativeKeyIdentity, nativ
             return CryptographicError(f"{key}: the native library refused the call's arguments; this is a bug in the binding. {info}")
         case _:
             return CryptographicError(f"{key}: the native library failed. {info}")
+
+
+def map_secret(status: NativeStatus, secret: NativeKeyIdentity, native: NativeAead, platform: str = sys.platform) -> Exception:
+    """The exception §11's "secret" column gives ``status`` from NativeSecretSource: a failed unwrap
+    says what usually causes it; every other status maps as an open does, file errors unwrapped."""
+    if status == NativeStatus.PAYLOAD_AUTH_FAILED:
+        return CryptographicError(
+            f"{secret}: the secret could not be unwrapped - wrong service or secret name, or the file was altered. {detail(status, native)}")
+    return map_status(status, Phase.OPEN, secret, native, platform)

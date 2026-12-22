@@ -408,6 +408,15 @@ def wrap_dek(directory: Path, service: str, dek: bytes) -> str:
     return path
 
 
+def protect_secret(directory: Path, service: str, secret_name: str, secret: str) -> str:
+    """Writes ``secret`` into a new protected-secret file with ``hkdfguard protect --secret-stdin``, as
+    an operator does for a certificate password (Linux only)."""
+    path = str(directory / f"{secret_name}-{uuid.uuid4().hex}.secret")
+    run_hkdfguard(["protect", "--service-name", service, "--secret-name", secret_name, "--secret-stdin", "--key-file-path", path],
+                  secret.encode())
+    return path
+
+
 def wrap_from(directory: Path, service: str, write_dek: Callable[[IO[bytes]], None]) -> str:
     """Delivers a DEK into a new key file as a pipeline does: ``write_dek`` writes it to the standard
     input of ``hkdfguard wrap --dek-stdin`` (a pipe opened unbuffered, as the README says), which is

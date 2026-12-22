@@ -103,8 +103,10 @@ class CertificateOptionsLoader:
                  validator: CertificateOptionsValidator | None = None, store_reader: StoreReader | None = None) -> None:
         """
         :param passwords: where a file's password is read from, by
-            :attr:`CertificateFileOptions.password_secret_name` - a ``FilePerSecretCache``, a remote
-            secret cache, protected configuration. Needed only for a file with a password.
+            :attr:`CertificateFileOptions.password_secret_name` - on Linux, a
+            ``hkdfguard.native.NativeSecretSource`` over files ``hkdfguard protect`` wrote; or a
+            ``FilePerSecretCache``, a remote secret cache, protected configuration. Needed only for a
+            file with a password.
         :param now: the clock a certificate's validity is judged by (timezone-aware); ``None`` for
             the system's
         :param validator: the validator, for tests; ``None`` for this platform's

@@ -36,6 +36,8 @@ class CallKind(Enum):
     DECRYPT = "decrypt"
     GENERATE_AND_WRAP_DEK = "generate_and_wrap_dek"
     RELEASE_WRAPPED_KEY = "release_wrapped_key"
+    OPEN_SECRET_FILE = "open_secret_file"
+    UNWRAP_SECRET = "unwrap_secret"
 
 
 @dataclass
@@ -53,6 +55,7 @@ class NativeCall:
     output: object = None
     payload_object: object = None
     output_length: int = 0
+    secret_name: str | None = None
 
 
 @dataclass
@@ -70,6 +73,10 @@ class FakeNativeAead(NativeAead):
     describe_raises: bool = False
     payload_length: int = 120
     generated_payloads: list[bytes] = field(default_factory=list)
+    secret_files: dict[str, tuple[str, str, bytes]] = field(default_factory=dict)
+    """Protected-secret files by path: the service and secret name each was protected under, and the secret."""
+    override_secret_lengths: tuple[int, int] | None = None
+    """Replaces the wrapped and secret lengths a successful open and unwrap report."""
     _calls: list[NativeCall] = field(default_factory=list)
     _keys: dict[tuple[object, ...], InMemoryCryptoProvider] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -135,11 +142,36 @@ class FakeNativeAead(NativeAead):
         self._record(CallKind.RELEASE_WRAPPED_KEY, service, None, payload, None, b"", None, None)
         return self.release_status
 
+    def protect(self, path: str, service: str, secret_name: str, secret: bytes) -> None:
+        """What hkdfguard protect does: (re)writes the protected-secret file at ``path``."""
+        with self._lock:
+            self.secret_files[path] = (service, secret_name, secret)
+
     def open_secret_file(self, path: str, wrapped: Buffer) -> tuple[NativeStatus, int]:
-        raise NotImplementedError("Phase 4: NativeSecretSource")
+        call = self._record(CallKind.OPEN_SECRET_FILE, "", path, None, None, b"", None, wrapped)
+        if self.intercept is not None and (status := self.intercept(call)) is not None:
+            return status, 0
+        with self._lock:
+            entry = self.secret_files.get(path)
+        if entry is None:
+            return NativeStatus.FILE_NOT_FOUND, 0
+        # The "wrapped" payload is the path, padded: unwrap_secret looks the file up again by it.
+        encoded = path.encode().ljust(48, b"\0")
+        memoryview(wrapped).cast("B")[:len(encoded)] = encoded
+        return NativeStatus.OK, self.override_secret_lengths[0] if self.override_secret_lengths else len(encoded)
 
     def unwrap_secret(self, service: str, secret_name: str, wrapped: Buffer, secret: Buffer) -> tuple[NativeStatus, int]:
-        raise NotImplementedError("Phase 4: NativeSecretSource")
+        call = self._record(CallKind.UNWRAP_SECRET, service, None, wrapped, None, b"", None, secret)
+        call.secret_name = secret_name
+        if self.intercept is not None and (status := self.intercept(call)) is not None:
+            return status, 0
+        path = bytes(memoryview(wrapped).cast("B")).rstrip(b"\0").decode()
+        with self._lock:
+            entry = self.secret_files.get(path)
+        if entry is None or entry[0] != service or entry[1] != secret_name:
+            return NativeStatus.PAYLOAD_AUTH_FAILED, 0
+        memoryview(secret).cast("B")[:len(entry[2])] = entry[2]
+        return NativeStatus.OK, self.override_secret_lengths[1] if self.override_secret_lengths else len(entry[2])
 
     def _seal(self, call: NativeCall, key: InMemoryCryptoProvider, aad: Buffer, plaintext: Buffer, value: Buffer) -> tuple[NativeStatus, int]:
         if self.intercept is not None and (status := self.intercept(call)) is not None:
