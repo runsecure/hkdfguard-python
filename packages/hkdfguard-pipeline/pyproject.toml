@@ -6,8 +6,8 @@ license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions",
-    "hkdfguard-cache",
+    "hkdfguard-abstractions==0.9.4",
+    "hkdfguard-cache==0.9.4",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

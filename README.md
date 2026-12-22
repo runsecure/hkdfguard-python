@@ -703,12 +703,15 @@ uv build --all-packages --build-constraints build-constraints.txt --require-hash
 GitHub Release with Sigstore-signed build provenance, then publishes the metapackage and all
 twenty-two component distributions to PyPI using trusted publishing, without a stored PyPI token.
 
-To release: set the same version in the root and every `packages/*/pyproject.toml`, merge to `main`, then push a tag
-`v<version>` (for example `v1.0.0`). The workflow refuses a tag that is not on `main` or that differs
-from any package's version. Running it by hand from the Actions tab builds and checks only.
+To release: run `python scripts/set-version.py <version>` (then `uv lock`), which sets the version in
+the root and every `packages/*/pyproject.toml` and pins every dependency on a sibling distribution to
+exactly that version; merge to `main`, then push a tag `v<version>` (for example `v1.0.0`). The
+workflow refuses a tag that is not on `main` or that differs from any package's version, and a build
+in which any sibling dependency is not pinned to the build's version. Running it by hand from the Actions tab builds and checks only.
 Verify a downloaded file with `gh attestation verify <file> --repo runsecure/hkdfguard-python`.
 
-`python scripts/check-dist.py dist --tag v1.0.0` runs the same checks locally after the `uv build` above.
+`python scripts/check-dist.py dist --tag v1.0.0` runs the same checks locally after the `uv build` above: one wheel and
+sdist per distribution, one version, exact sibling pins, and each wheel installing only its own subpackage.
 
 The build backend, hatchling, and everything it installs are pinned by version and hash in
 `build-constraints.txt`; CI and the release build with `--build-constraints build-constraints.txt

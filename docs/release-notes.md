@@ -44,6 +44,12 @@ a pipeline in one language can deliver a DEK to a host running the other.
 The `hkdfguard` metapackage now installs twenty-two distributions. The removed and renamed
 distributions stay on PyPI at 0.9.2 and get no further releases; uninstall them when upgrading.
 
+Every dependency on a sibling distribution is now pinned to the release exactly
+(`hkdfguard-cache==0.9.4`). The distributions are released and tested together: upgrading the
+metapackage, or any one component, now upgrades every sibling it needs, where before
+`pip install -U hkdfguard` left installed siblings at their old versions. Mixing components from
+different releases is refused by the installer; upgrade them together.
+
 DEKs from a store's pipeline are delivered to the host and wrapped there. See
 [Deliver a DEK from a pipeline to a host](how-to/deliver-a-dek.md). For certificate passwords,
 see [Protect a certificate's password](how-to/protect-a-certificate-password.md).

@@ -7,10 +7,16 @@ Refuses to pass unless, for hkdfguard and the twenty-two hkdfguard-* distributio
 
 * each has exactly one wheel and one sdist, and nothing else is in the directory;
 * every one has the same version, and with ``--tag`` that version is the tag without its ``v``;
-* every wheel carries the licence text and a README as its description, and its dependencies on
-  sibling distributions resolve to a distribution that is being published;
-* no wheel installs a top-level ``hkdfguard/__init__.py`` (it would turn the shared namespace into a
-  regular package and break every sibling), and no two wheels install the same file.
+* every wheel carries the licence text and a README as its description, and each of its
+  dependencies on a sibling distribution names one that is being published, pinned exactly to the
+  build's version (``hkdfguard-cache==1.0.0``, as ``scripts/set-version.py`` writes it): the
+  distributions are released and tested together, so upgrading one must upgrade the siblings it
+  needs, and no mix of releases is ever installed;
+* every wheel installs only its own subpackage - ``hkdfguard-cache-awssecretsmanager`` only under
+  ``hkdfguard/cache/awssecretsmanager/``, and ``hkdfguard-cache`` nothing under another
+  distribution's subpackage; no wheel installs a top-level ``hkdfguard/__init__.py`` (it would turn
+  the shared namespace into a regular package and break every sibling), and no two wheels install
+  the same file.
 * the hkdfguard metapackage depends on every component and installs no files of its own.
 
 Standard library only, so it runs before anything is installed.
@@ -60,6 +66,27 @@ def normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def subpackage(name: str) -> str:
+    """The folder a component installs into: hkdfguard-cache-awssecretsmanager's is
+    hkdfguard/cache/awssecretsmanager/."""
+    return "hkdfguard/" + name.removeprefix("hkdfguard-").replace("-", "/") + "/"
+
+
+SUBPACKAGES = {name: subpackage(name) for name in EXPECTED - {"hkdfguard"}}
+_REQUIREMENT = re.compile(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?P<rest>.*)$")
+
+
+def check_installs_only_its_subpackage(wheel_name: str, name: str, member: str) -> str | None:
+    """Why ``member`` doesn't belong in component ``name``'s wheel, or ``None``."""
+    own = SUBPACKAGES[name]
+    if not member.startswith(own):
+        return f"{wheel_name}: installs {member}, outside its own subpackage {own}."
+    deeper = [other for other, folder in SUBPACKAGES.items() if other != name and folder.startswith(own) and member.startswith(folder)]
+    if deeper:
+        return f"{wheel_name}: installs {member}, which belongs to {deeper[0]}."
+    return None
+
+
 Found = dict[str, tuple[str, Path]]
 
 
@@ -96,7 +123,27 @@ def check_completeness(wheels: Found, sdists: Found, tag: str | None, problems: 
         problems.append(f"tag {tag} requires version {tag.removeprefix('v')}; the build has {', '.join(sorted(versions)) or 'none'}.")
 
 
-def check_wheel(path: Path, installed: dict[str, list[str]], problems: list[str]) -> None:
+def check_requirements(wheel_name: str, requirements: list[str], version: str, problems: list[str]) -> set[str]:
+    """The distributions ``requirements`` name; each sibling must be published, and pinned exactly to ``version``."""
+    dependencies = set()
+    for requirement in requirements:
+        match = _REQUIREMENT.match(requirement.strip())
+        if match is None:
+            problems.append(f"{wheel_name}: can't read the requirement {requirement!r}.")
+            continue
+        dependency = normalize(match["name"])
+        dependencies.add(dependency)
+        if not dependency.startswith("hkdfguard"):
+            continue
+        if dependency not in EXPECTED:
+            problems.append(f"{wheel_name}: requires {dependency}, which this project does not publish.")
+        elif match["rest"].replace(" ", "") != f"=={version}":
+            problems.append(f"{wheel_name}: requires {requirement!r}; a sibling must be pinned to exactly =={version}, "
+                            "the build's version (scripts/set-version.py writes the pins).")
+    return dependencies
+
+
+def check_wheel(path: Path, version: str, installed: dict[str, list[str]], problems: list[str]) -> None:
     with zipfile.ZipFile(path) as wheel:
         names = wheel.namelist()
         metadata_name = next((n for n in names if n.endswith(".dist-info/METADATA")), None)
@@ -112,21 +159,19 @@ def check_wheel(path: Path, installed: dict[str, list[str]], problems: list[str]
     if metadata["License-Expression"] != "MPL-2.0":
         problems.append(f"{path.name}: License-Expression is {metadata['License-Expression']!r}, not 'MPL-2.0'.")
 
-    dependencies = set()
-    for requirement in metadata.get_all("Requires-Dist") or []:
-        dependency = normalize(re.split(r"[ ;<>=!~(\[]", requirement, maxsplit=1)[0])
-        dependencies.add(dependency)
-        if dependency.startswith("hkdfguard-") and dependency not in EXPECTED:
-            problems.append(f"{path.name}: requires {dependency}, which this project does not publish.")
+    name = normalize(metadata["Name"])
+    dependencies = check_requirements(path.name, metadata.get_all("Requires-Dist") or [], version, problems)
 
-    if normalize(metadata["Name"]) == "hkdfguard" and dependencies != EXPECTED - {"hkdfguard"}:
+    if name == "hkdfguard" and dependencies != EXPECTED - {"hkdfguard"}:
         problems.append(f"{path.name}: metapackage dependencies must be exactly the twenty-two components.")
 
     for member in names:
         if ".dist-info/" in member:
             continue
-        if normalize(metadata["Name"]) == "hkdfguard":
+        if name == "hkdfguard":
             problems.append(f"{path.name}: metapackage unexpectedly installs {member}.")
+        elif name in SUBPACKAGES and (problem := check_installs_only_its_subpackage(path.name, name, member)) is not None:
+            problems.append(problem)
         installed[member].append(path.name)
         if member == "hkdfguard/__init__.py":
             problems.append(f"{path.name}: installs hkdfguard/__init__.py, which breaks the shared namespace package.")
@@ -150,8 +195,8 @@ def main() -> int:
     check_completeness(wheels, sdists, arguments.tag, problems)
 
     installed: dict[str, list[str]] = defaultdict(list)
-    for _, path in sorted(wheels.values(), key=lambda entry: entry[1].name):
-        check_wheel(path, installed, problems)
+    for version, path in sorted(wheels.values(), key=lambda entry: entry[1].name):
+        check_wheel(path, version, installed, problems)
     problems.extend(f"{member}: installed by more than one wheel ({', '.join(owners)})."
                     for member, owners in sorted(installed.items()) if len(owners) > 1)
     for _, path in sorted(sdists.values(), key=lambda entry: entry[1].name):

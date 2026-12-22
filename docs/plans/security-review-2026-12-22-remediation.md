@@ -75,9 +75,19 @@ address (`https://admin:12/34@host` read as host `admin`, port 12), and the rand
    `github-release` environments, and the trusted-publisher configuration.
 4. Register all 23 distribution names on PyPI before the first public release.
 
-**Decision needed.** Exact pins (`==`) or a range (`>=X.Y.Z,<X.Y+1`). Exact pins match "the 23
-distributions are released together" and make untested mixes impossible; the cost is that every
-release republishes every package.
+**Decision (2026-12-22): exact pins (`==`).**
+
+**Status (2026-12-22): steps 1 and 2 done, uncommitted.** Every sibling dependency is pinned
+`==0.9.4`, and `scripts/set-version.py X.Y.Z` sets the version and the pins together.
+`check-dist.py` refuses a sibling not pinned to the build's version and a wheel installing anything
+outside its own subpackage (checked against doctored wheels). Left: the sdist contents (decision
+below), step 3's settings and step 4's PyPI names, which are outside the code.
+
+**Decision still needed: what the sdists ship.** Each sdist has the package's `tests/`, which can't
+run from it (they import helpers from other packages' test folders). `hkdfguard-options-certificate`'s
+also has `tests/testdata`: certificates and keys from the Go port, two PKCS#12 files without a
+password among them. Test fixtures, not secrets, but secret scanners flag them. Recommended: ship
+`src/`, `pyproject.toml`, `README.md` and `LICENSE` only, and have `check-dist.py` hold sdists to that.
 
 ## Group 3. Vault generator and reprs
 

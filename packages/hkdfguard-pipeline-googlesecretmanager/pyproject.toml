@@ -6,9 +6,9 @@ license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions",
-    "hkdfguard-cache",
-    "hkdfguard-pipeline",
+    "hkdfguard-abstractions==0.9.4",
+    "hkdfguard-cache==0.9.4",
+    "hkdfguard-pipeline==0.9.4",
     "google-cloud-secret-manager>=2.31",
 ]
 classifiers = [
