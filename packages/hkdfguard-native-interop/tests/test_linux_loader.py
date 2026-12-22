@@ -310,9 +310,10 @@ def test_a_linker_variable_that_isnt_utf8_is_refused(variable: str) -> None:
     with pytest.raises(PermissionError, match=f"{variable} holds bytes that aren't UTF-8") as raised:
         Loader.read_environment(lambda n: None, block)
     assert "\udcff" not in str(raised.value)
-    # As os.environ holds it: the bytes as lone surrogates.
+    # As os.environ holds it on Linux: the bytes as lone surrogates (os.fsdecode there; spelled out so it runs anywhere).
+    held = b"/tmp/\xff.so".decode("utf-8", "surrogateescape")
     with pytest.raises(PermissionError, match=f"{variable} holds bytes that aren't UTF-8"):
-        Loader.read_environment(lambda n: os.fsdecode(b"/tmp/\xff.so") if n == variable else None, None)
+        Loader.read_environment(lambda n: held if n == variable else None, None)
 
 
 def test_other_variables_bytes_are_never_decoded() -> None:

@@ -496,7 +496,7 @@ def test_every_file_is_refused_unless_its_writer_is_trusted(tmp_path: Path) -> N
         with pytest.raises(PermissionError):
             loader(FakePasswords(), file_trust=KeyFileTrust.ADMINISTRATORS_ONLY).load(options)
         loader(FakePasswords(), file_trust=current_user_trust()).load(options).close()
-    linux = CertificateOptions(linux=LinuxOpenSslProviderOptions("tpm2", "/nowhere/tls.key", str(tmp_path / "alone.crt")))
+    linux = CertificateOptions(linux=LinuxOpenSslProviderOptions("tpm2", os.path.abspath("/nowhere/tls.key"), str(tmp_path / "alone.crt")))
     with pytest.raises(PermissionError):
         loader(platform="linux", file_trust=KeyFileTrust.ADMINISTRATORS_ONLY).load(linux)
 

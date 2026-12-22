@@ -529,7 +529,9 @@ def _write_atomically(path: str, data: Buffer, *, replace: bool = True) -> None:
     folder, a link, dangling or not - with :class:`FileExistsError`, even one that appeared after the
     caller checked. The temporary file has a short random name starting with ``.``, which
     FilePerSecretCache never reads, so a name near the file system's limit still has room for it. It
-    is created exclusively, never through a link, and removed if anything fails."""
+    is created exclusively, never through a link, and removed if anything fails. ``path`` is absolute."""
+    shown = path
+    path = _extended_length(path)
     folder = os.path.dirname(path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     while True:
@@ -547,14 +549,26 @@ def _write_atomically(path: str, data: Buffer, *, replace: bool = True) -> None:
         if replace:
             os.replace(temporary, path)
         else:
-            _move_without_replacing(temporary, path)
+            _move_without_replacing(temporary, path, shown)
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(temporary)
         raise
 
 
-def _move_without_replacing(source: str, destination: str) -> None:
+def _extended_length(path: str, platform: str = sys.platform) -> str:
+    """On Windows, ``path`` (absolute and normalized) in its extended-length form (``\\\\?\\C:\\...``,
+    ``\\\\?\\UNC\\server\\share\\...``), so a file name at the file system's limit can be written in a
+    folder whose path takes it past MAX_PATH even where long paths aren't enabled, as .NET writes it.
+    Elsewhere, and for a path already in that form or a device path, ``path`` itself."""
+    if platform != "win32" or path.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    return "\\\\?\\" + path
+
+
+def _move_without_replacing(source: str, destination: str, shown: str | None = None) -> None:
     """Moves ``source`` to ``destination``, refusing anything already there with
     :class:`FileExistsError`. On Windows ``os.rename`` already refuses an existing destination. On
     Linux and macOS a rename never refuses, so the file is hard-linked at ``destination`` - which
@@ -566,8 +580,9 @@ def _move_without_replacing(source: str, destination: str) -> None:
             os.link(source, destination)
             os.remove(source)
     except FileExistsError as error:
-        raise FileExistsError(error.errno, f"'{destination}' appeared while the secrets were written: nothing replaces it, "
-                                           "since replacing a file isn't allowed.", destination) from error
+        shown = destination if shown is None else shown
+        raise FileExistsError(error.errno, f"'{shown}' appeared while the secrets were written: nothing replaces it, "
+                              "since replacing a file isn't allowed.", shown) from error
 
 
 def _json_string(text: str) -> str:

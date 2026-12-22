@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
+import sys
 
 import pytest
 from hkdfguard.abstractions import AuthenticationTagMismatchError, CryptographicError, InvalidKeyFileError, PlatformNotSupportedError
@@ -218,8 +218,10 @@ def test_the_map_is_copied() -> None:
 @pytest.mark.parametrize("is_linux", [True, False])
 def test_a_library_without_secrets_is_not_supported(is_linux: bool) -> None:
     native = FakeNativeAead(capabilities_value=NativeCapabilities.AEAD | NativeCapabilities.WRAPPED)
+    # Off Linux, paths are judged by this platform's rules: give one fully qualified here.
+    path = FILE_PATH if is_linux or sys.platform != "win32" else "C:\\keys\\tls-pfx-password.secret"
     with pytest.raises(PlatformNotSupportedError) as caught:
-        NativeSecretSource._with_native(native, SERVICE, {NAME: FILE_PATH}, is_linux)
+        NativeSecretSource._with_native(native, SERVICE, {NAME: path}, is_linux)
     assert str(caught.value) == _no_secrets_message(is_linux)
 
 
@@ -244,17 +246,20 @@ def test_the_async_members_give_the_same_answers() -> None:
     asyncio.run(run())
 
 
-def test_a_certificate_loader_opens_a_pfx_with_its_password_from_the_source(tmp_path: Path) -> None:
+def test_a_certificate_loader_opens_a_pfx_with_its_password_from_the_source() -> None:
     from certificate_test_support import PASSWORD, loader, pfx_options, rsa_key, self_signed
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.serialization import pkcs12
+    from hkdfguard_test_support import trusted_directory
 
     certificate = self_signed(rsa_key())
-    path = tmp_path / "tls.pfx"
-    path.write_bytes(pkcs12.serialize_key_and_certificates(b"tls", rsa_key(), certificate, None,
-                                                            serialization.BestAvailableEncryption(PASSWORD.encode())))
-    source, native = create(PASSWORD.encode())
+    # A folder TrustedFile accepts: on Windows pytest's tmp_path grants OWNER RIGHTS, which it refuses.
+    with trusted_directory() as directory:
+        path = directory / "tls.pfx"
+        path.write_bytes(pkcs12.serialize_key_and_certificates(b"tls", rsa_key(), certificate, None,
+                                                                serialization.BestAvailableEncryption(PASSWORD.encode())))
+        source, native = create(PASSWORD.encode())
 
-    with loader(source).load(pfx_options(path, NAME)) as loaded:
-        assert loaded.certificate == certificate
+        with loader(source).load(pfx_options(path, NAME)) as loaded:
+            assert loaded.certificate == certificate
     assert native.call_count(CallKind.UNWRAP_SECRET) == 1

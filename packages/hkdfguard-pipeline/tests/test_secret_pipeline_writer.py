@@ -25,6 +25,7 @@ from hkdfguard.cryptoprovider.managed import PipelineDataProtector as ManagedPip
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
+from hkdfguard.pipeline._writer import _extended_length
 from hkdfguard_test_support import current_user_trust, trusted_directory
 from pipeline_test_support import KEY_VERSION, RecordingStream, SecretPipelineWriterContract, reveal, run
 
@@ -265,8 +266,20 @@ class TestSecretPipelineWriter(SecretPipelineWriterContract):
             writer.write_protected_secret_files(tmp_path)
             writer.write_protected_secret_files(tmp_path / "guarded", replace_existing=False)
 
-        assert reveal(self.protector, (tmp_path / name).read_text(), name) == "long"
-        assert reveal(self.protector, (tmp_path / "guarded" / name).read_text(), name) == "long"
+        # Read back as the writer wrote them: on Windows, past MAX_PATH, through the extended-length form.
+        folder = Path(_extended_length(str(tmp_path)))
+        assert reveal(self.protector, (folder / name).read_text(), name) == "long"
+        assert reveal(self.protector, (folder / "guarded" / name).read_text(), name) == "long"
+
+    @pytest.mark.parametrize(("platform", "path", "expected"), [
+        ("win32", "C:\\keys\\a", "\\\\?\\C:\\keys\\a"),
+        ("win32", "\\\\server\\share\\a", "\\\\?\\UNC\\server\\share\\a"),
+        ("win32", "\\\\?\\C:\\keys\\a", "\\\\?\\C:\\keys\\a"),
+        ("win32", "\\\\.\\pipe\\a", "\\\\.\\pipe\\a"),
+        ("linux", "/etc/keys/a", "/etc/keys/a"),
+    ])
+    def test_files_are_written_through_extended_length_paths_on_windows(self, platform: str, path: str, expected: str) -> None:
+        assert _extended_length(path, platform) == expected
 
     def test_a_name_too_long_for_a_file_is_refused(self) -> None:
         FakeWriter(self.protector, ["a" * 255], self.store)

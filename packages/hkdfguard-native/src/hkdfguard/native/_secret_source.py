@@ -83,6 +83,9 @@ class NativeSecretSource(ProtectedReadOnlyCache):
         if protected_secret_files is None:
             raise TypeError("protected_secret_files must not be None.")
 
+        # Paths are judged by the platform the source is for: Linux's rules when is_linux (as on Linux
+        # itself, where sys.platform is "linux"), this platform's otherwise.
+        platform = "linux" if is_linux else sys.platform
         files: dict[str, tuple[str, str]] = {}
         for name, path in protected_secret_files.items():
             if not NativeSecretSource.is_valid_secret_name(name):
@@ -90,7 +93,7 @@ class NativeSecretSource(ProtectedReadOnlyCache):
                                  "digits, '.', '_' and '-', exactly as given to hkdfguard protect -sid.")
             if not isinstance(path, str):
                 raise TypeError(f"The protected-secret file for '{name}' must be a str; it is {type(path).__name__}.")
-            if not path or "\0" in path or not _is_fully_qualified(path):
+            if not path or "\0" in path or not _is_fully_qualified(path, platform):
                 raise ValueError(f"The protected-secret file for '{name}' must be a fully qualified path, not {path!r}.")
             files[name] = (name, path)  # valid names are already lowercase: the map's key is the exact name
 
