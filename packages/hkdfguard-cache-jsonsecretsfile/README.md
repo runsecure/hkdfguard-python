@@ -42,7 +42,7 @@ The file is a single JSON object mapping each secret's name to its value, encryp
   it are owned and modifiable only by the operating system's administrators and the principals the
   `KeyFileTrust` adds. Add the account that deploys secrets, never the one the application runs as.
 - **Bound to its name.** Each value must be encrypted with the purpose
-  `ProtectedConfigurationPurpose.for_key(name)`, as `AesGcmPipelineDataProtector.encrypt(value, name)`
+  `ProtectedConfigurationPurpose.for_key(name)`, as `PipelineDataProtector.encrypt(value, name)`
   writes it. A value moved under another name fails the whole load with
   `AuthenticationTagMismatchError`, and one under a key version the ring doesn't hold with
   `KeyNotFoundError`; nothing is kept, so the file is read again on the next lookup.

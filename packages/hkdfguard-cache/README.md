@@ -18,7 +18,7 @@ import hkdfguard.cache
 
 `FilePerSecretCache` reads secrets from a local folder holding one file per secret, each already
 encrypted and formatted (`enc::v1::...`) for its own name, with the purpose
-`ProtectedConfigurationPurpose.for_key(name)`, as `AesGcmPipelineDataProtector` and a ring's
+`ProtectedConfigurationPurpose.for_key(name)`, as `PipelineDataProtector` and a ring's
 `create_protector` write it. Nothing is read up front: the first lookup of a name reads that one file
 through `TrustedFile` (from `hkdfguard-securefile`, so a file or folder an untrusted account could
 have written is refused with `PermissionError`), authenticates its value under the name, and caches

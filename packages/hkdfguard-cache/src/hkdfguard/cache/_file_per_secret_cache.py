@@ -45,7 +45,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     the way. Add the account that deploys secrets, never the one the application runs as.
 
     **Every value is bound to its name.** A file's value must be encrypted with the purpose
-    ``ProtectedConfigurationPurpose.for_key(name)`` - as ``AesGcmPipelineDataProtector.encrypt(value,
+    ``ProtectedConfigurationPurpose.for_key(name)`` - as ``PipelineDataProtector.encrypt(value,
     name)``, or ``ring.create_protector(ProtectedConfigurationPurpose.for_key(name))``, writes it - and
     a file copied under any other name fails authentication with an
     :class:`AuthenticationTagMismatchError <hkdfguard.abstractions.AuthenticationTagMismatchError>`

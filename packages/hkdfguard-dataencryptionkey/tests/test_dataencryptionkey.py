@@ -30,7 +30,7 @@ from hkdfguard.abstractions import (
     ProtectedConfigurationPurpose,
     WritableBuffer,
 )
-from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector, EncryptionBudget, InMemoryCryptoProvider, ManagedCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import EncryptionBudget, InMemoryCryptoProvider, ManagedCryptoProviderFactory, PipelineDataProtector
 from hkdfguard.dataencryptionkey import Base64ConversionUtility, DataEncryptionKey, DefaultFormatProvider, KeyRing, KeyRingBuilder
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, SpanNames
 from opentelemetry.sdk.trace import TracerProvider
@@ -1104,7 +1104,7 @@ def ring_holding(key: bytes, version: int = 3) -> KeyRing:
 
 
 def test_pipeline_values_decrypt_through_a_ring_protector_for_the_identifiers_purpose() -> None:
-    with AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as pipeline:
+    with PipelineDataProtector(DefaultFormatProvider(), 3) as pipeline:
         formatted = pipeline.encrypt("hello", ID)
         key = base64.b64decode(bytes(pipeline.get_key_as_base64()))
 

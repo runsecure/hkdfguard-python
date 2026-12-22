@@ -48,12 +48,15 @@ class GoogleSecretManagerSecretPipelineWriter(SecretPipelineWriter):
     key ring. Naming, encrypting, keeping and writing are
     :class:`~hkdfguard.pipeline.SecretPipelineWriter`'s::
 
-        with AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector:
+        with PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector:
             with GoogleSecretManagerSecretPipelineWriter.create("my-project", protector,
                                                                ["db-login#username", "db-login#password", "api-key"]) as writer:
                 writer.pull_secrets()
                 writer.write_protected_secret_files(r"C:\\HkdfGuardSecrets\\myapp")
-            # Then hand protector.get_key_as_base64() to the wrap tool, and register the key at version 3.
+            # Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+            # for signed delivery - with protector.write_dek(stdin), and deploy the host's key_files
+            # entry with it: version 3, the key file's path, and algorithm protector.algorithm.
+            # The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
 
     A secret name is a Secret Manager secret ID - 1-255 ASCII letters, digits, hyphens and
     underscores - optionally with a key after ``#``: ``"api-key"`` reads the latest version's whole

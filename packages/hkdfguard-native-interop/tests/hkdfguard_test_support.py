@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING
 
 import pytest
 
@@ -405,6 +405,26 @@ def wrap_dek(directory: Path, service: str, dek: bytes) -> str:
     """Delivers ``dek`` into a new key file with ``hkdfguard wrap --dek-stdin``, as a pipeline does."""
     path = str(directory / f"{uuid.uuid4().hex}.key")
     run_hkdfguard(["wrap", "--key-file-path", path, "--service-name", service, "--dek-stdin"], base64.b64encode(dek))
+    return path
+
+
+def wrap_from(directory: Path, service: str, write_dek: Callable[[IO[bytes]], None]) -> str:
+    """Delivers a DEK into a new key file as a pipeline does: ``write_dek`` writes it to the standard
+    input of ``hkdfguard wrap --dek-stdin`` (a pipe opened unbuffered, as the README says), which is
+    then closed. A missing command or a non-zero exit fails the test."""
+    tool = hkdfguard_tool()
+    if tool is None:
+        pytest.fail("The hkdfguard command was not found beside the installed native library; it is installed with the library's package.")
+    path = str(directory / f"{uuid.uuid4().hex}.key")
+    with subprocess.Popen([tool, "wrap", "--key-file-path", path, "--service-name", service, "--dek-stdin"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0) as wrap:
+        assert wrap.stdin is not None
+        try:
+            write_dek(wrap.stdin)
+        finally:
+            wrap.stdin.close()
+        output, _ = wrap.communicate(timeout=HKDFGUARD_TOOL_TIMEOUT)
+    assert wrap.returncode == 0, f"hkdfguard wrap exited {wrap.returncode}: {output.decode(errors='replace')}"
     return path
 
 

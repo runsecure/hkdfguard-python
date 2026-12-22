@@ -15,11 +15,15 @@ import hkdfguard.pipeline
 ```
 
 A provisioning pipeline runs before a durable KEK exists. It reads the secrets an application needs
-from a secret store, encrypts each one at once with an `AesGcmPipelineDataProtector` (one in-memory
-key, no key ring), keeps only the ciphertext, and writes one file per secret into a folder - the
-folder `FilePerSecretCache` (`hkdfguard-cache`) reads at runtime. The protector's key is then handed
-to the native platform's wrap process (`get_key_as_base64()`, on standard input) and registered on
-the application's key ring at the protector's version.
+from a secret store, encrypts each one at once with a `PipelineDataProtector` (one DEK generated in
+memory, used with one algorithm - AES-256-GCM or ChaCha20-Poly1305 - and no key ring), keeps only
+the ciphertext, and writes one file per secret into a folder - the folder `FilePerSecretCache`
+(`hkdfguard-cache`) reads at runtime. The protector's DEK is then piped to `hkdfguard wrap
+--dek-stdin` on the host (or to `hkdfguard seal-dek --dek-stdin` in the pipeline, for signed
+delivery), and the host registers the key file in its `key_files` at the protector's
+`key_version` with the protector's `algorithm`. The DEK exists in memory only and is persisted only
+on the host: no API accepts one, so every run makes a new one, and it must never go to a secret
+store, a pipeline variable, an artifact, a cache or a log.
 
 `SecretPipelineWriter` is the shared base of the store writers - `hkdfguard-pipeline-awssecretsmanager`,
 `-azurekeyvault`, `-googlesecretmanager` and `-hashicorpvault` - which never depend on the runtime
@@ -118,15 +122,17 @@ the body instead, as the store writers do. Override `_read_secret_async` too if 
 asyncio-based; without it, `pull_secrets_async` runs `_read_secret` in a worker thread.
 
 ```python
-from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
+from hkdfguard.abstractions import AeadAlgorithm
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 
 store = InMemoryStore({"db-login": b'{"username":"app","password":"s3cret"}', "api-key": b"k3y"})
-with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector,
+with (PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector,
       InMemorySecretPipelineWriter(store, protector, ["db-login#username", "db-login#password", "api-key"]) as writer):
     writer.pull_secrets()
     writer.write_protected_secret_files("secrets")  # secrets/db-login__username, db-login__password, api-key
-    # Then hand the key to the wrap tool - protector.write_dek(wrap_process.stdin) - and register it at version 3.
+    # Then pipe the DEK to hkdfguard wrap --dek-stdin - protector.write_dek(wrap_process.stdin) - and
+    # deploy the host's key_files entry with it: {"version": 3, "path": ..., "algorithm": protector.algorithm.name}.
 ```
 
 Requires Python 3.12 or later. See the

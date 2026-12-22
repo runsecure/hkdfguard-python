@@ -40,11 +40,14 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
     ``hkdfguard-cache-awssecretsmanager``'s runtime cache, and of any key ring. Naming, encrypting,
     keeping and writing are :class:`~hkdfguard.pipeline.SecretPipelineWriter`'s::
 
-        with AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector:
+        with PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector:
             with AwsSecretsManagerSecretPipelineWriter(protector, ["prod/app#username", "prod/app#password", "prod/api-key"]) as writer:
                 writer.pull_secrets()
                 writer.write_protected_secret_files(r"C:\\HkdfGuardSecrets\\myapp")
-            # Then hand protector.get_key_as_base64() to the wrap tool, and register the key at version 3.
+            # Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+            # for signed delivery - with protector.write_dek(stdin), and deploy the host's key_files
+            # entry with it: version 3, the key file's path, and algorithm protector.algorithm.
+            # The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
 
     A secret name is a Secrets Manager secret name, optionally with a key after ``#``:
     ``"prod/api-key"`` reads the secret's whole SecretString, and ``"prod/app#password"`` the password

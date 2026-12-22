@@ -25,7 +25,7 @@ Each component distribution installs one subpackage of the `hkdfguard` namespace
 |---------------------------------------|-----------------------------------------|--------------------------------------|----------|
 | `hkdfguard-diagnostics`               | `hkdfguard.diagnostics`                 | HkdfGuard.Diagnostics                | `HkdfGuardTelemetry`, `CacheMetrics`, span/attribute/event/metric names, `HkdfGuardLog` |
 | `hkdfguard-abstractions`              | `hkdfguard.abstractions`                | HkdfGuard.Abstractions               | `CryptoProvider`, `CryptoProviderFactory`, `AeadAlgorithm`, `EphemeralKeyStorage`, `AeadValue`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `BinaryDestination`/`AsyncBinaryDestination`, the process stdin a pipeline writes to; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose`, the exception types; `JsonReader`, the strict JSON reader secrets are parsed with |
-| `hkdfguard-cryptoprovider-managed`  | `hkdfguard.cryptoprovider.managed`    | HkdfGuard.CryptoProvider.Managed   | `InMemoryCryptoProvider`, `ManagedCryptoProviderFactory` (managed ephemeral keys, AES-256-GCM or ChaCha20-Poly1305), `AesGcmPipelineDataProtector` |
+| `hkdfguard-cryptoprovider-managed`  | `hkdfguard.cryptoprovider.managed`    | HkdfGuard.CryptoProvider.Managed   | `InMemoryCryptoProvider`, `ManagedCryptoProviderFactory` (managed ephemeral keys, AES-256-GCM or ChaCha20-Poly1305), `PipelineDataProtector` (the pipeline's, AES-256-GCM or ChaCha20-Poly1305) |
 | `hkdfguard-native-interop`            | `hkdfguard.native.interop`              | HkdfGuard.Native.Interop             | `HkdfGuardNative` (the native library's functions and constants) and `NativeCapabilities`, the verified loaders of the native library, `NativeStatus` and `describe_status`, `NativeProcessHardening` |
 | `hkdfguard-native`                    | `hkdfguard.native`                      | HkdfGuard.Native                     | `NativeCryptoProviderFactory`, `NativeCryptoProvider`: key files and native ephemeral keys held in the native library's protected memory |
 | `hkdfguard-securefile`                | `hkdfguard.securefile`                  | HkdfGuard.SecureFile                 | `TrustedFile`, `KeyFileTrust`, `FileTooLargeError`: the native library's file location checks, in Python, for secrets files, certificates and any other file of a bounded size |
@@ -400,7 +400,7 @@ written = secrets.decrypt("Db-Password", result)  # 0 if there's no such file; o
 ```
 
 Each file must be encrypted for its own name, with the purpose
-`ProtectedConfigurationPurpose.for_key(name)`. That is what `AesGcmPipelineDataProtector.encrypt(value,
+`ProtectedConfigurationPurpose.for_key(name)`. That is what `PipelineDataProtector.encrypt(value,
 name)` writes for the secret identifier `name` (a `SecretPipelineWriter` from `hkdfguard-pipeline` writes such a folder from a secret store), and what
 `key_ring.create_protector(ProtectedConfigurationPurpose.for_key(name)).encrypt(value)` writes. A file
 copied under another name fails with an `AuthenticationTagMismatchError` when it is loaded, and isn't
@@ -498,26 +498,42 @@ Each package's README covers its names, options and errors.
 
 The four `hkdfguard-pipeline-*` distributions are the other end of `FilePerSecretCache`: a
 provisioning pipeline, running before a durable KEK exists, pulls a fixed list of secrets from a
-secret store, encrypts each at once with an `AesGcmPipelineDataProtector` - one in-memory key, no key
-ring - and writes one encrypted file per secret. The protector's key is then handed to the native
-platform's wrap process and registered on the application's key ring at the protector's version, so
-`FilePerSecretCache` decrypts the files at runtime. They never depend on the runtime caches.
+secret store, encrypts each at once with a `PipelineDataProtector` - one DEK generated in memory,
+used with one algorithm (`AeadAlgorithm.AES_256_GCM`, the default, or `CHACHA20_POLY1305`), no key
+ring - and writes one encrypted file per secret. The protector's DEK is then piped to `hkdfguard wrap
+--dek-stdin` on the host (or to `hkdfguard seal-dek --dek-stdin` in the pipeline, for signed
+delivery), and the host registers the key file in its `key_files` at the protector's `key_version`
+with the protector's `algorithm`, so `FilePerSecretCache` decrypts the files at runtime. The DEK
+travels without its algorithm, so the pipeline emits that `key_files` entry alongside it. They never
+depend on the runtime caches.
+
+**The DEK exists in memory only, and is persisted only on the host.** No API accepts a DEK: each
+protector generates its own, so every pipeline run makes a new one and deploys its values with its
+key file, at a new key version or replacing a version's key file and every value under it. The DEK
+leaves the process only through `write_dek`, `write_dek_async` or `get_key_as_base64`, to the
+`hkdfguard` CLI - never to a secret store, a pipeline variable, an artifact, a cache or a log. These
+hand over the DEK itself, never the ChaCha20-Poly1305 subkey `K_chacha`, which the host derives.
 
 ```python
 import subprocess
 
-from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
+from hkdfguard.abstractions import AeadAlgorithm
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 from hkdfguard.pipeline.awssecretsmanager import AwsSecretsManagerSecretPipelineWriter
 
-with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector,
+with (PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.CHACHA20_POLY1305) as protector,
       AwsSecretsManagerSecretPipelineWriter(protector, ["prod/app#username", "prod/app#password", "prod/api-key"]) as writer):
     writer.pull_secrets()                                    # or: await writer.pull_secrets_async()
     writer.write_protected_secret_files("/etc/myapp/secrets")  # prod__app__username, prod__app__password, prod__api-key
-    # Then hand the key to the wrap tool on standard input, and register the key at version 3.
-    with subprocess.Popen(["hkdfguard", "wrap", ..., "--dek-stdin"], stdin=subprocess.PIPE, bufsize=0) as wrap:
+    # Then pipe the DEK to hkdfguard on standard input - here wrap, on the host - ...
+    key_file = "/etc/hkdfguard/keys/com.company.orders/v3.key"  # beneath a [key_files] root of the host's policy
+    with subprocess.Popen(["hkdfguard", "wrap", "-kf", key_file, "-sn", "com.company.orders", "--dek-stdin"],
+                          stdin=subprocess.PIPE, bufsize=0) as wrap:
         protector.write_dek(wrap.stdin)
         wrap.stdin.close()
+    # ... and deploy the host's key_files entry with it, so the two can't drift apart.
+    key_files_entry = {"version": protector.key_version, "path": key_file, "algorithm": protector.algorithm.name}
 ```
 
 The files can go straight to another host instead, as a tar archive to a remote tar's standard input -

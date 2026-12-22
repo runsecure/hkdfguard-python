@@ -20,7 +20,8 @@ import pytest
 from hkdfguard import abstractions
 from hkdfguard.abstractions import AeadAlgorithm, KeyNotFoundError, PipelineDataProtector
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError, SecretJsonBody, SecretValueReceiver
-from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector, InMemoryCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector as ManagedPipelineDataProtector
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
@@ -448,7 +449,7 @@ class TestReceiver:
 
     @pytest.fixture
     def writer(self) -> Iterator[FakeWriter]:
-        with AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector:
+        with ManagedPipelineDataProtector(DefaultFormatProvider(), 3) as protector:
             yield FakeWriter(protector, ["app", "app#user", "app#port"], FakeStore())
 
     @staticmethod
@@ -510,7 +511,7 @@ class NullRuleWriter(SecretPipelineWriter):
 def test_a_buffer_is_handed_to_the_protector_as_it_is_never_as_a_str() -> None:
     handed: list[object] = []
 
-    class Spy(AesGcmPipelineDataProtector):
+    class Spy(ManagedPipelineDataProtector):
         def encrypt(self, plaintext: str | Buffer, secret_identifier: str) -> str:
             handed.append(plaintext)
             return super().encrypt(plaintext, secret_identifier)

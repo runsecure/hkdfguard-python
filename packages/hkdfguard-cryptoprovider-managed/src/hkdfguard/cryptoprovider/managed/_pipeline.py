@@ -1,4 +1,4 @@
-"""The AES-256-GCM pipeline data protector."""
+"""The pipeline data protector."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import os
 import threading
 from collections.abc import Buffer
 
+from hkdfguard import abstractions
 from hkdfguard.abstractions import (
+    AeadAlgorithm,
     AeadValue,
     ArrayUtility,
     AsyncBinaryDestination,
@@ -14,13 +16,12 @@ from hkdfguard.abstractions import (
     EncryptedFormatProvider,
     KeyNotFoundError,
     ObjectClosedError,
-    PipelineDataProtector,
     ProtectedConfigurationPurpose,
     Utf8,
     WritableBuffer,
 )
 from hkdfguard.cryptoprovider.managed._in_memory import open_value, seal
-from hkdfguard.cryptoprovider.managed._session import KEY_LENGTH, AesGcmCryptoSession, EncryptionBudget
+from hkdfguard.cryptoprovider.managed._session import KEY_LENGTH, AeadCryptoSession, EncryptionBudget, create_session
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
 
 _BASE64_ALPHABET = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -71,30 +72,76 @@ def _copy_utf8(view: memoryview | None) -> bytearray:
     return bytearray(view)
 
 
-class AesGcmPipelineDataProtector(PipelineDataProtector):
-    """AES-256-GCM :class:`PipelineDataProtector`: generates a random 32-byte key in memory and drives
-    a single session around it for its whole lifetime - no key wrapper, no key ring, no refresh. Each
+class PipelineDataProtector(abstractions.PipelineDataProtector):
+    """The pipeline's :class:`~hkdfguard.abstractions.PipelineDataProtector`: generates one random
+    32-byte DEK in memory and uses it with :attr:`algorithm` alone, through a single managed session,
+    for its whole lifetime - no key wrapper, no key ring, no refresh. For ChaCha20-Poly1305 the session
+    holds ``K_chacha``, derived from the DEK; the protector keeps the DEK itself, to deliver it. Each
     encrypt/decrypt binds the secret identifier as AAD (via :class:`ProtectedConfigurationPurpose`);
-    values are formatted via the given provider and stamped with ``key_version``. close zeroes the
-    key and its base64 form; any use afterwards raises :class:`ObjectClosedError`."""
+    values are formatted via the given provider and stamped with ``key_version``.
 
-    def __init__(self, format_provider: EncryptedFormatProvider, key_version: int, *,
-                 _key: bytearray | None = None, _budget: EncryptionBudget | None = None) -> None:
+    **The DEK exists in memory only, and is persisted only on the host.** No public API accepts one:
+    every protector generates its own, so no DEK is shared by two pipeline runs or two protectors. It
+    leaves the process only through :meth:`write_dek`, :meth:`write_dek_async` or
+    :meth:`get_key_as_base64`, to the ``hkdfguard`` CLI - ``hkdfguard wrap -kf <path> -sn <service>
+    --dek-stdin`` on the host, or ``hkdfguard seal-dek ... --dek-stdin`` in the pipeline for signed
+    delivery. It must never be written to a secret store, a pipeline variable, an artifact, a cache or
+    a log. These hand over the DEK, never ``K_chacha``: the host derives ``K_chacha`` itself.
+
+    The host must register the resulting key file at ``key_version`` with the same ``algorithm`` - its
+    ``KeyFiles`` entry (``version``, ``path``, ``algorithm``) - and the pipeline should emit that entry
+    alongside the DEK, since neither the key file nor an envelope records the algorithm.
+
+    close zeroes the DEK, the session's key and the DEK's base64 form; any use afterwards raises
+    :class:`ObjectClosedError`."""
+
+    def __init__(self, format_provider: EncryptedFormatProvider, key_version: int,
+                 algorithm: AeadAlgorithm = AeadAlgorithm.AES_256_GCM) -> None:
         """:param format_provider: formats/parses the protected values, e.g. DefaultFormatProvider
-        :param key_version: the version stamped on every value - the version this key will be
-            registered under once wrapped
-        :param _key: for this package's tests only, not public API - the 32-byte key to use (owned
-            and zeroed by this protector)
-        :param _budget: for this package's tests only, not public API - the encryption count to draw on"""
-        if format_provider is None:
-            raise TypeError("format_provider must not be None.")
+        :param key_version: the version stamped on every value - the version the host registers this
+            DEK's key file under
+        :param algorithm: the AEAD every value is sealed with - the algorithm the host registers the
+            key file with
+        :raises TypeError: ``format_provider`` is ``None``
+        :raises ValueError: ``algorithm`` isn't an :class:`~hkdfguard.abstractions.AeadAlgorithm`
+        """
+        self._start(format_provider, key_version, algorithm, bytearray(os.urandom(KEY_LENGTH)), EncryptionBudget())
+
+    @classmethod
+    def _with_dek(cls, format_provider: EncryptedFormatProvider, key_version: int, dek: bytearray,
+                  algorithm: AeadAlgorithm = AeadAlgorithm.AES_256_GCM, budget: EncryptionBudget | None = None) -> PipelineDataProtector:
+        """For this repository's tests and compatibility corpus only, never public API: a protector over
+        a known ``dek``, which it owns from here on and zeroes on close."""
+        protector = cls.__new__(cls)
+        protector._start(format_provider, key_version, algorithm, dek, budget if budget is not None else EncryptionBudget())
+        return protector
+
+    def _start(self, format_provider: EncryptedFormatProvider, key_version: int, algorithm: AeadAlgorithm,
+               dek: bytearray, budget: EncryptionBudget) -> None:
+        try:
+            if format_provider is None:
+                raise TypeError("format_provider must not be None.")
+            if not isinstance(algorithm, AeadAlgorithm):
+                raise ValueError(f"{algorithm!r} is not a supported AEAD algorithm.")
+            # An AES-256-GCM session is keyed with the DEK itself, so shares its buffer; a
+            # ChaCha20-Poly1305 session derives K_chacha from a copy, which it zeroes.
+            session = create_session(algorithm, dek if algorithm == AeadAlgorithm.AES_256_GCM else bytearray(dek), budget)
+        except BaseException:
+            ArrayUtility.zero_memory(dek)
+            raise
         self._format_provider = format_provider
         self._key_version = key_version
-        self._key = _key if _key is not None else bytearray(os.urandom(KEY_LENGTH))
-        self._budget = _budget if _budget is not None else EncryptionBudget()
-        self._session: AesGcmCryptoSession | None = AesGcmCryptoSession(self._key, self._budget)
+        self._algorithm = AeadAlgorithm(algorithm)
+        self._dek = dek
+        self._budget = budget
+        self._session: AeadCryptoSession | None = session
         self._base64: bytearray | None = None
         self._gate = threading.Lock()
+
+    @property
+    def algorithm(self) -> AeadAlgorithm:
+        """The AEAD every value is sealed with, which the host's ``KeyFiles`` entry must name."""
+        return self._algorithm
 
     @property
     def key_version(self) -> int:
@@ -107,8 +154,15 @@ class AesGcmPipelineDataProtector(PipelineDataProtector):
 
     @property
     def _key_buffer(self) -> bytearray:
-        """The key buffer - for this package's tests, to check it is zeroed. Not public API."""
-        return self._key
+        """The DEK - for this package's tests, to check it is zeroed. Not public API."""
+        return self._dek
+
+    @property
+    def _session_key(self) -> bytearray | None:
+        """The session's key - the DEK under AES-256-GCM, ``K_chacha`` under ChaCha20-Poly1305 - for
+        this package's tests, to check it is zeroed; ``None`` once closed. Not public API."""
+        session = self._session
+        return None if session is None else session._key_buffer
 
     @property
     def _base64_buffer(self) -> bytearray | None:
@@ -117,11 +171,12 @@ class AesGcmPipelineDataProtector(PipelineDataProtector):
         return self._base64
 
     def get_key_as_base64(self) -> memoryview:
-        """Encoded once; every call returns a read-only view of the same buffer."""
+        """The DEK's base64 - never ``K_chacha`` - encoded once; every call returns a read-only view of
+        the same buffer, zeroed on close."""
         with self._gate:
             self._current()
             if self._base64 is None:
-                copy = bytearray(self._key)
+                copy = bytearray(self._dek)
                 try:
                     self._base64 = _base64_into(copy)
                 finally:
@@ -129,7 +184,8 @@ class AesGcmPipelineDataProtector(PipelineDataProtector):
             return memoryview(self._base64).toreadonly()
 
     def write_dek(self, destination: BinaryDestination) -> None:
-        """Encoded afresh, straight from a copy of the key into a ``bytearray`` of its own - never
+        """Writes the DEK's base64 - never ``K_chacha`` - with no line ending, as ``hkdfguard wrap
+        --dek-stdin`` and ``hkdfguard seal-dek --dek-stdin`` read it. Encoded afresh, straight from a copy of the DEK into a ``bytearray`` of its own - never
         through a ``str``, nor the buffer :meth:`get_key_as_base64` returns - which is zeroed once
         the write and flush return or raise. What ``destination`` buffers is its own (see
         :class:`~hkdfguard.abstractions.BinaryDestination`).
@@ -163,10 +219,10 @@ class AesGcmPipelineDataProtector(PipelineDataProtector):
             ArrayUtility.zero_memory(ascii_key)
 
     def _encode_key(self) -> bytearray:
-        # The key's base64 in a bytearray the caller zeroes; the copy it is encoded from is zeroed here.
+        # The DEK's base64 in a bytearray the caller zeroes; the copy it is encoded from is zeroed here.
         with self._gate:
             self._current()
-            copy = bytearray(self._key)
+            copy = bytearray(self._dek)
             try:
                 return _base64_into(copy)
             finally:
@@ -225,17 +281,19 @@ class AesGcmPipelineDataProtector(PipelineDataProtector):
     def get_max_decrypted_length(self, encrypted: str) -> int:
         return self._format_provider.get_max_decrypted_length(encrypted)
 
-    def _current(self) -> AesGcmCryptoSession:
+    def _current(self) -> AeadCryptoSession:
         session = self._session
         if session is None:
             raise ObjectClosedError("This pipeline data protector has been closed.")
         return session
 
     def close(self) -> None:
-        """Closes the session, zeroing the key, and zeroes its base64 form. Safe to call more than once."""
+        """Closes the session, zeroing its key, and zeroes the DEK and its base64 form. Safe to call more
+        than once."""
         with self._gate:
             session, self._session = self._session, None
             if session is None:
                 return
             session.close()
+            ArrayUtility.zero_memory(self._dek)
             ArrayUtility.zero_memory(self._base64)

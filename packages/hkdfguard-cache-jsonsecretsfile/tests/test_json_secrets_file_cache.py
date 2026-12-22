@@ -26,7 +26,8 @@ from hkdfguard.abstractions import (
 )
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError, ProtectedCacheCollection
 from hkdfguard.cache.jsonsecretsfile import JsonSecretsFileReadOnlyCache
-from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector, InMemoryCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector as ManagedPipelineDataProtector
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames
@@ -113,7 +114,7 @@ def run[T](coroutine: Coroutine[Any, Any, T]) -> T:
 
 
 def test_what_a_pipeline_writes_decrypts_under_the_key_it_wraps(path: Path) -> None:
-    with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 1) as protector,
+    with (ManagedPipelineDataProtector(DefaultFormatProvider(), 1) as protector,
           InMemoryWriter(protector, {"db-password": "pässwörd", "api-key": "key"}) as writer):
         writer.pull_secrets()
         writer.write_json_secrets(path)
@@ -346,7 +347,7 @@ def test_the_cache_sits_in_a_collection_beside_sources_with_other_names(path: Pa
 
 
 def test_the_json_a_pipeline_writes_and_the_files_it_writes_hold_the_same_values(folder: Path) -> None:
-    with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 1) as protector,
+    with (ManagedPipelineDataProtector(DefaultFormatProvider(), 1) as protector,
           InMemoryWriter(protector, {"db-password": "pässwörd", "api-key": "key"}) as writer):
         writer.pull_secrets()
         writer.write_json_secrets(folder / "secrets.json")

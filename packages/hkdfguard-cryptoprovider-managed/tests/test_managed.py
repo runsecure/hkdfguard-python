@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import io
 import logging
 import os
@@ -27,15 +28,17 @@ from hkdfguard.abstractions import (
     KeyTrackingValue,
     ObjectClosedError,
     PlatformNotSupportedError,
+    ProtectedConfigurationPurpose,
     WritableBuffer,
 )
 from hkdfguard.cryptoprovider.managed import (
     AesGcmCryptoSession,
-    AesGcmPipelineDataProtector,
     EncryptionBudget,
     InMemoryCryptoProvider,
     ManagedCryptoProviderFactory,
+    PipelineDataProtector,
     create_session,
+    derive_chacha20_poly1305_key,
 )
 from hkdfguard.diagnostics import AttributeNames, EventNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, SpanNames
 from opentelemetry.sdk.trace import TracerProvider
@@ -444,25 +447,33 @@ def test_factory_opens_no_key_files_and_makes_no_native_ephemeral_keys() -> None
         factory.create_native_ephemeral("com.example", AeadAlgorithm.AES_256_GCM)
 
 
-# --- AesGcmPipelineDataProtector --------------------------------------------------------------
+# --- PipelineDataProtector --------------------------------------------------------------------
 
 ID = "Pipeline:Secret"
 VERSION = 3
 
 
-def pipeline(version: int = VERSION, **kwargs: object) -> AesGcmPipelineDataProtector:
-    return AesGcmPipelineDataProtector(TestFormatProvider(), version, **kwargs)  # type: ignore[arg-type]
+ALGORITHMS = [AeadAlgorithm.AES_256_GCM, AeadAlgorithm.CHACHA20_POLY1305]
 
 
-def reveal(protector: AesGcmPipelineDataProtector, encrypted: str, secret_identifier: str) -> str:
+def pipeline(version: int = VERSION, *, dek: bytearray | None = None, budget: EncryptionBudget | None = None,
+             algorithm: AeadAlgorithm = AeadAlgorithm.AES_256_GCM) -> PipelineDataProtector:
+    if dek is None and budget is None:
+        return PipelineDataProtector(TestFormatProvider(), version, algorithm)
+    return PipelineDataProtector._with_dek(TestFormatProvider(), version, dek if dek is not None else bytearray(os.urandom(32)), algorithm, budget)
+
+
+def reveal(protector: PipelineDataProtector, encrypted: str, secret_identifier: str) -> str:
     """Decrypts as a caller does: size the buffer, decrypt into it, then decode."""
     result = bytearray(protector.get_max_decrypted_length(encrypted))
     return result[: protector.decrypt(encrypted, secret_identifier, result)].decode()
 
 
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
 @pytest.mark.parametrize("plaintext", ["hello", "héllo wörld ✓ 🔐", "", "é-秘密-" * 1500])
-def test_pipeline_round_trips(plaintext: str) -> None:
-    with pipeline() as protector:
+def test_pipeline_round_trips(plaintext: str, algorithm: AeadAlgorithm) -> None:
+    with pipeline(algorithm=algorithm) as protector:
+        assert protector.algorithm == algorithm
         formatted = protector.encrypt(plaintext, ID)
         assert reveal(protector, formatted, ID) == plaintext
 
@@ -509,7 +520,7 @@ def test_pipeline_encrypts_a_view_of_part_of_a_buffer_and_of_a_wider_format() ->
                                      b"ok" + bytes([0xE2, 0x82]), bytes([0x80]), bytes([0xF8, 0x88, 0x80, 0x80, 0x80])])
 def test_pipeline_refuses_a_buffer_that_isnt_utf8_leaving_it_and_the_budget_untouched(invalid: bytes) -> None:
     budget = EncryptionBudget()
-    with pipeline(_key=bytearray(os.urandom(32)), _budget=budget) as protector:
+    with pipeline(budget=budget) as protector:
         buffer = bytearray(invalid)
         with pytest.raises(ValueError, match="UTF-8"):
             protector.encrypt(buffer, ID)
@@ -599,9 +610,10 @@ def test_pipeline_with_sensitive_logging_enabled_still_round_trips(spans: InMemo
         HkdfGuardTelemetry.DATA_PROTECTION.sensitive_logging_enabled = original
 
 
-def test_pipeline_key_as_base64_is_a_read_only_view_of_one_buffer_holding_the_key() -> None:
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_pipeline_key_as_base64_is_a_read_only_view_of_one_buffer_holding_the_dek(algorithm: AeadAlgorithm) -> None:
     key = os.urandom(32)
-    with pipeline(_key=bytearray(key)) as protector:
+    with pipeline(dek=bytearray(key), algorithm=algorithm) as protector:
         first = protector.get_key_as_base64()
         second = protector.get_key_as_base64()
 
@@ -610,7 +622,7 @@ def test_pipeline_key_as_base64_is_a_read_only_view_of_one_buffer_holding_the_ke
         assert first.obj is second.obj
 
         formatted = protector.encrypt("hello", ID)
-        with pipeline(_key=bytearray(base64.b64decode(bytes(first)))) as reader:
+        with pipeline(dek=bytearray(base64.b64decode(bytes(first))), algorithm=algorithm) as reader:
             assert reveal(reader, formatted, ID) == "hello"
 
 
@@ -643,9 +655,10 @@ class RecordingStdin:
         self.drained = True
 
 
-def test_pipeline_write_dek_writes_the_base64_key_as_ascii_without_a_line_ending_from_a_buffer_it_zeroes() -> None:
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_pipeline_write_dek_writes_the_base64_dek_as_ascii_without_a_line_ending_from_a_buffer_it_zeroes(algorithm: AeadAlgorithm) -> None:
     key = os.urandom(32)
-    with pipeline(_key=bytearray(key)) as protector:
+    with pipeline(dek=bytearray(key), algorithm=algorithm) as protector:
         stdin = RecordingStdin()
 
         protector.write_dek(stdin)
@@ -664,16 +677,17 @@ def test_pipeline_write_dek_writes_the_base64_key_as_ascii_without_a_line_ending
 
 def test_pipeline_write_dek_to_a_file_like_object_leaves_it_open() -> None:
     key = os.urandom(32)
-    with pipeline(_key=bytearray(key)) as protector, io.BytesIO() as stdin:
+    with pipeline(dek=bytearray(key)) as protector, io.BytesIO() as stdin:
         protector.write_dek(stdin)
 
         assert not stdin.closed
         assert stdin.getvalue() == base64.b64encode(key)
 
 
-def test_pipeline_write_dek_async_writes_and_drains_from_a_buffer_it_zeroes() -> None:
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_pipeline_write_dek_async_writes_and_drains_from_a_buffer_it_zeroes(algorithm: AeadAlgorithm) -> None:
     key = os.urandom(32)
-    with pipeline(_key=bytearray(key)) as protector:
+    with pipeline(dek=bytearray(key), algorithm=algorithm) as protector:
         stdin = RecordingStdin()
 
         asyncio.run(protector.write_dek_async(stdin))
@@ -688,7 +702,7 @@ def test_pipeline_write_dek_reaches_a_real_process_from_popen_and_from_asyncio(t
     key = os.urandom(32)
     # Copies its standard input to a file, as the wrap tool's --dek-stdin reads it.
     copy = ["-I", "-c", "import shutil, sys; shutil.copyfileobj(sys.stdin.buffer, open(sys.argv[1], 'wb'))"]
-    with pipeline(_key=bytearray(key)) as protector:
+    with pipeline(dek=bytearray(key)) as protector:
         with subprocess.Popen([sys.executable, *copy, str(tmp_path / "popen.dek")], stdin=subprocess.PIPE, bufsize=0) as process:
             assert process.stdin is not None
             protector.write_dek(process.stdin)
@@ -757,8 +771,9 @@ def test_pipeline_base64_encoding_matches_the_standard_codec_for_every_padding(l
     assert _base64_into(bytearray(data)) == base64.b64encode(data)
 
 
-def test_pipeline_counts_against_the_keys_budget() -> None:
-    with pipeline(_key=bytearray(os.urandom(32)), _budget=EncryptionBudget(1, 2)) as protector:
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_pipeline_counts_against_the_keys_budget(algorithm: AeadAlgorithm) -> None:
+    with pipeline(budget=EncryptionBudget(1, 2), algorithm=algorithm) as protector:
         formatted = protector.encrypt("one", ID)
         protector.encrypt("two", ID)
         assert protector.encryption_count == 2
@@ -767,18 +782,24 @@ def test_pipeline_counts_against_the_keys_budget() -> None:
         assert reveal(protector, formatted, ID) == "one"
 
 
-def test_pipeline_close_zeroes_the_key_and_its_base64_and_refuses_later_use() -> None:
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_pipeline_close_zeroes_the_dek_the_session_key_and_the_base64_and_refuses_later_use(algorithm: AeadAlgorithm) -> None:
     key = bytearray(os.urandom(32))
-    protector = pipeline(_key=key)
+    protector = pipeline(dek=key, algorithm=algorithm)
     protector.get_key_as_base64()
     base64_buffer = protector._base64_buffer
+    session_key = protector._session_key
+    assert protector._key_buffer is key
+    assert session_key is not None and session_key != bytearray(32)
     formatted = protector.encrypt("hello", ID)
 
     protector.close()
     protector.close()
 
     assert key == bytearray(32)
+    assert session_key == bytearray(32)
     assert base64_buffer == bytearray(44)
+    assert protector._session_key is None
     with pytest.raises(ObjectClosedError):
         protector.encrypt("hello", ID)
     with pytest.raises(ObjectClosedError):
@@ -789,7 +810,88 @@ def test_pipeline_close_zeroes_the_key_and_its_base64_and_refuses_later_use() ->
 
 def test_pipeline_requires_a_format_provider() -> None:
     with pytest.raises(TypeError):
-        AesGcmPipelineDataProtector(None, VERSION)  # type: ignore[arg-type]
+        PipelineDataProtector(None, VERSION)  # type: ignore[arg-type]
+
+
+def test_pipeline_has_no_public_way_to_take_a_dek() -> None:
+    # The constructor takes the format provider, the version and the algorithm - nothing else.
+    parameters = list(inspect.signature(PipelineDataProtector).parameters)
+    assert parameters == ["format_provider", "key_version", "algorithm"]
+    with pytest.raises(TypeError):
+        PipelineDataProtector(TestFormatProvider(), VERSION, AeadAlgorithm.AES_256_GCM, bytearray(32))  # type: ignore[call-arg]
+    for keyword in ["dek", "key", "_key", "_dek", "budget", "_budget"]:
+        with pytest.raises(TypeError):
+            PipelineDataProtector(TestFormatProvider(), VERSION, **{keyword: bytearray(os.urandom(32))})  # type: ignore[arg-type]
+
+    # No other public member takes one either: every public callable's parameters are known, and
+    # none is a key. (Its private _with_dek is for this repository's tests and corpus.)
+    allowed = {"self", "format_provider", "key_version", "algorithm", "plaintext", "secret_identifier", "encrypted", "result",
+               "destination", "exc_type", "exc_value", "traceback", "exc", "tb", "args", "kwargs"}
+    for name, member in inspect.getmembers(PipelineDataProtector):
+        if name.startswith("_") and name not in {"__init__", "__new__", "__enter__", "__exit__"}:
+            continue
+        if callable(member):
+            try:
+                signature = inspect.signature(member)
+            except (TypeError, ValueError):
+                continue
+            unexpected = set(signature.parameters) - allowed
+            assert not unexpected, f"{name} takes {unexpected}"
+        else:
+            assert isinstance(member, property), f"{name} is a public attribute that could hold a DEK"
+            assert member.fset is None, f"{name} is settable"
+
+
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_pipeline_protectors_never_share_a_dek(algorithm: AeadAlgorithm) -> None:
+    with pipeline(algorithm=algorithm) as first, pipeline(algorithm=algorithm) as second:
+        assert bytes(first.get_key_as_base64()) != bytes(second.get_key_as_base64())
+        with pytest.raises(AuthenticationTagMismatchError):
+            second.decrypt(first.encrypt("hello", ID), ID, bytearray(16))
+
+
+def test_pipeline_defaults_to_aes_256_gcm_and_refuses_an_unknown_algorithm() -> None:
+    with PipelineDataProtector(TestFormatProvider(), VERSION) as protector:
+        assert protector.algorithm == AeadAlgorithm.AES_256_GCM
+    for bad in [0, 1, 99, "AES_256_GCM", None]:
+        with pytest.raises(ValueError, match="not a supported AEAD algorithm"):
+            PipelineDataProtector(TestFormatProvider(), VERSION, bad)  # type: ignore[arg-type]
+    dek = bytearray(os.urandom(32))
+    with pytest.raises(ValueError, match="not a supported AEAD algorithm"):
+        PipelineDataProtector._with_dek(TestFormatProvider(), VERSION, dek, 99)  # type: ignore[arg-type]
+    assert dek == bytearray(32)
+
+
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_pipeline_delivers_the_dek_never_k_chacha_and_a_ring_over_that_dek_reads_its_values(algorithm: AeadAlgorithm) -> None:
+    dek = os.urandom(32)
+    # K_chacha, derived independently of the protector.
+    k_chacha = bytearray(32)
+    derive_chacha20_poly1305_key(dek, k_chacha)
+    assert bytes(k_chacha) != dek
+
+    with pipeline(dek=bytearray(dek), algorithm=algorithm) as protector:
+        stdin = io.BytesIO()
+        protector.write_dek(stdin)
+        delivered = base64.b64decode(stdin.getvalue())
+        assert delivered == dek
+        assert base64.b64decode(bytes(protector.get_key_as_base64())) == dek
+        assert delivered != bytes(k_chacha)
+        # The session is keyed as the host keys it: the DEK under AES-256-GCM, K_chacha under ChaCha20-Poly1305.
+        assert protector._session_key == (k_chacha if algorithm == AeadAlgorithm.CHACHA20_POLY1305 else bytearray(dek))
+
+        formatted = protector.encrypt("hello", ID)
+
+    # A host's provider over the delivered DEK, with the same algorithm, reads the value...
+    value = TestFormatProvider().parse(formatted)
+    aad = ProtectedConfigurationPurpose.aad_for(ID)
+    with InMemoryCryptoProvider._from_dek(algorithm, bytearray(delivered)) as host:
+        result = bytearray(host.get_max_plaintext_length(len(value.value)))
+        assert result[: host.decrypt(value.value, aad, result)] == b"hello"
+    # ... and one registered with the other algorithm can't.
+    other = next(a for a in ALGORITHMS if a != algorithm)
+    with InMemoryCryptoProvider._from_dek(other, bytearray(delivered)) as wrong, pytest.raises(AuthenticationTagMismatchError):
+        wrong.decrypt(value.value, aad, bytearray(16))
 
 
 def test_base64_into_matches_the_standard_encoding_for_every_padding_case() -> None:

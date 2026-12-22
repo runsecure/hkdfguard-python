@@ -3,7 +3,7 @@
 data protector. Every key's encryption count is capped below the NIST random-nonce limit."""
 
 from hkdfguard.cryptoprovider.managed._in_memory import InMemoryCryptoProvider, ManagedCryptoProviderFactory
-from hkdfguard.cryptoprovider.managed._pipeline import AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed._pipeline import PipelineDataProtector
 from hkdfguard.cryptoprovider.managed._session import (
     AeadCryptoSession,
     AesGcmCryptoSession,
@@ -16,11 +16,11 @@ from hkdfguard.cryptoprovider.managed._session import (
 __all__ = [
     "AeadCryptoSession",
     "AesGcmCryptoSession",
-    "AesGcmPipelineDataProtector",
     "ChaCha20Poly1305CryptoSession",
     "EncryptionBudget",
     "InMemoryCryptoProvider",
     "ManagedCryptoProviderFactory",
+    "PipelineDataProtector",
     "create_session",
     "derive_chacha20_poly1305_key",
 ]

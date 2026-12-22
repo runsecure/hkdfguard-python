@@ -18,7 +18,7 @@ import pytest
 from hkdfguard import abstractions
 from hkdfguard.abstractions import AuthenticationTagMismatchError, KeyNotFoundError, PipelineDataProtector
 from hkdfguard.cache import InvalidSecretDataError
-from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector as ManagedPipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 
 KEY_VERSION = 3
@@ -80,7 +80,7 @@ class SecretPipelineWriterContract:
     read_failure: ClassVar[type[BaseException]]
     """The exception a failing read raises."""
 
-    protector: AesGcmPipelineDataProtector
+    protector: ManagedPipelineDataProtector
     """The only key in the pipeline, closed once the test is done."""
 
     folder: Path
@@ -88,7 +88,7 @@ class SecretPipelineWriterContract:
 
     @pytest.fixture(autouse=True)
     def _pipeline(self, tmp_path: Path) -> Iterator[None]:
-        with AesGcmPipelineDataProtector(DefaultFormatProvider(), KEY_VERSION) as protector:
+        with ManagedPipelineDataProtector(DefaultFormatProvider(), KEY_VERSION) as protector:
             self.protector = protector
             self.folder = tmp_path / "hkdfguard-pipeline"
             yield

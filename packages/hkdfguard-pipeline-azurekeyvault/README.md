@@ -12,16 +12,20 @@ pip install hkdfguard-pipeline-azurekeyvault hkdfguard-cryptoprovider-managed hk
 
 ```python
 from azure.identity import DefaultAzureCredential
-from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
+from hkdfguard.abstractions import AeadAlgorithm
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 from hkdfguard.pipeline.azurekeyvault import AzureKeyVaultSecretPipelineWriter
 
-with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector,
+with (PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector,
       AzureKeyVaultSecretPipelineWriter("https://myvault.vault.azure.net/", DefaultAzureCredential(), protector,
                                         ["Db-Login#username", "Db-Login#password", "Api-Key"]) as writer):
     writer.pull_secrets()                                    # or: await writer.pull_secrets_async()
     writer.write_protected_secret_files("/etc/myapp/secrets")  # Db-Login__username, Db-Login__password, Api-Key
-    # Then hand protector.get_key_as_base64() to the wrap tool, and register the key at version 3.
+    # Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+    # for signed delivery - with protector.write_dek(stdin), and deploy the host's key_files
+    # entry with it: version 3, the key file's path, and algorithm protector.algorithm.
+    # The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
 ```
 
 No key ring is involved, and the writer is independent of `hkdfguard-cache-azurekeyvault`. Naming,

@@ -13,19 +13,23 @@ pip install hkdfguard-pipeline-hashicorpvault hkdfguard-cryptoprovider-managed h
 ```python
 import os
 
-from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
+from hkdfguard.abstractions import AeadAlgorithm
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 from hkdfguard.integration.hashicorpvault import StaticVaultTokenSource
 from hkdfguard.pipeline.hashicorpvault import HashiCorpVaultPipelineOptions, HashiCorpVaultSecretPipelineWriter
 
 options = HashiCorpVaultPipelineOptions(mount_path="secret")  # KV version 2, reading "value" from a name without a key
-with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector,
+with (PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector,
       StaticVaultTokenSource(os.environ["VAULT_TOKEN"]) as token,
       HashiCorpVaultSecretPipelineWriter(os.environ["VAULT_ADDR"], token, protector,
                                          ["myapp/db#username", "myapp/db#password", "myapp/api"], options=options) as writer):
     writer.pull_secrets()                                    # or: await writer.pull_secrets_async()
     writer.write_protected_secret_files("/etc/myapp/secrets")  # myapp__db__username, myapp__db__password, myapp__api
-    # Then hand protector.get_key_as_base64() to the wrap tool, and register the key at version 3.
+    # Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+    # for signed delivery - with protector.write_dek(stdin), and deploy the host's key_files
+    # entry with it: version 3, the key file's path, and algorithm protector.algorithm.
+    # The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
 ```
 
 No key ring is involved, and the writer is independent of `hkdfguard-cache-hashicorpvault`. Naming,

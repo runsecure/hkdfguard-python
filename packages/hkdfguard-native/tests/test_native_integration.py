@@ -4,7 +4,7 @@
 The library keeps a key file's session until its idle timeout, and a process may hold only the
 policy's ``[session] max_sessions`` (by default 8) at once, so the key files that open come from the
 process-wide pool every package's native tests share (``hkdfguard_test_support.shared_key_file``): a
-fresh DEK and the vectors' DEK under each algorithm, and one release's key file. Every other key file
+fresh DEK, the vectors' DEK and a pipeline's DEK under each algorithm, and one release's key file. Every other key file
 here is refused before a session opens."""
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -32,14 +32,17 @@ from hkdfguard.abstractions import (
     InvalidKeyFileError,
     ProtectedConfigurationPurpose,
 )
-from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
+from hkdfguard.cache import FilePerSecretCache
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider, KeyRing, KeyRingBuilder
 from hkdfguard.native import NativeCryptoProvider, NativeCryptoProviderFactory
 from hkdfguard.native._errors import OUTSIDE_ROOTS_ADVICE, policy_setting
 from hkdfguard.native.interop import NativeStatus
+from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard_test_support import (
     UNPROVISIONED_SERVICE,
     current_user_sid,
+    current_user_trust,
     key_file_directory,
     native_test_service,
     new_key_file,
@@ -49,7 +52,9 @@ from hkdfguard_test_support import (
     require_wrapped_keys,
     shared_fresh_key_file,
     shared_key_file,
+    trusted_directory,
     wrap_dek,
+    wrap_from,
 )
 
 pytestmark = pytest.mark.native
@@ -276,7 +281,7 @@ def release(service: str) -> tuple[str, dict[str, str]]:
     """What a release pipeline does: protect configuration under a fresh DEK and deliver that DEK
     into the release's key file with hkdfguard wrap."""
     secrets = {"ConnectionStrings:Admin": "Server=db;Password=s3cret", "Api:Key": "k-0123"}
-    with AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as pipeline:
+    with PipelineDataProtector(DefaultFormatProvider(), 3) as pipeline:
         configuration = {key: pipeline.encrypt(secret, key) for key, secret in secrets.items()}
         dek = bytearray(base64.b64decode(bytes(pipeline.get_key_as_base64())))
     return shared_key_file(f"release-{service}", lambda shared: wrap_dek(shared, service, bytes(dek))), configuration
@@ -314,6 +319,54 @@ def test_a_release_key_file_under_another_service_or_tampered_refuses_to_build(r
     tampered.chmod(0o600)
     with pytest.raises(CryptographicError):
         native_builder(service).with_key_file(3, tampered).build()
+
+
+# --- Pipeline to host, end to end -----------------------------------------------------------------
+
+PIPELINE_KEY_VERSION = 7
+PIPELINE_SECRETS = {
+    "db-password": "correct horse battery staple",
+    "api-key": "sk_live_" + "x" * 40,
+    "greeting": "héllo, wörld - 你好",
+    "big": "z" * 20_000,
+}
+
+
+class InMemoryStoreWriter(SecretPipelineWriter):
+    """A store holding PIPELINE_SECRETS, read by name."""
+
+    def __init__(self, protector: PipelineDataProtector) -> None:
+        super().__init__(protector, list(PIPELINE_SECRETS), lambda name: all(c.isascii() and (c.isalnum() or c == "-") for c in name))
+
+    def _read_secret(self, name: str, requests: Sequence[SecretRequest], values: MutableMapping[str, str]) -> None:
+        secret = PIPELINE_SECRETS.get(name)
+        if secret is not None:
+            self._protect_secret(bytearray(secret.encode()), requests, values)
+
+
+@pytest.mark.parametrize("algorithm", ALGORITHMS, ids=lambda a: a.name)
+def test_a_pipelines_values_are_read_back_on_the_host_through_the_key_file_its_dek_was_wrapped_into(service: str, algorithm: AeadAlgorithm) -> None:
+    """A PipelineDataProtector of each algorithm writes a store's secrets as FilePerSecretCache's files
+    and pipes its DEK, through write_dek, to hkdfguard wrap --dek-stdin; a ring over the resulting key
+    file, registered with the protector's version and algorithm, reads every value back through the
+    cache. One key file per algorithm, from the shared pool (one native session each)."""
+    format_provider = DefaultFormatProvider(64 * 1024)
+    with trusted_directory() as secrets_folder:
+        # The pipeline: no native library, no key ring - only the protector's own DEK.
+        with PipelineDataProtector(format_provider, PIPELINE_KEY_VERSION, algorithm) as protector:
+            with InMemoryStoreWriter(protector) as writer:
+                writer.pull_secrets()
+                writer.write_protected_secret_files(secrets_folder)
+            key_file = shared_key_file(f"pipeline-{service}-{algorithm.name}",
+                                       lambda directory: wrap_from(directory, service, protector.write_dek))
+            version, registered = protector.key_version, protector.algorithm  # the host's key_files entry, with key_file
+
+        # The host: the key file at the pipeline's version, with the pipeline's algorithm.
+        with native_builder(service).with_format_provider(format_provider).with_key_file(version, key_file, registered).build() as ring:
+            cache = FilePerSecretCache(secrets_folder, current_user_trust(), ring, format_provider)
+            for name, expected in PIPELINE_SECRETS.items():
+                result = bytearray(cache.find_max_decrypted_length(name) or 0)
+                assert result[: cache.decrypt(name, result)].decode() == expected, name
 
 
 # --- Native ephemeral keys (§8.5) ---------------------------------------------------------------
