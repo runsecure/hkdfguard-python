@@ -406,6 +406,39 @@ def test_the_server_name_replaces_the_host_for_verification(pki: Pki, servers: C
     assert get(server, trusted(server_certificate_pem=pki.ca.certificate_pem, server_name="vault.test")) == "anonymous"
 
 
+def test_a_restriction_made_to_a_used_context_applies_to_the_next_request(pki: Pki, servers: Callable[..., TlsServer]) -> None:
+    # L5 in .NET: a handler's TLS settings are copied at its first request, so a CA applied to a used
+    # handler was silently ignored. A connector opens a connection per request from the context, and
+    # Python reads the context's settings at each handshake, so a later restriction applies at once.
+    server = servers(pki.named_server, require_client=False)
+    context = ssl.create_default_context(cadata=pki.ca.certificate_pem.decode())
+    context.check_hostname = False
+    connector = VaultConnector(True, "127.0.0.1", server.port, timedelta(seconds=5), ssl_context=context)
+
+    def request() -> str:
+        connection = connector.connect()
+        try:
+            connection.request("GET", "/v1/sys/health")
+            return connection.getresponse().read().decode()
+        finally:
+            connection.close()
+
+    assert request() == "anonymous"
+    context.check_hostname = True
+    with pytest.raises(ssl.SSLCertVerificationError):
+        request()
+
+
+def test_tls_options_never_apply_to_a_context_the_caller_holds(pki: Pki) -> None:
+    # Nor is there a used context for VaultTlsOptions to be applied to: it builds a new one for each
+    # connector, and refuses to be given with one.
+    tls = trusted(server_certificate_pem=pki.ca.certificate_pem)
+    first, second = (VaultConnector(True, "127.0.0.1", 8200, timedelta(seconds=5), tls=tls).ssl_context for _ in range(2))
+    assert first is not None and second is not None and first is not second
+    with pytest.raises(ValueError, match="can't be given together"):
+        VaultConnector(True, "127.0.0.1", 8200, timedelta(seconds=5), ssl.create_default_context(), tls)
+
+
 def test_insecure_skip_verify_trusts_any_certificate(servers: Callable[..., TlsServer]) -> None:
     server = servers(require_client=False)
     assert get(server, trusted(insecure_skip_verify=True)) == "anonymous"

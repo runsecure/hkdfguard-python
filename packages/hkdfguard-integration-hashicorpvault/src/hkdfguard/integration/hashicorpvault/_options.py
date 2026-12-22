@@ -96,7 +96,9 @@ class VaultClientOptions:
     the network in the clear."""
     ssl_context: ssl.SSLContext | None = None
     """The TLS settings to connect with, e.g. a context of your own; can't be combined with
-    :attr:`tls`. ``None`` (the default) for one :attr:`tls` makes - or ``ssl.create_default_context()``."""
+    :attr:`tls`. ``None`` (the default) for one :attr:`tls` makes - or ``ssl.create_default_context()``.
+    Used as given, not copied: each request connects with it, so a later change to it applies to the
+    next request."""
     request_timeout: timedelta = timedelta(seconds=60)
     """How long each request may take, its token, retries and redirect included - VAULT_CLIENT_TIMEOUT.
     Zero for none. Not applied to reading a :meth:`VaultClient.read_raw` body."""

@@ -75,7 +75,8 @@ class VaultConnectionOptions:
     """The TLS settings of every https request, e.g. a context trusting a private CA
     (``ssl.create_default_context(cafile=...)``) or presenting a client certificate. ``None`` (the
     default) for ``ssl.create_default_context()``: the system's trust store, with certificate and host
-    name verification. Unused for an http address. Not with :attr:`tls`."""
+    name verification. Unused for an http address. Not with :attr:`tls`. Used as given, not copied:
+    each request connects with it, so a later change to it applies to the next request."""
 
     tls: VaultTlsOptions | None = None
     """The TLS settings of every https request as the other ports and Vault's own variables give
