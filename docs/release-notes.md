@@ -125,6 +125,18 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   `max_age_seconds` (19). Events 3-5 and 11-12, logged by the removed refresh loop and key-file
   age check, are not reused.
 
+### Fixes
+
+- **Cached values outlive their key's retirement.** Once the ring retired a superseded ephemeral
+  key, a value cached under it raised `KeyNotFoundError` for the rest of the process. Now
+  `ProtectedCache` re-encrypts its values under the new key when the ring rotates, before the old
+  key retires; a value that can't be re-encrypted is logged as an error and keeps its key. A
+  `RemoteSecretCache` drops every value under a retired key, all of a secret's keys at once, and
+  fetches the secret again, through one fetch however many lookups find it.
+  `ResolvingProtectedCacheCollection` resolves a template again. `KeyRing.add_rotation_callback`,
+  a no-op by default, lets any cache do the same: the ring holds each callback weakly and runs it
+  on the thread that added the new key.
+
 ### Pipeline names and template escapes
 
 - **Secret names that can't collide.** A pipeline writer refuses, when it is made, a secret name

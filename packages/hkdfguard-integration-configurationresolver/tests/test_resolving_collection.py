@@ -6,8 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from configurationresolver_test_support import FakeRemoteSecretCache, PlainSource, SettingsProvider, decrypt_text, decrypt_text_async, new_ring
-from hkdfguard.abstractions import ProtectedCacheBase
-from hkdfguard.dataencryptionkey import KeyRing
+from hkdfguard.abstractions import AeadAlgorithm, ProtectedCacheBase
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
+from hkdfguard.dataencryptionkey import DataEncryptionKey, KeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
 from hkdfguard.integration.configurationresolver import (
     ConfigurationItemTokenBase,
@@ -413,3 +414,21 @@ def test_members_reject_none_arguments(ring: KeyRing) -> None:
         collection.decrypt(None, bytearray(1))  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         collection.find_max_decrypted_length(None)  # type: ignore[arg-type]
+
+
+# --- Key retirement (M3) ----------------------------------------------------------------------
+
+
+def test_a_resolved_value_under_a_retired_key_is_resolved_again(ring: KeyRing) -> None:
+    collection, source = create(ring)
+    assert decrypt_text(collection, "conn") == CONN
+
+    ring.add(2, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
+    with ring._lock:  # retire version 1, as the ring does once a superseded ephemeral key's retention runs out
+        del ring._keys[1]
+    source["password"] = "rotated"
+
+    assert decrypt_text(collection, "conn") == "Host=db.internal;Password=rotated"
+    assert source.decrypt_count("conn") == 2
+    assert decrypt_text(collection, "conn") == "Host=db.internal;Password=rotated"
+    assert source.decrypt_count("conn") == 2

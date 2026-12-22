@@ -6,6 +6,7 @@ import contextlib
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Buffer, Callable, Collection
 from datetime import timedelta
 from types import TracebackType
@@ -228,6 +229,9 @@ class KeyRing(abstractions.KeyRing):
         self._current: int | None = None
         self._lock = threading.Lock()
         self._closed = False
+        # Called when an added version becomes current (add_rotation_callback), held weakly.
+        self._rotation_callbacks: list[weakref.ref[Callable[[int], None]]] = []
+        self._rotation_callback_lock = threading.Lock()
         # Rotation and retention, touched only by the one rotation thread (or a test driving one rotation).
         self._stop = threading.Event()
         self._rotation_thread: threading.Thread | None = None
@@ -270,18 +274,44 @@ class KeyRing(abstractions.KeyRing):
             raise TypeError("key must not be None.")
         KeyVersions.require_valid(version)
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
-        with telemetry.start_span(SpanNames.DataProtection.KEY_RING_ADD) as span, self._lock:
-            if self._closed:
-                raise ObjectClosedError("This key ring has been closed.")
-            if version in self._keys:
-                raise ValueError(f"A key for version {version} is already registered.")
-            self._keys[version] = key
-            became_current = self._current is None or version > self._current
-            if became_current:
-                self._current = version
-            if telemetry.sensitive_logging_enabled:
-                telemetry.log_sensitive_operation(span, SpanNames.DataProtection.KEY_RING_ADD,
-                                                  {AttributeNames.KEY_VERSION: version, AttributeNames.KEY_RING_BECAME_CURRENT: became_current})
+        with telemetry.start_span(SpanNames.DataProtection.KEY_RING_ADD) as span:
+            with self._lock:
+                if self._closed:
+                    raise ObjectClosedError("This key ring has been closed.")
+                if version in self._keys:
+                    raise ValueError(f"A key for version {version} is already registered.")
+                self._keys[version] = key
+                previous = self._current
+                became_current = previous is None or version > previous
+                if became_current:
+                    self._current = version
+                if telemetry.sensitive_logging_enabled:
+                    telemetry.log_sensitive_operation(span, SpanNames.DataProtection.KEY_RING_ADD,
+                                                      {AttributeNames.KEY_VERSION: version, AttributeNames.KEY_RING_BECAME_CURRENT: became_current})
+            # Outside the lock, so a callback can use the ring. A rotation retires keys only after its
+            # add returns, so every callback has finished while the superseded key still decrypts.
+            if became_current and previous is not None:
+                self._notify_rotated(version)
+
+    def add_rotation_callback(self, on_rotated: Callable[[int], None]) -> None:
+        """See :meth:`hkdfguard.abstractions.KeyRing.add_rotation_callback`: held weakly, run on the
+        thread that adds the version, before that rotation retires anything, with any exception
+        from it ignored.
+
+        :raises TypeError: ``on_rotated`` is ``None`` or isn't callable
+        """
+        if on_rotated is None or not callable(on_rotated):
+            raise TypeError("on_rotated must be callable.")
+        with self._rotation_callback_lock:
+            self._rotation_callbacks.append(weakref.ref(on_rotated))
+
+    def _notify_rotated(self, version: int) -> None:
+        # Runs every live callback, quietly, dropping those whose owner has been collected.
+        with self._rotation_callback_lock:
+            live = [callback for reference in self._rotation_callbacks if (callback := reference()) is not None]
+            self._rotation_callbacks = [reference for reference in self._rotation_callbacks if reference() is not None]
+        for callback in live:
+            _quietly(callback, version)
 
     def get(self, version: int) -> abstractions.DataEncryptionKey:
         """:raises KeyNotFoundError: never added, or a superseded ephemeral key since retired"""

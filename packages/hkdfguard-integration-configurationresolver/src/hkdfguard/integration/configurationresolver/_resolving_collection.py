@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from enum import Enum, auto
 from typing import Final, Self
 
-from hkdfguard.abstractions import ArrayUtility, KeyRing, ProtectedCacheBase, ProtectedReadOnlyCache, WritableBuffer
+from hkdfguard.abstractions import ArrayUtility, KeyRing, KeyTrackingValue, ProtectedCacheBase, ProtectedReadOnlyCache, WritableBuffer
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
 from hkdfguard.integration.configurationresolver._errors import DestinationTooSmallError
 from hkdfguard.integration.configurationresolver._protected_cache_value_provider import ProtectedCacheValueProvider
@@ -59,7 +59,9 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
     template's name, or :meth:`clear`; the next lookup resolves it again. A resolution already under
     way when either is called doesn't cache its result. Which source holds a value without items is
     remembered too, and forgotten the same way. Add every source and provider before the first
-    lookup.
+    lookup. A resolved value is encrypted under the ring's current key; when the ring retires that
+    key, the next lookup drops the value and resolves the template again, as after invalidate, so it
+    reads the current values of its items.
 
     A source that raises fails the lookup, as in ``ProtectedCacheCollection``, and the same advice
     holds: add local sources before remote ones. decrypt_async and find_max_decrypted_length_async
@@ -399,6 +401,13 @@ class _ResolvedStore(ProtectedCacheBase):
 
     def remove(self, key: str) -> bool:
         return self._remove_entry(key)
+
+    def _try_evict_retired(self, name: str, entry: KeyTrackingValue) -> bool:
+        # A resolved value under a retired key is resolved again: dropping it makes the lookup a miss
+        # here, and the collection then resolves the template. Removed only if it is still the entry
+        # seen, so a value resolved meanwhile is kept.
+        self._remove_entry_if(name, entry)
+        return True
 
     def clear(self) -> None:
         with self._lock:

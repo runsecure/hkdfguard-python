@@ -1132,3 +1132,75 @@ def test_a_version_outside_the_signed_32_bit_range_is_refused_everywhere(version
         KeyRingBuilder().with_key_file(version, "a.bin")
     with pytest.raises(ValueError, match="version must be between"):
         KeyRingBuilder().with_ephemeral_key(version)
+
+
+# --- Rotation callbacks (M3) --------------------------------------------------------------------
+
+
+def test_a_rotation_callback_runs_before_the_same_rotation_retires_the_superseded_key() -> None:
+    with KeyRing(DefaultFormatProvider()) as ring:
+        ring.add(1, TrackingKey())
+        ring._configure_ephemeral_key_retention(timedelta(0), [1])
+        seen: list[tuple[int, bool]] = []
+
+        def on_rotated(version: int) -> None:
+            # The version this rotation supersedes - with no retention, retired by this same rotation - is still there.
+            seen.append((version, ring.find(version - 1) is not None))
+
+        ring.add_rotation_callback(on_rotated)
+        assert ring._rotate_ephemeral_key(TrackingKey, None, never_stopping)
+
+        assert seen == [(2, True)]
+        assert ring.find(1) is None  # retired by the same rotation, after its callback ran
+
+
+def test_a_rotation_callback_runs_only_when_an_added_version_supersedes_the_current_one() -> None:
+    with KeyRing(DefaultFormatProvider()) as ring:
+        seen: list[int] = []
+        callback = seen.append
+        ring.add_rotation_callback(callback)
+
+        ring.add(5, TrackingKey())  # the first key: nothing superseded
+        ring.add(3, TrackingKey())  # below the current version
+        ring.add(7, TrackingKey())
+
+        assert seen == [7]
+
+
+def test_an_exception_from_a_rotation_callback_is_ignored_and_later_callbacks_still_run() -> None:
+    with KeyRing(DefaultFormatProvider()) as ring:
+        ring.add(1, TrackingKey())
+        seen: list[int] = []
+
+        def failing(_version: int) -> None:
+            raise RuntimeError("callback failed")
+
+        recording = seen.append
+        ring.add_rotation_callback(failing)
+        ring.add_rotation_callback(recording)
+
+        ring.add(2, TrackingKey())
+
+        assert ring.current_version == 2
+        assert seen == [2]
+
+
+def test_a_rotation_callback_is_held_weakly() -> None:
+    import gc
+
+    with KeyRing(DefaultFormatProvider()) as ring:
+        ring.add(1, TrackingKey())
+        seen: list[int] = []
+
+        def on_rotated(version: int) -> None:
+            seen.append(version)
+
+        ring.add_rotation_callback(on_rotated)
+        del on_rotated
+        gc.collect()
+        ring.add(2, TrackingKey())
+
+        assert seen == []
+        assert ring._rotation_callbacks == []
+        with pytest.raises(TypeError):
+            ring.add_rotation_callback(None)  # type: ignore[arg-type]

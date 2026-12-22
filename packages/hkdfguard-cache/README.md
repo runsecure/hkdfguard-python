@@ -44,7 +44,8 @@ thread. A changed file is picked up by a new instance.
 `hkdfguard-cache-*` distributions). Nothing is fetched up front: the first `decrypt` or
 `find_max_decrypted_length` for a name reads that one secret, encrypts it under the ring's current
 key bound to its name, and caches only the ciphertext; later lookups never call the store, and a
-cached value is never replaced. A secret that doesn't exist, or is empty, returns 0 and is looked up
+cached value is never replaced - except once the ring retires the key it was encrypted under: then
+the next lookup drops every value cached under a retired key and fetches the secret again. A secret that doesn't exist, or is empty, returns 0 and is looked up
 again next time; any other failure raises the client's exception. A name the store can't hold, such
 as the configuration path `ConnectionStrings:Admin`, returns 0 without a call, so a cache can go last
 in a `ProtectedCacheCollection` behind other sources.
@@ -102,6 +103,22 @@ class MySecretStoreCache(RemoteSecretCache):
 
 Override `_fetch_async` too if the client is asyncio-based; without it, `decrypt_async` runs `_fetch`
 in a worker thread.
+
+## Key rotation and retirement
+
+Every value is encrypted under the ring's current key and records that key's version, so a cache
+follows rotation while values stored earlier still decrypt. Once the ring retires a superseded
+ephemeral key, nothing encrypted under it can be decrypted again, so each cache makes sure it never
+needs to:
+
+- `ProtectedCache` re-encrypts every value under the new key as soon as the ring rotates, while the
+  old key still decrypts (`KeyRing.add_rotation_callback`). A value that can't be re-encrypted is
+  logged as an error (`HkdfGuardEventId.OPERATION_FAILED`, span `hkdfguard.cache.re_encrypt`),
+  keeps its old key, and raises `KeyNotFoundError` once that key retires.
+- A `RemoteSecretCache` fetches the secret again (see above), and `FilePerSecretCache` keeps each
+  value exactly as its file holds it, under a key file that never retires.
+- Any other `ProtectedCacheBase` subclass keeps the entry and raises `KeyNotFoundError`, unless it
+  overrides `_try_evict_retired` to drop it and get the value again through `_try_populate`.
 
 Requires Python 3.12 or later. See the
 [repository README](https://github.com/runsecure/hkdfguard-python#readme) for the full package list,

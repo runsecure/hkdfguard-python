@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Buffer, Mapping
+from collections.abc import Buffer, Callable, Mapping
 from dataclasses import dataclass
 from types import TracebackType
 from typing import NamedTuple, Self
@@ -202,6 +202,16 @@ class KeyRing(ABC):
     @abstractmethod
     def find(self, version: int) -> DataEncryptionKey | None:
         """The key registered for ``version``, or ``None``."""
+
+    def add_rotation_callback(self, on_rotated: Callable[[int], None]) -> None:  # noqa: B027 - a no-op default, not an abstract member
+        """Has the ring call ``on_rotated``, with the new current version, each time a version it
+        adds becomes current (a scheduled or early rotation, or an add above the current version),
+        before any version that one superseded can be retired. A cache uses it to re-encrypt what it
+        holds under the new key while the old key still decrypts. The ring holds the callback weakly
+        (:class:`weakref.ref`), so it never keeps its owner alive: keep a reference to the callable
+        for as long as it should run - a bound method made on the spot would be collected at once.
+        It runs on the thread that added the version, and an exception from it is ignored. The
+        default does nothing, for a ring that never retires a key."""
 
 
 class EncryptedFormatProvider(ABC):

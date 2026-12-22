@@ -14,6 +14,8 @@ class SpanNames:
         DECRYPT: Final = "hkdfguard.cache.decrypt"
         POPULATE: Final = "hkdfguard.cache.populate"
         """A cache over a remote secret store fetching one secret on a miss."""
+        RE_ENCRYPT: Final = "hkdfguard.cache.re_encrypt"
+        """A ProtectedCache re-encrypting its values under the ring's new key after a rotation."""
 
     class DataProtection:
         PROTECTOR_ENCRYPT: Final = "hkdfguard.data_protection.protector.encrypt"

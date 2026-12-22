@@ -127,7 +127,10 @@ When the current ephemeral key reaches its limit, the encrypt that hit it raises
 `EncryptionLimitReachedError` (a `CryptographicError`), and the ring starts one early rotation on a
 worker thread - at most once a minute, and also when scheduled rotation is off - so later encrypts
 use a fresh key (`HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_STARTED`, event 14). Values under the
-superseded key still decrypt until its retention ends.
+superseded key still decrypt until its retention ends. The caches never lose a value to that:
+`ProtectedCache` re-encrypts its values under the new key when the ring rotates, and a remote
+secret cache or `ResolvingProtectedCacheCollection` fetches or resolves a value again once its key
+has retired.
 
 ## Configuration
 
