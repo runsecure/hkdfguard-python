@@ -7,19 +7,18 @@ import logging
 import threading
 import time
 from collections.abc import Buffer, Callable, Collection
-from dataclasses import dataclass
 from datetime import timedelta
 from types import TracebackType
 from typing import Final, Self
 
 from hkdfguard import abstractions
 from hkdfguard.abstractions import (
+    AeadAlgorithm,
     ArrayUtility,
     CryptoProvider,
     EncryptedFormatProvider,
     EncryptionLimitReachedError,
     KeyNotFoundError,
-    KeyTrackingValue,
     KeyVersions,
     ObjectClosedError,
     ProtectedCacheBase,
@@ -29,102 +28,89 @@ from hkdfguard.abstractions import (
 )
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardLog, HkdfGuardTelemetry, SpanNames, record_exception
 
-
-@dataclass(frozen=True)
-class EncryptionDeadline:
-    """A wall-clock point after which a key stops encrypting, and an earlier one from which that is
-    announced. Decryption is never limited. :meth:`KeyRingBuilder.build` gives every key-file key one,
-    from the file's age, so a key file that is never rotated stops encrypting rather than encrypting
-    without bound: the per-process encryption budget can't see earlier runs of the process."""
-
-    warn_at: float
-    """Seconds since the epoch (as :func:`time.time`) from which :attr:`on_warning` is called, once."""
-    refuse_at: float
-    """Seconds since the epoch from which encrypt raises :class:`EncryptionLimitReachedError`."""
-    reason: str
-    """The :class:`EncryptionLimitReachedError` message."""
-    on_warning: Callable[[], object] | None = None
-    """Called once, the first time the deadline is checked at or after :attr:`warn_at` but before :attr:`refuse_at`."""
-    on_expired: Callable[[], object] | None = None
-    """Called once, the first time the deadline is checked at or after :attr:`refuse_at`."""
+_ALGORITHM_NAMES: Final = {AeadAlgorithm.AES_256_GCM: "Aes256Gcm", AeadAlgorithm.CHACHA20_POLY1305: "ChaCha20Poly1305"}
+"""The ``hkdfguard.algorithm`` attribute's values: .NET's AeadAlgorithm names, as every port writes them."""
 
 
 class DataEncryptionKey(abstractions.DataEncryptionKey):
     """A :class:`~hkdfguard.abstractions.DataEncryptionKey` backed by a :class:`CryptoProvider`, which
-    owns the key material - how it is revealed and refreshed - and performs the AEAD. This sizes the
-    output via the provider and records telemetry. Owns its provider: close closes it."""
+    holds the key material and performs the AEAD in the value form. This sizes the value buffer via
+    the provider, trims the result to exactly what was written, and records telemetry. Owns its
+    provider: close closes it.
 
-    def __init__(self, provider: CryptoProvider, deadline: EncryptionDeadline | None = None) -> None:
-        """:param provider: performs the AEAD with the key it owns; owned by this key from here on, and closed by :meth:`close`
-        :param deadline: when this key stops encrypting; it encrypts without a time limit when ``None``
-        """
+    It sets no limits of its own. A provider refuses to encrypt once its key has reached its
+    encryption budget or, for a key file or native ephemeral key, the native policy's
+    ``encrypt_max_age_seconds``: encrypt then raises :class:`EncryptionLimitReachedError`, and
+    decrypt keeps working. A ring holding this key as an ephemeral version is told, so it can rotate
+    early (see :class:`KeyRing`); the call still raises."""
+
+    def __init__(self, provider: CryptoProvider) -> None:
+        """:param provider: holds the key material and performs the AEAD; owned by this key from
+            here on, and closed by :meth:`close`"""
         if provider is None:
             raise TypeError("provider must not be None.")
         self._provider = provider
-        self.deadline: Final = deadline
-        """When this key stops encrypting; ``None`` for no time limit."""
+        self._algorithm = provider.algorithm
+        self._algorithm_name = _ALGORITHM_NAMES.get(self._algorithm, str(self._algorithm))
+        self._encryption_limit_reached: Callable[[EncryptionLimitReachedError], object] | None = None
+        """Told when encrypt fails with EncryptionLimitReachedError. Set by the key ring on its
+        ephemeral keys only, so key files never rotate early. Run quietly: whatever it raises, the
+        caller sees the original exception."""
         self._closed = False
-        self._warned = False
-        self._expired = False
         self._lock = threading.Lock()
+
+    @property
+    def algorithm(self) -> AeadAlgorithm:
+        return self._algorithm
 
     def encrypt(self, plaintext: WritableBuffer, *, aad: Buffer = b"") -> bytes:
         """Encrypts ``plaintext`` (zeroed before this returns or raises), bound to ``aad``.
 
-        :raises EncryptionLimitReachedError: the key has passed its deadline; it must be rotated, and decryption still works
+        :returns: the value, sized exactly
+        :raises EncryptionLimitReachedError: the key can no longer encrypt; it must be rotated, and
+            decryption still works
         """
+        try:
+            buffer = bytearray(self._provider.get_value_buffer_length(len(memoryview(plaintext))))
+        except BaseException:
+            ArrayUtility.zero_memory(plaintext)
+            raise
+        written = self.encrypt_into(plaintext, buffer, aad=aad)
+        # A provider that needs working room past the value (the native NUL) over-allocates by it.
+        return bytes(buffer) if written == len(buffer) else bytes(memoryview(buffer)[:written])
+
+    def encrypt_into(self, plaintext: WritableBuffer, value: WritableBuffer, *, aad: Buffer = b"") -> int:
+        """:raises EncryptionLimitReachedError: the key can no longer encrypt"""
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
-        with telemetry.start_span(SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT) as span:
-            length = len(memoryview(plaintext))
-            if telemetry.sensitive_logging_enabled:
-                telemetry.log_sensitive_operation(span, SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT,
-                                                  {AttributeNames.PLAINTEXT_LENGTH: length, AttributeNames.AAD_LENGTH: len(memoryview(aad))})
-            deadline = self.deadline
-            if deadline is not None and self.check_deadline():
-                ArrayUtility.zero_memory(plaintext)  # the provider never sees it, so honor the contract here
-                raise EncryptionLimitReachedError(deadline.reason)
+        try:
+            with telemetry.start_span(SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT) as span:
+                span.set_attribute(AttributeNames.ALGORITHM, self._algorithm_name)
+                if telemetry.sensitive_logging_enabled:
+                    telemetry.log_sensitive_operation(span, SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT,
+                                                      {AttributeNames.PLAINTEXT_LENGTH: len(memoryview(plaintext)),
+                                                       AttributeNames.AAD_LENGTH: len(memoryview(aad))})
+                return self._provider.encrypt(plaintext, aad, value)
+        except BaseException as error:
+            # The provider zeroes plaintext on every path it reaches; this covers a telemetry
+            # listener that raised before it was called.
+            ArrayUtility.zero_memory(plaintext)
+            if isinstance(error, EncryptionLimitReachedError) and self._encryption_limit_reached is not None:
+                _quietly(self._encryption_limit_reached, error)
+            raise
 
-            buffer = bytearray(self._provider.get_encrypted_allocation_length(length))
-            written = self._provider.encrypt(plaintext, buffer, aad=aad)
-            return bytes(memoryview(buffer)[:written])
+    def get_value_buffer_length(self, plaintext_length: int) -> int:
+        return self._provider.get_value_buffer_length(plaintext_length)
 
-    def check_deadline(self, now: float | None = None) -> bool:
-        """Checks the deadline against the clock (``now``, seconds since the epoch; :func:`time.time`
-        when ``None``), announcing a warning or expiry the first time each is reached; returns whether
-        this key has stopped encrypting. Each callback is called at most once, even under concurrent
-        encrypts, and one that raises is ignored, so a faulty logger never decides whether a value is
-        encrypted. Also called by :meth:`KeyRingBuilder.build`, so a current key file nearing or past
-        its age is reported at startup."""
-        deadline = self.deadline
-        if deadline is None:
-            return False
-        if now is None:
-            now = time.time()
-        if now >= deadline.refuse_at:
-            with self._lock:
-                announce = not self._expired
-                # Marking it warned too means a warning skipped over is never announced later.
-                self._expired = self._warned = True
-            if announce and deadline.on_expired is not None:
-                _quietly(deadline.on_expired)
-            return True
-        if now >= deadline.warn_at:
-            with self._lock:
-                announce = not self._warned
-                self._warned = True
-            if announce and deadline.on_warning is not None:
-                _quietly(deadline.on_warning)
-        return False
-
-    def decrypt(self, ciphertext: Buffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
-        """Decrypts ``ciphertext`` encrypted with the same ``aad`` into ``result``. Never limited by the deadline."""
+    def decrypt(self, value: Buffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
+        """Decrypts ``value`` encrypted with the same ``aad`` into ``result``. Never limited."""
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
         with telemetry.start_span(SpanNames.DataProtection.KEY_WRAPPED_KEY_DECRYPT) as span:
+            span.set_attribute(AttributeNames.ALGORITHM, self._algorithm_name)
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.DataProtection.KEY_WRAPPED_KEY_DECRYPT,
-                                                  {AttributeNames.CIPHERTEXT_LENGTH: len(memoryview(ciphertext)),
+                                                  {AttributeNames.VALUE_LENGTH: len(memoryview(value)),
                                                    AttributeNames.AAD_LENGTH: len(memoryview(aad))})
-            return self._provider.decrypt(ciphertext, result, aad=aad)
+            return self._provider.decrypt(value, aad, result)
 
     def close(self) -> None:
         """Closes the provider. Safe to call more than once."""
@@ -188,7 +174,7 @@ class _DataProtector(abstractions.DataProtector):
                 encrypted = key.encrypt(plaintext_bytes, aad=self._aad)
             finally:
                 ArrayUtility.zero_memory(plaintext_bytes)
-            return self._format_provider.format(KeyTrackingValue(version, encrypted))
+            return self._format_provider.format(version, encrypted)
 
     def decrypt(self, encrypted: str, result: WritableBuffer) -> int:
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
@@ -209,7 +195,7 @@ class KeyRing(abstractions.KeyRing):
     happen at startup and rotation. Whichever version is highest is current, the moment it is added.
 
     The ring owns every key added to it: close closes each one that has a ``close`` method (e.g.
-    :class:`DataEncryptionKey`, which stops its provider's refresh and zeroes its key).
+    :class:`DataEncryptionKey`, which closes its provider, zeroing a managed key).
 
     A ring built with ephemeral keys also rotates on a schedule (see
     :meth:`KeyRingBuilder.with_ephemeral_key_rotation`): every interval it adds a fresh ephemeral key
@@ -217,7 +203,22 @@ class KeyRing(abstractions.KeyRing):
     the first rotation would supersede). A superseded ephemeral key stays registered for
     :attr:`ephemeral_key_retention`, then the next rotation closes and removes it. Keys read from key
     files are never retired. close stops the rotation before closing any key.
+
+    A ring with ephemeral keys also rotates early: when an encrypt under its current version fails
+    because that ephemeral key can no longer encrypt (:class:`EncryptionLimitReachedError` - its
+    budget, or the native policy's ``encrypt_max_age_seconds``), the ring starts one rotation on a
+    worker thread, exactly as the timer would. The failing call still raises; reports are merged, and
+    early rotations start at most once per :attr:`EARLY_ROTATION_MINIMUM_GAP`. This happens with
+    scheduled rotation turned off too, and the timer's cadence is not reset. Key files never rotate
+    early. A new key has the algorithm of the version it replaces.
     """
+
+    EARLY_ROTATION_MINIMUM_GAP: Final = timedelta(minutes=1)
+    """The shortest time between the starts of two early rotations: a burst of refused encrypts starts
+    one rotation, and a key that keeps failing doesn't load the KEK."""
+
+    SCHEDULE_TRIGGER: Final = "schedule"
+    LIMIT_TRIGGER: Final = "limit"
 
     def __init__(self, format_provider: EncryptedFormatProvider) -> None:
         if format_provider is None:
@@ -236,6 +237,17 @@ class KeyRing(abstractions.KeyRing):
         """How long a superseded ephemeral key is kept; ``None`` when this ring doesn't rotate."""
         self._ephemeral_versions: set[int] = set()
         self._superseded_at: dict[int, int] = {}  # version -> time.monotonic_ns() first seen superseded
+        # Ephemeral key creation, shared by the timer and early rotation; None on a ring without
+        # ephemeral keys, which therefore never rotates.
+        self._create_ephemeral_key: Callable[[AeadAlgorithm], abstractions.DataEncryptionKey] | None = None
+        self._rotation_logger: logging.Logger | None = None
+        # One rotation at a time, whatever started it: the retention state above is the rotation's alone.
+        self._rotation_gate = threading.Lock()
+        # Early rotation: at most one in flight, at most one start per gap, none once close has begun.
+        self._early_lock = threading.Lock()
+        self._early_thread: threading.Thread | None = None
+        self._last_early_start: float | None = None
+        self._early_rotation_minimum_gap = self.EARLY_ROTATION_MINIMUM_GAP.total_seconds()  # tests shorten it
 
     # --- Keys -----------------------------------------------------------------------------------
 
@@ -310,23 +322,48 @@ class KeyRing(abstractions.KeyRing):
     # --- Ephemeral key rotation -----------------------------------------------------------------
 
     def _configure_ephemeral_key_retention(self, retention: timedelta, versions: Collection[int]) -> None:
+        """Enables retirement: ``versions`` are eligible for it (as is every version a rotation adds),
+        and ``retention`` is how long a superseded one is kept. Called once, by the builder."""
         self.ephemeral_key_retention = retention
         self._ephemeral_versions.update(versions)
 
-    def _start_ephemeral_key_rotation(self, interval: timedelta, create_key: Callable[[], abstractions.DataEncryptionKey],
-                                      logger: logging.Logger) -> None:
+    def _configure_ephemeral_key_creation(self, create_key: Callable[[AeadAlgorithm], abstractions.DataEncryptionKey],
+                                          logger: logging.Logger | None) -> None:
+        """Enables rotation, scheduled or early: ``create_key`` makes each new ephemeral key, given the
+        algorithm of the version it replaces. Called once, by the builder, before any key is tracked."""
+        self._create_ephemeral_key = create_key
+        self._rotation_logger = logger
+
+    def _track_ephemeral_key(self, version: int, key: abstractions.DataEncryptionKey) -> None:
+        """Marks ``key``, registered at ``version``, as ephemeral: if an encrypt under it is refused
+        while it is current, the ring rotates early. A key that isn't a :class:`DataEncryptionKey`
+        can't report, and is left alone."""
+        if isinstance(key, DataEncryptionKey):
+            key._encryption_limit_reached = lambda reason: self._report_encryption_limit_reached(version, reason)
+
+    def _start_ephemeral_key_rotation(self, interval: timedelta, create_key: Callable[[], abstractions.DataEncryptionKey] | None = None,
+                                      logger: logging.Logger | None = None) -> None:
+        """Starts the scheduled rotation, every ``interval``. Called once, by the builder, after
+        :meth:`_configure_ephemeral_key_creation`; a test may pass a ``create_key`` that ignores the
+        algorithm instead."""
+        if create_key is not None:
+            make = create_key
+            self._configure_ephemeral_key_creation(lambda _algorithm: make(), logger)
+        if self._create_ephemeral_key is None:
+            raise RuntimeError("Ephemeral key creation must be configured before rotation starts.")
         self.ephemeral_key_rotation_interval = interval
-        self._rotation_thread = threading.Thread(target=self._run_rotation, args=(interval.total_seconds(), create_key, logger),
+        self._rotation_thread = threading.Thread(target=self._run_rotation, args=(interval.total_seconds(), self._create_ephemeral_key,
+                                                                                  self._rotation_logger),
                                                  name="hkdfguard-key-ring-rotation", daemon=True)
         self._rotation_thread.start()
 
-    def _run_rotation(self, interval: float, create_key: Callable[[], abstractions.DataEncryptionKey], logger: logging.Logger) -> None:
+    def _run_rotation(self, interval: float, create_key: Callable[..., abstractions.DataEncryptionKey], logger: logging.Logger | None) -> None:
         next_tick = time.monotonic() + interval
         try:
             while not self._stop.wait(max(0.0, next_tick - time.monotonic())):
                 next_tick = max(next_tick + interval, time.monotonic())
                 try:
-                    self._rotate_ephemeral_key(create_key, logger, self._stop.is_set)
+                    self._rotate(create_key, logger, self.SCHEDULE_TRIGGER, None, self._stop.is_set)
                 except Exception as error:
                     if self._stop.is_set():
                         return
@@ -342,27 +379,73 @@ class KeyRing(abstractions.KeyRing):
                          "The current ephemeral key stays in use and superseded keys are no longer retired.", error)
             raise
 
+    def _report_encryption_limit_reached(self, version: int, reason: EncryptionLimitReachedError) -> None:
+        """The current ephemeral key at ``version`` refused an encrypt. Starts one early rotation on a
+        worker thread, unless one is running, one started less than the minimum gap ago, the version
+        is no longer current, or the ring is closing. Never blocks the caller and never raises."""
+        create_key = self._create_ephemeral_key
+        if create_key is None or self._current != version:
+            return
+        with self._early_lock:
+            if self._stop.is_set() or (self._early_thread is not None and self._early_thread.is_alive()):
+                return
+            now = time.monotonic()
+            if self._last_early_start is not None and now - self._last_early_start < self._early_rotation_minimum_gap:
+                return
+            self._last_early_start = now
+            self._early_thread = threading.Thread(target=self._run_early_rotation, args=(create_key, version, reason),
+                                                  name="hkdfguard-key-ring-early-rotation", daemon=True)
+            self._early_thread.start()
+
+    def _run_early_rotation(self, create_key: Callable[[AeadAlgorithm], abstractions.DataEncryptionKey], version: int,
+                            reason: EncryptionLimitReachedError) -> None:
+        # close stopped it, or it failed and was logged already: nothing waits on this thread.
+        with contextlib.suppress(Exception):
+            self._rotate(create_key, self._rotation_logger, self.LIMIT_TRIGGER, (version, reason), self._stop.is_set)
+
     def _rotate_ephemeral_key(self, create_key: Callable[[], abstractions.DataEncryptionKey], logger: logging.Logger | None,
                               stopping: Callable[[], bool]) -> bool:
-        """One rotation: create a key, add it at the current version + 1, then retire every ephemeral
-        key whose retention has run out. A failure is recorded and logged and the current key stays in
-        use; during shutdown it is re-raised instead. A key created but not added is always closed.
+        """One scheduled rotation, with a creator that ignores the algorithm (tests drive rotation
+        through this)."""
+        return self._rotate(lambda _algorithm: create_key(), logger, self.SCHEDULE_TRIGGER, None, stopping)
+
+    def _rotate(self, create_key: Callable[[AeadAlgorithm], abstractions.DataEncryptionKey], logger: logging.Logger | None, trigger: str,
+                early: tuple[int, EncryptionLimitReachedError] | None, stopping: Callable[[], bool]) -> bool:
+        """Rotations run one at a time. An early one does nothing once its version is no longer
+        current: a rotation that finished while it waited has already replaced it."""
+        with self._rotation_gate:
+            if early is not None and early[0] != self._current:
+                return False
+            return self._rotate_under_gate(create_key, logger, trigger, early, stopping)
+
+    def _rotate_under_gate(self, create_key: Callable[[AeadAlgorithm], abstractions.DataEncryptionKey], logger: logging.Logger | None,
+                           trigger: str, early: tuple[int, EncryptionLimitReachedError] | None, stopping: Callable[[], bool]) -> bool:
+        """One rotation: create a key, with the algorithm of the current version, add it at the
+        current version + 1, then retire every ephemeral key whose retention has run out. A failure is
+        recorded and logged and the current key stays in use; during shutdown it is re-raised
+        instead. A key created but not added is always closed.
 
         :returns: True if a new key became current
         """
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
         with telemetry.tracer.start_as_current_span(SpanNames.DataProtection.KEY_RING_ROTATE_EPHEMERAL, record_exception=False,
                                                     set_status_on_exception=False) as span:
+            _quietly(span.set_attribute, AttributeNames.TRIGGER, trigger)
             current = self.current_version
+            if early is not None:
+                _quietly(HkdfGuardLog.ephemeral_key_rotation_started, logger, current, str(early[1]))
             if current == KeyVersions.MAX_VALUE:
                 exhausted = RuntimeError(f"Version {current} is current, so there is no higher version to rotate to; the current key stays in use.")
                 _quietly(span.record_exception, exhausted)
                 _quietly(HkdfGuardLog.ephemeral_key_rotation_failed, logger, current, exhausted)
                 return False
 
+            # The algorithm belongs to the key: a rotation keeps the one its version had.
+            current_key = self.find(current)
+            algorithm = current_key.algorithm if current_key is not None else AeadAlgorithm.AES_256_GCM
             key: abstractions.DataEncryptionKey | None = None
             try:
-                key = create_key()
+                key = create_key(algorithm)
                 self.add(current + 1, key)
             except Exception as error:
                 # Not added, so not owned by the ring: release its revealed key here.
@@ -375,6 +458,7 @@ class KeyRing(abstractions.KeyRing):
 
             # Added: the ring owns the key and it is current, so nothing from here on may close it.
             self._ephemeral_versions.add(current + 1)
+            self._track_ephemeral_key(current + 1, key)
             _quietly(span.set_attribute, AttributeNames.KEY_VERSION, current + 1)
             _quietly(HkdfGuardLog.ephemeral_key_rotated, logger, current + 1)
 
@@ -417,14 +501,15 @@ class KeyRing(abstractions.KeyRing):
     # --- Lifetime -------------------------------------------------------------------------------
 
     def close(self) -> None:
-        """Stops rotation, then closes every key that has a ``close`` method. Safe to call more than
-        once. A rotation still waiting on its key wrapper is not waited for: when it finishes it finds
-        the ring closed and closes its own key."""
+        """Stops rotation, scheduled and early, then closes every key that has a ``close`` method. Safe
+        to call more than once. A rotation still waiting on its KEK is not waited for: when it
+        finishes it finds the ring closed and closes its own key."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            self._stop.set()
+            with self._early_lock:
+                self._stop.set()
             keys = list(self._keys.values())
         for key in keys:
             _close_quietly(key)

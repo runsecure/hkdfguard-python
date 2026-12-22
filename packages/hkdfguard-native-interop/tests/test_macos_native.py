@@ -1,6 +1,6 @@
 """The macOS loader's system-call layer against the real filesystem and Security framework, and the
 installed library and provisioning tool where there are some. Ported from hkdfguard-go's TestDarwin_*;
-the loader's decisions on simulated filesystems are in test_keywrapping.py and run everywhere.
+the loader's decisions on simulated filesystems are in test_macos_loader.py and run everywhere.
 
 Every test is skipped off macOS; those that need the installed library (system-wide under
 /Library/Application Support/HkdfGuard/v1, or per user under ~/.hkdfguard/v1) or its provisioning tool
@@ -14,15 +14,14 @@ import sys
 from pathlib import Path
 
 import pytest
-from hkdfguard.abstractions import WrappedKeyLimits
-from hkdfguard.keywrapping.v1 import NativeHkdfKeyWrapperV1, NativeLibraryNotFoundError
-from hkdfguard.keywrapping.v1._interop import _macos
-from hkdfguard.keywrapping.v1._interop._macos import MacOsNativeLibraryLoader, PathChoice
-from hkdfguard.keywrapping.v1._interop._unix import UnixFileStatus, probe
+from hkdfguard.native.interop import NativeLibraryNotFoundError, NativeStatus, _macos
+from hkdfguard.native.interop._macos import MacOsNativeLibraryLoader, PathChoice
+from hkdfguard.native.interop._unix import UnixFileStatus, probe
 from hkdfguard_test_support import (
     DEFAULT_TEST_SERVICE,
     MACOS_PROVISIONING_TOOL,
     SERVICE_VARIABLE,
+    generate_and_wrap,
     macos_kek_status,
     macos_provisioning_tool,
     macos_test_environment,
@@ -53,7 +52,7 @@ def installed_library() -> PathChoice | None:
 def test_the_installed_library_passes_every_check() -> None:
     choice = installed_library()
     if choice is None:
-        pytest.skip("The macOS native KMS library is not installed.")
+        pytest.skip("The macOS native library is not installed.")
 
     owners = [0] if choice.is_system else [0, os.geteuid()]  # type: ignore[attr-defined,unused-ignore]
     Loader.verify_location(choice.path, UnixFileStatus.of, owners)
@@ -122,7 +121,7 @@ def test_the_default_test_service_is_found_only_when_provisioned() -> None:
 
 
 def test_without_the_variable_the_shared_service_is_the_default_test_service_when_provisioned() -> None:
-    # What the service fixtures in test_keywrapping.py and test_dataencryptionkey.py resolve to here.
+    # What every package's native-service fixtures resolve to here.
     if os.environ.get(SERVICE_VARIABLE):
         pytest.skip(f"{SERVICE_VARIABLE} is set, so it is the service.")
 
@@ -134,7 +133,4 @@ def test_the_resolved_service_answers_its_first_native_call_before_the_deadline(
     # with a deadline and fails, saying so, instead of hanging the run.
     service = native_test_service()
 
-    wrapper = NativeHkdfKeyWrapperV1(service)
-    wrapped = bytearray(WrappedKeyLimits.MAX_BYTES)
-    length = wrapper.generate_and_wrap(wrapped)
-    assert wrapper.unwrap(wrapped[:length], bytearray(32)) == 32
+    assert generate_and_wrap(service) == NativeStatus.OK

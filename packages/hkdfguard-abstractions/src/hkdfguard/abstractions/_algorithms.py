@@ -1,4 +1,4 @@
-"""The AEAD algorithms a data encryption key can be used with."""
+"""The AEAD algorithms a data encryption key can be used with, and where ephemeral keys live."""
 
 from __future__ import annotations
 
@@ -20,3 +20,15 @@ class AeadAlgorithm(IntEnum):
     CHACHA20_POLY1305 = 2
     """ChaCha20-Poly1305, keyed by ``K_chacha``: a subkey the native library derives from the DEK
     (SP 800-108 HMAC-SHA256 counter mode, label ``hkdfguard-aead-v1``, context ``0x02``)."""
+
+
+class EphemeralKeyStorage(IntEnum):
+    """Where a key ring's ephemeral keys keep their DEKs."""
+
+    MANAGED = 0
+    """A random DEK in this process's memory, with no KEK: protected only by the process's memory.
+    The default, and the only kind where no native library is installed."""
+
+    NATIVE = 1
+    """A DEK the native library generates, wraps under the service's KEK and keeps in its protected
+    memory; the ring holds only the wrapped payload. Needs a native library that holds wrapped keys."""

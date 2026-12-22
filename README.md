@@ -1,14 +1,14 @@
 # hkdfguard-python
 
-HkdfGuard Key Wrapping and Secrets Protection library for Python - the Python port of
+HkdfGuard Secrets Protection library for Python - the Python port of
 [hkdfguard-dotnet](https://github.com/runsecure/hkdfguard-dotnet), alongside
 [hkdfguard-java](https://github.com/runsecure/hkdfguard-java). Values encrypted by any of the three
-decrypt with the others: the wire format, AAD rules, AES-GCM layout, span/metric names and log
-event ids are identical.
+decrypt with the others: the wire format, AAD rules, value form (AES-256-GCM or ChaCha20-Poly1305),
+span/metric names and log event ids are identical.
 
 Requires **Python 3.12** or later. Cryptography is [`cryptography`](https://cryptography.io);
-telemetry is the OpenTelemetry API; logging is the standard `logging` module; native KMS calls, and
-the Windows key-file checks, use `ctypes`; the secret stores are reached through `botocore` (AWS
+telemetry is the OpenTelemetry API; logging is the standard `logging` module; native library calls,
+and the Windows file checks, use `ctypes`; the secret stores are reached through `botocore` (AWS
 Secrets Manager), `azure-keyvault-secrets` (Azure Key Vault), `google-cloud-secret-manager` (Google
 Cloud Secret Manager) and the standard library's `http.client` (HashiCorp Vault).
 
@@ -24,10 +24,10 @@ Each component distribution installs one subpackage of the `hkdfguard` namespace
 | Distribution                          | Import                                  | .NET assembly                        | Contents |
 |---------------------------------------|-----------------------------------------|--------------------------------------|----------|
 | `hkdfguard-diagnostics`               | `hkdfguard.diagnostics`                 | HkdfGuard.Diagnostics                | `HkdfGuardTelemetry`, `CacheMetrics`, span/attribute/event/metric names, `HkdfGuardLog` |
-| `hkdfguard-abstractions`              | `hkdfguard.abstractions`                | HkdfGuard.Abstractions               | `CryptoProvider`, `KeyWrapper`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `BinaryDestination`/`AsyncBinaryDestination`, the process stdin a pipeline writes to; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose`, the exception types; `JsonReader`, the strict JSON reader secrets are parsed with |
-| `hkdfguard-cryptoprovider-managed`  | `hkdfguard.cryptoprovider.managed`    | HkdfGuard.CryptoProvider.Managed   | `AesGcmCryptoProvider`, `AesGcmCryptoProviderFactory`, `AesGcmPipelineDataProtector` |
-| `hkdfguard-keywrapping-v1`            | `hkdfguard.keywrapping.v1`              | HkdfGuard.KeyWrapping.V1             | `NativeHkdfKeyWrapperV1` over the native KMS library |
-| `hkdfguard-securefile`                | `hkdfguard.securefile`                  | HkdfGuard.SecureFile                 | `TrustedKeyFile`, `KeyFileTrust`: the native library's key-file location and content checks, in Python; `TrustedFile`, `FileTooLargeError`: the same location checks for any file of a bounded size |
+| `hkdfguard-abstractions`              | `hkdfguard.abstractions`                | HkdfGuard.Abstractions               | `CryptoProvider`, `CryptoProviderFactory`, `AeadAlgorithm`, `EphemeralKeyStorage`, `AeadValue`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `BinaryDestination`/`AsyncBinaryDestination`, the process stdin a pipeline writes to; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose`, the exception types; `JsonReader`, the strict JSON reader secrets are parsed with |
+| `hkdfguard-cryptoprovider-managed`  | `hkdfguard.cryptoprovider.managed`    | HkdfGuard.CryptoProvider.Managed   | `InMemoryCryptoProvider`, `ManagedCryptoProviderFactory` (managed ephemeral keys, AES-256-GCM or ChaCha20-Poly1305), `AesGcmPipelineDataProtector` |
+| `hkdfguard-native-interop`            | `hkdfguard.native.interop`              | HkdfGuard.Native.Interop             | The verified loaders of the native library, `NativeStatus` and `describe_status`, `NativeProcessHardening` |
+| `hkdfguard-securefile`                | `hkdfguard.securefile`                  | HkdfGuard.SecureFile                 | `TrustedFile`, `KeyFileTrust`, `FileTooLargeError`: the native library's file location checks, in Python, for secrets files, certificates and any other file of a bounded size |
 | `hkdfguard-integration-hashicorpvault` | `hkdfguard.integration.hashicorpvault` | HkdfGuard.Integration.HashiCorpVault | The Vault client library, and what every Vault integration shares: `VaultTlsOptions` (PEM or PKCS#12 trust and client keys, store passwords protected by the key ring), the token sources, the address, path and token checks, the retries, and `VaultRequestError` |
 | `hkdfguard-dataencryptionkey`         | `hkdfguard.dataencryptionkey`           | HkdfGuard.DataEncryptionKey          | `KeyRing`, `KeyRingBuilder`, `DataEncryptionKey`, `DefaultFormatProvider` |
 | `hkdfguard-cache`                     | `hkdfguard.cache`                       | HkdfGuard.Cache                      | `ProtectedCache`, `ProtectedCacheCollection`; `FilePerSecretCache` over a trusted folder of one already encrypted file per secret; `RemoteSecretCache`, `SecretValueSink`, `SecretJsonBody` (and the `SecretValueReceiver` it hands values to) for caches - and pipeline writers - over a secret store |
@@ -46,7 +46,7 @@ Each component distribution installs one subpackage of the `hkdfguard` namespace
 | `hkdfguard-integration-configurationresolver` | `hkdfguard.integration.configurationresolver` | HkdfGuard.Integration.ConfigurationResolver | `ProtectedCacheValueProvider` and `ResolvingProtectedCacheCollection`, which resolve `${name}` templates from the caches; and the parts of ConfigurationResolver they use: `DefaultToken`, `ConfigurationItemReader`, `ConfigurationItemResolver`, `ConfigurationResolverBuilder`, `ValueProviderBase`, `CompositeValueProvider`, `ConfigurationKeyError` |
 
 Naming: abstract base classes drop the .NET `I` prefix (`ICryptoProvider` -> `CryptoProvider`), and
-concrete classes keep their descriptive .NET names (`AesGcmCryptoProvider`). Where an implementation
+concrete classes keep their descriptive .NET names (`InMemoryCryptoProvider`). Where an implementation
 shares its ABC's name (`KeyRing`, `DataEncryptionKey`, `ProtectedCache`), the package tells them
 apart: `hkdfguard.abstractions.KeyRing` is the ABC, `hkdfguard.dataencryptionkey.KeyRing` the
 implementation. Methods and properties are snake_case.
@@ -55,16 +55,11 @@ implementation. Methods and properties are snake_case.
 
 ```python
 from hkdfguard.abstractions import ProtectedConfigurationPurpose
-from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import ManagedCryptoProviderFactory
 from hkdfguard.dataencryptionkey import KeyRingBuilder
-from hkdfguard.keywrapping.v1 import NativeHkdfKeyWrapperV1
 
 with (KeyRingBuilder()
-        .with_service_name("com.example.orders")
-        .with_key_wrapper(NativeHkdfKeyWrapperV1("com.example.orders"))
-        .with_crypto_provider_factory(AesGcmCryptoProviderFactory())
-        .with_key_refresh_interval(60)
-        .with_key_file(3, "/etc/myapp/wrapped-dek-v3.bin")
+        .with_crypto_provider_factory(ManagedCryptoProviderFactory())
         .with_ephemeral_key(100)
         .build()) as ring:
     protector = ring.create_protector(ProtectedConfigurationPurpose.for_key("ConnectionStrings:Admin"))
@@ -73,37 +68,34 @@ with (KeyRingBuilder()
     ...  # use result[:length], then zero it
 ```
 
+Every key has one algorithm: the ring's default (`with_algorithm`, AES-256-GCM unless set) or the
+one given to `with_key_file` or `with_ephemeral_key`. Key files (`with_key_file(3, path)`, with
+`with_service_name`) are opened only by the native library, through its crypto provider factory;
+Python never reads a key file. `ManagedCryptoProviderFactory` makes managed ephemeral keys only, and
+refuses a key file or a native ephemeral key with `PlatformNotSupportedError`.
+
 ## Encryption budget
 
-With random 96-bit nonces, AES-GCM is safe for about 2^32 encryptions under one key (NIST
-SP 800-38D). Each crypto provider counts the encryptions under its key, warns at 2^28, and
-refuses to encrypt past 2^31 (`AesGcmCryptoProvider.MAX_ENCRYPTIONS_PER_KEY`). Decryption is never limited.
+With random 96-bit nonces, AES-GCM and ChaCha20-Poly1305 are safe for about 2^32 encryptions under
+one key (NIST SP 800-38D). Each managed key counts the encryptions under it, warns at 2^28, and
+refuses to encrypt past 2^31 (`EncryptionBudget`). Decryption is never limited.
 
 That count is kept per process, by design. It is exact for the key an application should encrypt
-with at runtime: an ephemeral key, generated at startup and held only in that process's memory, so
-no other process or restart ever adds to its use. Key files are different. They carry what the
-deployment pipeline encrypted and are meant to be decrypted at runtime; every process that loads a
-key file, and every restart, starts a fresh count for it.
+with at runtime: an ephemeral key, generated at startup and held only in that process (or, with
+`EphemeralKeyStorage.NATIVE`, in the native library), so no other process or restart ever adds to
+its use. Key files carry what the deployment pipeline encrypted and are meant to be decrypted at
+runtime; how long a key file may encrypt is the native policy's to say (`encrypt_max_age_seconds`).
 
 **For encrypt operations, add an ephemeral key** at a version above every key file
 (`KeyRingBuilder.with_ephemeral_key(2)` beside `with_key_file(1, ...)`). New values are then encrypted under it, while the pipeline's values still decrypt
 under their key files. A value encrypted under an ephemeral key can't be decrypted once the process
 exits, which suits caches and other in-process data; never persist it.
 
-If an application does encrypt values that must outlive the process under a key file, its
-encryptions under that file are not counted together across instances and restarts. Bound them by
-deploying a new key file at a higher version regularly. `key_file_max_age_days` (365 days by default) enforces this: a
-current key file stops encrypting at that age, and decryption under it never stops.
-
-Rotate key files at least yearly. A key file stops encrypting 365 days after it was last written
-(`KeyRingBuilder.with_key_file_max_age_days`, or `key_file_max_age_days` / `KeyFileMaxAgeDays` in
-configuration, sets anywhere from 1 to 3650). A warning is logged at 90% of that age
-(`HkdfGuardEventId.KEY_FILE_AGE_WARNING`, event 11), and a critical entry once it is past
-(`KEY_FILE_EXPIRED`, event 12); only the current version ever encrypts, so only it is reported,
-already at build. After it, encrypting raises `EncryptionLimitReachedError` (a `CryptographicError`;
-the AES-GCM budget's limit raises it too), and values under that key file still decrypt: wrap a new
-key file and register it at a higher version. The age is the file's modification time, so copy key
-files with their timestamps kept (`cp -p`, `rsync -t`). A plain copy resets the clock.
+When the current ephemeral key reaches its limit, the encrypt that hit it raises
+`EncryptionLimitReachedError` (a `CryptographicError`), and the ring starts one early rotation on a
+worker thread - at most once a minute, and also when scheduled rotation is off - so later encrypts
+use a fresh key (`HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_STARTED`, event 14). Values under the
+superseded key still decrypt until its retention ends.
 
 ## Configuration
 
@@ -120,8 +112,7 @@ with open("/etc/myapp/config.toml", "rb") as file:
     options = HkdfGuardOptions.from_mapping(tomllib.load(file)["hkdfguard"]).require_valid()
 
 with (options.apply_to(KeyRingBuilder())
-        .with_key_wrapper(NativeHkdfKeyWrapperV1(options.service_name))
-        .with_crypto_provider_factory(AesGcmCryptoProviderFactory())
+        .with_crypto_provider_factory(ManagedCryptoProviderFactory())
         .build()) as ring:
     ...
 ```
@@ -129,10 +120,9 @@ with (options.apply_to(KeyRingBuilder())
 ```toml
 [hkdfguard]
 service_name = "com.example.orders"
-key_refresh_interval = 60
-key_files = [{ version = 3, path = "/etc/myapp/wrapped-dek-v3.bin" }]
+algorithm = "Aes256Gcm"              # optional: or "ChaCha20Poly1305"
+ephemeral_key_storage = "Managed"    # optional: or "Native"
 ephemeral_keys = [100]
-key_file_max_age_days = 365   # optional, 1-3650: see Encryption budget
 ```
 
 Unlike .NET's binder, an unknown key is an error rather than ignored, so a misspelt setting can't
@@ -141,8 +131,8 @@ silently fall back to a default.
 ## Differences from .NET, by design
 
 - **Synchronous API, except cache reads and pipeline pulls and stream writes.** Every .NET
-  `...Async` method is a blocking call (`build()`, `create(...)`, `wrap(...)`); there is no
-  `CancellationToken`. Background key refresh and ephemeral key rotation run on daemon threads. The
+  `...Async` method is a blocking call (`build()`, `open_key_file(...)`, `create_ephemeral(...)`); there is no
+  `CancellationToken`. Ephemeral key rotation, scheduled and early, runs on daemon threads. The
   exceptions are the read surface of a cache: `ProtectedReadOnlyCache` has `decrypt_async` and
   `find_max_decrypted_length_async` coroutines (asyncio), which a cache over a secret store uses so a
   miss doesn't block the event loop; a secret pipeline writer's pull, which is both `pull_secrets()`
@@ -155,12 +145,12 @@ silently fall back to a default.
   `WriteDekAsync`, `WriteProtectedSecretFilesAsync` and `WriteJsonSecretsAsync`). Cancelling the
   awaiting task takes the place of the `CancellationToken`.
 - **Disposal** is `close()`, and every disposable type is a context manager. `KeyRing.close()`
-  never waits for a rotation blocked in the KMS: a key that rotation creates after the ring closed
+  never waits for a rotation blocked in the native library: a key that rotation creates after the ring closed
   is closed instead of added.
 - **Buffers.** Secrets travel in writable buffers (`bytearray` or `memoryview`) so they can be
-  zeroed; immutable `bytes` are refused wherever a plaintext would need zeroing. AES-GCM reads
-  and writes the caller's buffers directly (`encrypt_into`/`decrypt_into`) rather than through
-  immutable copies. The plaintext and result buffers of an encrypt must not overlap: it is refused
+  zeroed; immutable `bytes` are refused wherever a plaintext would need zeroing. A key writes its
+  value into the caller's buffer (`encrypt_into`, sized by `get_value_buffer_length`) and decrypts into
+  one, with the AEAD's scratch buffers zeroed after each call. The plaintext and result buffers of an encrypt must not overlap: it is refused
   with `ValueError`, since encrypting in place would destroy the plaintext. Decrypt writes UTF-8 bytes into the caller's buffer and returns the count; as in
   every other port, nothing decrypts to an immutable `str`, so decode only what you must. AAD is the keyword-only argument `aad=`. A `str`
   plaintext is encoded into a `bytearray` that is zeroed, but the `str` itself and the temporary
@@ -175,44 +165,33 @@ silently fall back to a default.
   - `FormatException` -> `EncryptedFormatError` (a `ValueError`).
   - A refused native library is a `PermissionError`, and a missing one is a
     `NativeLibraryNotFoundError` (an `OSError`).
-  - Reading a key file (`KeyWrapper.read_key_file`, .NET's `ReadKeyFileAsync`):
-    `FileNotFoundException` -> `FileNotFoundError`, `UnauthorizedAccessException` ->
-    `PermissionError`, `InvalidDataException` -> `InvalidKeyFileError` (an `OSError`, so code that
-    catches `OSError` for every way a key file can fail still catches it), `IOException` ->
-    `OSError`. The native library's refusals map by status: -32 `FileNotFoundError`; -33 and -39
-    `PermissionError`; -35, -36, -37 and -38 `InvalidKeyFileError`; -1 `ValueError`; -34 and any
-    other status `OSError`. An empty path is a `ValueError` (and `None` a `TypeError`) before
-    anything is read. `TrustedKeyFile` (`hkdfguard-securefile`) raises the same types for the same
-    refusals, and a `KeyFileTrust` naming a principal that can't be trusted is a `ValueError`
-    (.NET's `ArgumentException`). `TrustedFile` raises them too, and `FileTooLargeError` (an
-    `OSError`) for .NET's `InvalidDataException` when a file is longer than its caller allows.
-  - `PlatformNotSupportedException` -> `NotImplementedError`, as `NativeHkdfKeyWrapperV1` reports a
-    platform with no native library.
+  - Reading a file with `TrustedFile` (`hkdfguard-securefile`): `FileNotFoundException` ->
+    `FileNotFoundError`, `UnauthorizedAccessException` -> `PermissionError`, and
+    `InvalidDataException` -> `FileTooLargeError` (an `OSError`) when a file is longer than its
+    caller allows. A `KeyFileTrust` naming a principal that can't be trusted is a `ValueError`
+    (.NET's `ArgumentException`).
+  - `PlatformNotSupportedException` -> `PlatformNotSupportedError` (a `RuntimeError`), as
+    `ManagedCryptoProviderFactory` reports a key file or a native ephemeral key; a platform with no
+    native library at all is a `NotImplementedError`.
   - `CryptographicException` and `AuthenticationTagMismatchException` become `CryptographicError`
     and `AuthenticationTagMismatchError`.
 - **Memory hygiene:** CPython has no pinned or stack allocation, so zeroing erases the live copy of
   a secret but not copies the allocator may have left; `str` values can never be zeroed, and
-  encoding a `str` always passes through a temporary immutable `bytes`. `cryptography`'s `AESGCM`
-  also keeps its own copy of the key for as long as the cipher object exists - for a session, until
-  its next refresh retires it - and zeroing this library's key buffer doesn't reach that copy; the
-  session releases the cipher when it closes, and whether the copy is wiped then is up to
-  `cryptography`. The same goes for the encryption budget: each new session (every reveal or
-  refresh, unless a budget is passed in) looks up its key's shared budget by an HMAC-SHA256 of the
-  DEK under a per-process random key (`EncryptionBudget.for_key`), which feeds the DEK into
-  `cryptography`'s HMAC context. This library can't zero that context's copy of it either; whether
-  it is wiped when the context is finalized and freed is up to `cryptography` and OpenSSL. Process
-  hardening, which blocks core dumps and debugger attachment, is what keeps such copies out of
-  reach.
+  encoding a `str` always passes through a temporary immutable `bytes`. `cryptography`'s AEAD
+  objects also keep their own copy of a managed key for as long as the session exists, and zeroing
+  this library's key buffer doesn't reach that copy; the session releases the cipher when the key
+  is closed, and whether the copy is wiped then is up to `cryptography`. Process hardening, which
+  blocks core dumps and debugger attachment, is what keeps such copies out of reach.
 - **Logging:** a `None` logger means the package's own logger (e.g. `hkdfguard.cache`). The event id
   travels as the `hkdfguard_event_id` record attribute, a plain `int`; compare it with the members of
-  `hkdfguard.diagnostics.HkdfGuardEventId` (for example `HkdfGuardEventId.KEY_REFRESH_FAILED`) to
+  `hkdfguard.diagnostics.HkdfGuardEventId` (for example `HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_FAILED`) to
   filter on one entry. .NET's Critical is `logging.CRITICAL`.
 - **Telemetry** goes to OpenTelemetry's global providers, or to those given to
   `HkdfGuardTelemetry.set_tracer_provider` / `set_meter_provider`.
 
 ## Native access
 
-`hkdfguard-keywrapping-v1` calls the native KMS library through `ctypes`. The library is installed
+`hkdfguard-native-interop` calls the native library through `ctypes`. The library is installed
 separately and loaded only from its verified location, exactly as in .NET and Java: path ACLs,
 Authenticode signer, root and EKU, and PE checks on Windows, then that the module Windows mapped is
 the verified file; ownership, code signature and dyld
@@ -288,8 +267,8 @@ at the first TPM call, which only the environment check covers, and Python's own
 platform.
 
 **Status codes** are shared, number for number, by the Windows, Linux and macOS libraries (the
-`HKDFGUARD_ERR_*` table in each platform's `hkdfguard.h`), so they are defined once, on
-`AbstractHkdfGuardKmsLibrary`, with one shared description each; a platform adds only what to do
+`HKDFGUARD_ERR_*` table in each platform's `hkdfguard.h`), so they are defined once, as
+`NativeStatus`, with one shared description each (`describe_status`); a platform adds only what to do
 about a code there (the `HkdfGuardUsers` group and HKLM policy on Windows,
 `/etc/hkdfguard/policy.toml` on Linux, the keychain and Secure Enclave on macOS). A failed call
 names the status and its meaning, e.g. `status -17 (no KEK is provisioned for this service; run
@@ -303,31 +282,29 @@ hkdfguard provision)`.
 | -10 .. -12 | wrapped payload malformed, failed authentication, unsupported version                         |
 | -13        | wrapped payload version this host's policy doesn't use (Windows: `ClassicalMode`)            |
 | -16 .. -20 | KEK fingerprint mismatch, KEK not found, KEK access denied, KEK invalid, process hardening failed |
-| -32 .. -39 | key file not found, access denied, I/O, too short, too long, plaintext key, malformed, untrusted |
-| -64        | Windows: an invalid `KeyUseGroups` policy entry                                               |
+| -32 .. -39 | file not found, access denied, I/O, too short, too long, plaintext key, malformed, untrusted |
+| -40        | file outside the folders the native policy allows key files in                                |
+| -64        | Windows: an invalid `KeyUseGroups` or `DeployerGroups` policy entry                           |
+| -80        | Linux: an invalid deployer group                                                              |
 | -96 .. -100 | macOS: access control creation, key generation, keychain write, KEK verification, keychain read failed |
+| -112 .. -120 | session suspended, session limit, encryption limit, algorithm unsupported, value malformed, value failed authentication, memory protection failed, key rotation required, payload expired |
+| -128 .. -138 | envelope delivery reasons of the command-line tool; no function returns them              |
 
-Every other code (-7, -14 .. -15, -21 .. -31, -40 .. -63, ...) is reserved.
+Every other code (-7, -14 .. -15, -21 .. -31, -41 .. -63, ...) is reserved. `NativeStatus.NOT_SUPPORTED`
+is this port's own: the loaded library lacks the functions a call needs.
 
-**Key files are read through the key wrapper.** `KeyRingBuilder.build` reads every key file with
-`KeyWrapper.read_key_file`. `NativeHkdfKeyWrapperV1` reads it through the native library's
-`hkdfguard_open_file`, which returns the file's bytes still wrapped - it never unwraps or touches a
-KEK - after checks only the platform can make. It refuses a missing (-32) or unreadable (-33) file,
-anything but a regular file (-34), a file of the wrong size (-35, -36), one holding what looks like
-an unwrapped DEK - 32 raw bytes, optionally followed by one line ending (LF or CRLF), or 64 hex
-digits or base64, with optional whitespace (-37, treat it as a key exposure) - a right-size file
-that isn't a valid wrapped payload (-38), and an untrusted path (-39): a symbolic link, junction or other reparse point, an 8.3 short name, a UNC, mapped or
-SUBST path, or a file or folder another account could write or replace. These checks can't be
-turned off. `read_key_file` has no default implementation: a custom key wrapper must read key
-files itself, and must refuse a file another account could have written or replaced, since whoever
-can replace a key file chooses the key new data is encrypted under. A key wrapper with no native
-library to read through can use `TrustedKeyFile.read` from `hkdfguard-securefile`, which makes the
-same location and content checks in Python.
+**Key files are read only by the native library.** `KeyRingBuilder.build` makes each key file's
+path absolute and hands it to the crypto provider factory; Python never opens, stats or reads a key
+file. The native library refuses a missing (-32) or unreadable (-33) file, anything but a regular
+file (-34), a file of the wrong size (-35, -36), one holding what looks like an unwrapped key (-37,
+treat it as a key exposure), a right-size file that isn't a valid wrapped payload (-38), an
+untrusted path (-39), and a file outside the folders its policy allows key files in (-40). These
+checks can't be turned off.
 
 ### Process hardening
 
-DEKs pass through your process's memory, so a crash dump, or another process of the same user
-attaching a debugger or reading that memory, could recover them. `NativeProcessHardening.apply()`
+Plaintext, secrets and managed DEKs pass through your process's memory, so a crash dump, or
+another process of the same user attaching a debugger or reading that memory, could recover them. `NativeProcessHardening.apply()`
 calls the native library's `hkdfguard_harden_process_with_flags` to close that off, on every
 platform:
 
@@ -342,7 +319,7 @@ state your application owns, so it is opt-in. Call it once, early in startup - b
 worker threads on Windows, and after any privilege drop on Linux:
 
 ```python
-from hkdfguard.keywrapping.v1 import NativeProcessHardening
+from hkdfguard.native.interop import NativeProcessHardening
 
 NativeProcessHardening.apply()   # raises RuntimeError if it fails: don't start
 ```
@@ -628,29 +605,25 @@ overwritten, and rerunning the whole workflow may fail because the GitHub Releas
 
 ## Native integration tests
 
-The native tests make real calls into this platform's KMS library: the integration tests in
-`test_keywrapping.py` and the end-to-end tests in `test_dataencryptionkey.py`. Every platform's
-library refuses to create a KEK while wrapping or unwrapping, so these tests run only
-against a service provisioned beforehand. Without one they are reported as skipped, never as
-passed. Once a service is chosen, a missing or failing library is a test failure. The tests of the
-native library's key-file refusals need no KEK, so on Windows they run wherever the library is
-installed; they make their files under the long form of the temporary folder, since
-`hkdfguard_open_file` refuses an 8.3 short name and `%TEMP%` can be one (`C:\Users\RUNNER~1\...`).
-On Linux the library refuses a key file under any directory its group or other users can write,
-sticky or not, so nothing under `/tmp`, `/var/tmp` or `/dev/shm` (where pytest's `tmp_path` is):
-there the key-file tests write to a new 0700 directory under `$XDG_RUNTIME_DIR/hkdfguard-tests`,
-or `~/.cache/hkdfguard-tests` without a trusted one, and are skipped, saying why, when neither will
-do. What the native tests share - the default test service, how it is chosen, these directories and
-the macOS deadline below - is in `packages/hkdfguard-keywrapping-v1/tests/hkdfguard_test_support.py`.
+The native tests make real calls into this platform's native library. Calls that need a KEK run
+only against a service provisioned beforehand (every platform's library refuses to create a KEK on
+its own); without one they are reported as skipped, never as passed. Once a service is chosen, a
+missing or failing library is a test failure. On Linux the library refuses a file under any
+directory its group or other users can write, sticky or not, so nothing under `/tmp`, `/var/tmp` or
+`/dev/shm` (where pytest's `tmp_path` is): there tests that write a file the library reads use a new
+0700 directory under `$XDG_RUNTIME_DIR/hkdfguard-tests`, or `~/.cache/hkdfguard-tests` without a
+trusted one, and are skipped, saying why, when neither will do. What the native tests share - the
+default test service, how it is chosen, these directories and the macOS deadline below - is in
+`packages/hkdfguard-native-interop/tests/hkdfguard_test_support.py`.
 
 Each platform also has its own native suite, matching the other HkdfGuard ports. Every test in them
 is skipped, with the reason, where its platform, library or service isn't there:
 
 | Suite | Runs on | Gated on |
 | --- | --- | --- |
-| Windows: the installed-library, `hkdfguard_kek_exists`, key-file and process-hardening tests in `test_keywrapping.py` and `test_process_hardening.py` | Windows | `%ProgramFiles%\HkdfGuard\v1\HkdfGuard.dll` (and `hkdfguard.exe`) installed; the KEK round trips also need the provisioned test KEK or `HKDFGUARD_TEST_SERVICE` |
-| Linux: `test_linux_loader.py` (loader against the real filesystem and dynamic linker) and `test_linux_native.py` (the library's contract against the real KEK provider) | Linux | the system tests need only Linux; the installed-library tests need the `libhkdfguard1` package; `test_linux_native.py` also needs `HKDFGUARD_TEST_SERVICE`, and some tests `HKDFGUARD_TEST_SERVICE_OTHER`, `tpm.require_pinned_names = true` in `/etc/hkdfguard/policy.toml`, or `/usr/bin/hkdfguard` |
-| macOS: `test_macos_native.py` (loader against the real filesystem and Security framework, and the provisioning tool) | macOS | the installed `libhkdfguard.dylib` (system-wide or per user) and `hkdfguard` beside it, where a test needs them; the KEK round trips (here and in the shared tests) also need the provisioned test KEK or `HKDFGUARD_TEST_SERVICE` |
+| Windows: the installed-library, `hkdfguard_kek_exists` and process-hardening tests in `test_windows_loader.py` and `test_process_hardening.py` | Windows | `%ProgramFiles%\HkdfGuard\v1\HkdfGuard.dll` (and `hkdfguard.exe`) installed |
+| Linux: `test_linux_loader.py` (loader against the real filesystem and dynamic linker) | Linux | the system tests need only Linux; the installed-library tests need the `libhkdfguard1` package |
+| macOS: `test_macos_native.py` (loader against the real filesystem and Security framework, and the provisioning tool) | macOS | the installed `libhkdfguard.dylib` (system-wide or per user) and `hkdfguard` beside it, where a test needs them; the first native call also needs the provisioned test KEK or `HKDFGUARD_TEST_SERVICE` |
 
 On a Linux TPM host, provision the test services once with `sudo scripts/provision-linux-test-key.sh`,
 run from the account that runs the tests (`--remove` removes the policy it wrote), then run with the

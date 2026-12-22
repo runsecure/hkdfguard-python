@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import NamedTuple, Self
 
+from hkdfguard.abstractions._algorithms import AeadAlgorithm
 from hkdfguard.abstractions._buffers import WritableBuffer
-from hkdfguard.abstractions._rules import RefreshFailurePolicy
 from hkdfguard.abstractions._streams import AsyncBinaryDestination, BinaryDestination
 
 
@@ -31,8 +31,10 @@ class _Closable(ABC):
 
 @dataclass(frozen=True, slots=True)
 class KeyTrackingValue:
-    """An encrypted value together with the key ring version it was encrypted under - what an
-    :class:`EncryptedFormatProvider` formats into, and parses back out of, the stored string."""
+    """A value together with the key ring version it was encrypted under - what an
+    :class:`EncryptedFormatProvider` formats into, and parses back out of, the stored string.
+    :attr:`value` is the value form (:class:`~hkdfguard.abstractions.AeadValue`):
+    ``base64(nonce || ciphertext || tag)`` as ASCII bytes, the text after ``enc::v<n>::``."""
 
     key_version: int
     value: bytes
@@ -45,133 +47,126 @@ class VersionedKey(NamedTuple):
     key: DataEncryptionKey
 
 
-class KeyWrapper(ABC):
-    """Protects (:meth:`wrap`) and reveals (:meth:`unwrap`) an encryption key against a single,
-    implicitly identified KEK - a native KMS-backed key identified by service name, or a remote
-    KMS/HSM key. unwrap takes the wrapped payload on every call, so one instance can reveal any
-    number of wrapped keys sharing the KEK. Calls block until the KEK answers."""
-
-    @abstractmethod
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        """Protects an encryption key, writing the wrapped key to ``result``.
-
-        :returns: the number of bytes written
-        """
-
-    @abstractmethod
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        """Reveals a previously wrapped key into ``result``. Must write the complete key and report
-        its exact length - consumers reject any other count - must fail (never reveal
-        unauthenticated bytes) when ``wrapped`` was tampered with, and should zero ``result`` on
-        failure.
-
-        :returns: the number of bytes written
-        """
-
-    @abstractmethod
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        """Generates a fresh key and immediately wraps it under this instance's KEK - the plaintext
-        key never crosses this call.
-
-        :returns: the number of bytes of wrapped key written to ``result``
-        """
-
-    @abstractmethod
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        """Reads a key file holding a key this instance wrapped, returning its bytes still wrapped -
-        ready for :meth:`unwrap`. KeyRingBuilder reads every key file through its key wrapper.
-
-        Whoever can replace a key file chooses the DEK the application encrypts new data under, so
-        an implementation must refuse a file that another account could have written or replaced -
-        the file, and every folder on its path - and should refuse one that holds what looks like an
-        unwrapped key. There is deliberately no default: a key wrapper decides how it trusts a file.
-        The native key wrapper reads through the native library's ``hkdfguard_open_file``, which
-        makes these checks the way only the platform can.
-
-        :returns: the wrapped key the file holds; the caller owns it
-        :raises FileNotFoundError: the file, or a folder in its path, does not exist
-        :raises PermissionError: this account may not read the file, or the key wrapper doesn't trust
-            where it lives
-        :raises InvalidKeyFileError: the file isn't a wrapped key - empty, the wrong size, or not a
-            valid payload (an ``OSError``)
-        :raises OSError: the file can't be read for another reason
-        """
-
-
 class CryptoProvider(_Closable):
-    """Owns one revealed DEK - how it is revealed, refreshed and eventually zeroed - and performs
-    the AEAD encrypt/decrypt with it.
+    """Holds one data encryption key, used with one :class:`AeadAlgorithm` for its whole life, and
+    performs the AEAD with it. Every member speaks the value form
+    (:class:`~hkdfguard.abstractions.AeadValue`): ``base64(nonce(12) || ciphertext || tag(16))`` as
+    ASCII bytes, exactly the text after ``enc::v<n>::``. None takes raw ciphertext.
 
     **Implementations must zero** ``plaintext`` **in every encrypt**, before returning and on every
-    failure path - including when the key is unavailable and the call fails before any encryption
-    happens. :class:`DataEncryptionKey` promises its callers exactly this. Decrypt never modifies
-    its ciphertext.
+    failure path - including when the key is unavailable (suspended or closed) and the call fails
+    before any encryption happens. :class:`DataEncryptionKey` promises its callers exactly this.
+    Decrypt never modifies its value.
     """
 
+    @property
     @abstractmethod
-    def encrypt(self, plaintext: WritableBuffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
-        """Encrypts ``plaintext`` (zeroed before this returns or raises), bound to ``aad``.
+    def algorithm(self) -> AeadAlgorithm:
+        """The one algorithm this provider's key is used with; fixed when it is created."""
 
-        :param plaintext: the data to encrypt; zeroed before this returns or raises
-        :param result: receives the encrypted data; at least :meth:`get_encrypted_allocation_length` bytes
-        :param aad: additional authenticated data, which decrypt must be given again; empty by default
-        :returns: the number of bytes written to ``result``
+    @abstractmethod
+    def encrypt(self, plaintext: WritableBuffer, aad: Buffer, value: WritableBuffer) -> int:
+        """Encrypts ``plaintext``, bound to ``aad``, and writes its value.
+
+        :param plaintext: the bytes to protect; zeroed before this returns or raises
+        :param aad: additional authenticated data, which decrypt must be given again; empty for none
+        :param value: receives the value: at least :meth:`get_value_buffer_length` bytes
+        :returns: the value's length, ``AeadValue.get_length`` of the plaintext's length
         """
 
     @abstractmethod
-    def decrypt(self, ciphertext: Buffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
-        """Decrypts and authenticates ``ciphertext`` encrypted with ``aad``.
+    def decrypt(self, value: Buffer, aad: Buffer, result: WritableBuffer) -> int:
+        """Authenticates and decrypts a value bound to ``aad``.
 
-        :returns: the number of bytes written to ``result``
+        :param value: the value; never modified
+        :param aad: the additional authenticated data it was encrypted with
+        :param result: receives the plaintext: at least :meth:`get_max_plaintext_length` bytes
+        :returns: the plaintext's length
         """
 
     @abstractmethod
-    def get_encrypted_allocation_length(self, length: int) -> int:
-        """The buffer length encrypt needs for a plaintext of ``length`` bytes."""
+    def get_value_buffer_length(self, plaintext_length: int) -> int:
+        """The buffer encrypt needs for ``plaintext_length`` bytes of plaintext: the value's length,
+        plus any working room the provider needs."""
 
     @abstractmethod
-    def get_decrypted_allocation_length(self, length: int) -> int:
-        """The buffer length decrypt needs for a ciphertext of ``length`` bytes; never negative."""
+    def get_max_plaintext_length(self, value_length: int) -> int:
+        """An upper bound on the plaintext in a value of ``value_length`` bytes."""
 
 
 class CryptoProviderFactory(ABC):
-    """Creates :class:`CryptoProvider` instances for a key ring. Every provider refreshes its revealed
-    key every ``expiry_seconds``; ``max_refresh_failures`` is the refresh-failure policy - after that
-    many consecutive failed refreshes the provider fails closed (zeroes its key and refuses every
-    operation until a refresh succeeds), while ``None`` keeps serving on the last good key (fail
-    open). Invalid arguments raise ``ValueError`` before any key wrapper call."""
+    """Mints the :class:`CryptoProvider` instances a key ring holds, one per key version.
+    ``hkdfguard-dataencryptionkey`` holds no reference to native code: key files and native ephemeral
+    keys reach the native library only through a factory that has one."""
 
     @abstractmethod
-    def create(self, wrapper: KeyWrapper, wrapped: bytearray, expiry_seconds: int,
-               max_refresh_failures: int | None = RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES) -> CryptoProvider:
-        """A provider revealing ``wrapped`` (e.g. a key file's bytes) through ``wrapper``. The
-        provider owns ``wrapped`` from here on and zeroes it when closed."""
+    def open_key_file(self, service_name: str, key_file_path: str, algorithm: AeadAlgorithm) -> CryptoProvider:
+        """A provider over the DEK in a key file, which only the native library reads.
+
+        :param service_name: the service whose KEK the key file is wrapped under
+        :param key_file_path: the key file's full path, as :func:`os.path.abspath` gives it
+        :param algorithm: the one algorithm the key file's DEK is used with
+        :raises PlatformNotSupportedError: this factory opens no key files
+        """
 
     @abstractmethod
-    def create_ephemeral(self, wrapper: KeyWrapper, expiry_seconds: int,
-                         max_refresh_failures: int | None = RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES) -> CryptoProvider:
-        """A provider around a fresh DEK that ``wrapper`` generates and wraps, then reveals."""
+    def create_native_ephemeral(self, service_name: str, algorithm: AeadAlgorithm) -> CryptoProvider:
+        """A provider over a fresh DEK the native library generates, wraps under the service's KEK and
+        keeps; the ring holds only the wrapped payload, in memory.
+
+        :raises PlatformNotSupportedError: this factory has no native library, or the library can't
+            hold wrapped keys
+        """
+
+    @abstractmethod
+    def create_ephemeral(self, algorithm: AeadAlgorithm) -> CryptoProvider:
+        """A provider over a fresh random DEK held in this process's memory, with no KEK: protected
+        only by the process's memory, and gone with the provider.
+
+        :raises PlatformNotSupportedError: this platform has no managed implementation of the algorithm
+        """
 
 
 class DataEncryptionKey(ABC):
-    """One data encryption key (DEK): AEAD-encrypts and decrypts byte payloads under it.
+    """One data encryption key (DEK), used with one :class:`AeadAlgorithm`: AEAD-encrypts and
+    decrypts byte payloads under it. Every encrypted payload is a value
+    (:class:`~hkdfguard.abstractions.AeadValue`): ``base64(nonce || ciphertext || tag)`` as ASCII
+    bytes, the text after ``enc::v<n>::``.
 
     **Encrypt consumes its plaintext.** The ``plaintext`` buffer is zeroed before encrypt returns,
     and also when it raises, so a secret handed in is never left behind in the caller's buffer.
-    Decrypt never modifies its ciphertext.
+    Decrypt never modifies its value.
     """
+
+    @property
+    @abstractmethod
+    def algorithm(self) -> AeadAlgorithm:
+        """The one algorithm this key is used with."""
 
     @abstractmethod
     def encrypt(self, plaintext: WritableBuffer, *, aad: Buffer = b"") -> bytes:
         """Encrypts ``plaintext`` (zeroed before this returns or raises), bound to ``aad``.
 
-        :returns: the ciphertext, ready to be stored
+        :returns: the value, sized exactly, ready to be stored
         """
 
     @abstractmethod
-    def decrypt(self, ciphertext: Buffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
-        """Decrypts and authenticates ``ciphertext``, encrypted with the same ``aad``, into
-        ``result``, which the caller owns and should zero once done.
+    def encrypt_into(self, plaintext: WritableBuffer, value: WritableBuffer, *, aad: Buffer = b"") -> int:
+        """:meth:`encrypt` into a caller's buffer.
+
+        :param value: receives the value: at least :meth:`get_value_buffer_length` bytes
+        :returns: the value's length
+        """
+
+    @abstractmethod
+    def get_value_buffer_length(self, plaintext_length: int) -> int:
+        """The buffer :meth:`encrypt_into` needs for ``plaintext_length`` bytes."""
+
+    @abstractmethod
+    def decrypt(self, value: Buffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
+        """Decrypts and authenticates ``value``, encrypted with the same ``aad``, into ``result``
+        (at least ``AeadValue.get_max_plaintext_length(len(value))`` bytes), which the caller owns
+        and should zero once done.
 
         :returns: the number of bytes written to ``result``
         """
@@ -210,20 +205,26 @@ class KeyRing(ABC):
 
 
 class EncryptedFormatProvider(ABC):
-    """Formats an encrypted value and its key version into the stored string, and parses it back."""
+    """Writes a key version and its value (:class:`~hkdfguard.abstractions.AeadValue`) into the
+    stored string, and reads them back. The value is already text, so a format provider only copies it."""
 
     @abstractmethod
-    def format(self, value: KeyTrackingValue) -> str:
-        """``value`` in its stored form."""
+    def format(self, key_version: int, value: Buffer) -> str:
+        """The stored string for ``value`` (ASCII bytes; providers produce only canonical values),
+        encrypted under ``key_version``."""
 
     @abstractmethod
     def parse(self, encrypted: str) -> KeyTrackingValue:
-        """:raises EncryptedFormatError: ``encrypted`` is malformed"""
+        """The key version and value in a stored string; the value as ASCII bytes, not decoded.
+
+        :raises EncryptedFormatError: ``encrypted`` isn't in this format, or its value isn't canonical
+        """
 
     @abstractmethod
     def get_max_decrypted_length(self, encrypted: str) -> int:
-        """An upper bound on the decrypted plaintext's UTF-8 length, from the payload's length alone,
-        without decoding it - always safe to size a result buffer to.
+        """An upper bound on the decrypted plaintext's UTF-8 length, from the value's length alone
+        (``AeadValue.get_max_plaintext_length``), without decoding it - always safe to size a result
+        buffer to.
 
         :raises EncryptedFormatError: ``encrypted`` is malformed
         """

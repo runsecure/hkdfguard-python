@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import ssl
 import threading
 import time
@@ -12,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from hkdfguard.abstractions import DataProtector, KeyWrapper, WritableBuffer
+from hkdfguard.abstractions import DataProtector
 from hkdfguard.integration.hashicorpvault import StaticVaultToken, VaultClient
 
 TOKEN = "hvs.CAESIFakeTokenForTests"
@@ -143,26 +142,6 @@ class FakeVault:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
-
-
-class FixedKeyWrapper(KeyWrapper):
-    """A KeyWrapper that always reveals the same fixed key."""
-
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Any, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Any, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
 
 
 def decrypt(protector: DataProtector, protected: str | StaticVaultToken) -> str:

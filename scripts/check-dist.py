@@ -41,7 +41,7 @@ EXPECTED = {
     "hkdfguard-diagnostics",
     "hkdfguard-integration-configurationresolver",
     "hkdfguard-integration-hashicorpvault",
-    "hkdfguard-keywrapping-v1",
+    "hkdfguard-native-interop",
     "hkdfguard-options",
     "hkdfguard-options-certificate",
     "hkdfguard-pipeline",

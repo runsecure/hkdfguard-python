@@ -13,7 +13,7 @@
     install location - the same publisher, pinned root and Artifact Signing profile the library's
     own loader requires - so an elevated session never runs an impostor.
 
-    Once provisioned, the native tests in hkdfguard-keywrapping-v1 and hkdfguard-dataencryptionkey run
+    Once provisioned, the native tests in hkdfguard-native-interop run
     automatically on this machine instead of being reported as skipped:
 
         uv run pytest

@@ -1,0 +1,9 @@
+"""The ctypes layer over the platform's native HkdfGuard library: the verified loaders (a library is
+only ever loaded from its one installed location, after its location, signature and dependencies are
+checked), every status code the library returns and what it means, and opt-in process hardening."""
+
+from hkdfguard.native.interop._hardening import NativeProcessHardening, ProcessHardeningOptions
+from hkdfguard.native.interop._native import NativeLibraryNotFoundError
+from hkdfguard.native.interop._status import NativeStatus, describe_status
+
+__all__ = ["NativeLibraryNotFoundError", "NativeProcessHardening", "NativeStatus", "ProcessHardeningOptions", "describe_status"]

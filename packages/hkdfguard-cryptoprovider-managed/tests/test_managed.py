@@ -10,14 +10,14 @@ import struct
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Buffer, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
 
 import pytest
 from hkdfguard.abstractions import (
+    AeadAlgorithm,
+    AeadValue,
     AuthenticationTagMismatchError,
     CryptographicError,
     EncryptedFormatError,
@@ -25,97 +25,24 @@ from hkdfguard.abstractions import (
     EncryptionLimitReachedError,
     KeyNotFoundError,
     KeyTrackingValue,
-    KeyWrapper,
     ObjectClosedError,
-    RefreshFailurePolicy,
+    PlatformNotSupportedError,
     WritableBuffer,
 )
 from hkdfguard.cryptoprovider.managed import (
-    AesGcmCryptoProvider,
-    AesGcmCryptoProviderFactory,
     AesGcmCryptoSession,
     AesGcmPipelineDataProtector,
     EncryptionBudget,
+    InMemoryCryptoProvider,
+    ManagedCryptoProviderFactory,
+    create_session,
 )
-from hkdfguard.cryptoprovider.managed import _provider as provider_module
 from hkdfguard.diagnostics import AttributeNames, EventNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, SpanNames
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import StatusCode
-
-WRAPPED = b"wrapped"
-
 
 # --- Helpers ----------------------------------------------------------------------------------
-
-
-class FakeKeyWrapper(KeyWrapper):
-    """Reveals a fresh random key (or a fixed one), counting calls. Thread-safe."""
-
-    def __init__(self, fixed_key: bytes | None = None) -> None:
-        self.fixed_key = fixed_key
-        self.unwrap_calls = 0
-        self.generate_calls = 0
-        self.throw_on_unwrap: BaseException | None = None
-        self.bytes_written_override: int | None = None
-        # When set, unwrap blocks until it is: a key wrapper that hangs rather than failing.
-        self.block: threading.Event | None = None
-        self._lock = threading.Lock()
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        with self._lock:
-            self.unwrap_calls += 1
-        block = self.block
-        if block is not None:
-            block.wait()
-        if self.throw_on_unwrap is not None:
-            raise self.throw_on_unwrap
-        view = memoryview(result).cast("B")
-        written = self.bytes_written_override if self.bytes_written_override is not None else len(view)
-        filled = min(written, len(view))
-        view[:filled] = (self.fixed_key or os.urandom(32))[:filled]
-        return written
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        self.generate_calls += 1
-        memoryview(result).cast("B")[:32] = bytes([7] * 32)
-        return 32
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        # Test double: a plain read. A real key wrapper must refuse a file another account could replace.
-        with open(path, "rb") as file:
-            return bytearray(file.read())
-
-
-class GatedKeyWrapper(KeyWrapper):
-    """Unwrap blocks until released, standing in for a slow network KMS."""
-
-    def __init__(self) -> None:
-        self.started = threading.Event()
-        self.released = threading.Event()
-        self.key = os.urandom(32)
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        self.started.set()
-        self.released.wait(10)
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:7] = WRAPPED
-        return 7
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        # Test double: a plain read. A real key wrapper must refuse a file another account could replace.
-        with open(path, "rb") as file:
-            return bytearray(file.read())
 
 
 class RecordingHandler(logging.Handler):
@@ -141,22 +68,22 @@ def recording_logger() -> tuple[logging.Logger, RecordingHandler]:
 
 
 class TestFormatProvider(EncryptedFormatProvider):
-    """enc::v{version}::{base64}, minimally - the real one lives in hkdfguard-dataencryptionkey."""
+    """enc::v{version}::{value}, minimally - the real one lives in hkdfguard-dataencryptionkey."""
 
     __test__ = False
     _FORMAT = re.compile(r"enc::v(-?\d+)::([A-Za-z0-9+/]*={0,2})")
 
-    def format(self, value: KeyTrackingValue) -> str:
-        return f"enc::v{value.key_version}::{base64.b64encode(value.value).decode()}"
+    def format(self, key_version: int, value: Buffer) -> str:
+        return f"enc::v{key_version}::{bytes(value).decode('ascii')}"
 
     def parse(self, encrypted: str) -> KeyTrackingValue:
         match = self._FORMAT.fullmatch(encrypted)
         if match is None:
             raise EncryptedFormatError("Invalid encrypted format.")
-        return KeyTrackingValue(int(match.group(1)), base64.b64decode(match.group(2)))
+        return KeyTrackingValue(int(match.group(1)), match.group(2).encode("ascii"))
 
     def get_max_decrypted_length(self, encrypted: str) -> int:
-        return len(self.parse(encrypted).value)
+        return AeadValue.get_max_plaintext_length(len(self.parse(encrypted).value))
 
 
 @pytest.fixture
@@ -173,17 +100,22 @@ def finished(exporter: InMemorySpanExporter, name: str) -> list:  # type: ignore
     return [s for s in exporter.get_finished_spans() if s.name == name]
 
 
-def create(wrapper: KeyWrapper, expiry_seconds: int = 60, max_refresh_failures: int | None = RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES,
-           logger: logging.Logger | None = None, budget: EncryptionBudget | None = None) -> AesGcmCryptoProvider:
-    return AesGcmCryptoProvider.create(wrapper, bytearray(WRAPPED), expiry_seconds, max_refresh_failures, logger, _budget=budget)
-
-
-def round_trip(provider: AesGcmCryptoProvider | AesGcmCryptoSession, plaintext: bytes = b"top secret", aad: bytes = b"") -> bytes:
+def round_trip(session: AesGcmCryptoSession, plaintext: bytes = b"top secret", aad: bytes = b"") -> bytes:
     encrypted = bytearray(len(plaintext) + 28)
-    written = provider.encrypt(bytearray(plaintext), encrypted, aad=aad)
+    written = session.encrypt(bytearray(plaintext), encrypted, aad=aad)
     decrypted = bytearray(len(plaintext))
-    assert provider.decrypt(encrypted[:written], decrypted, aad=aad) == len(plaintext)
+    assert session.decrypt(encrypted[:written], decrypted, aad=aad) == len(plaintext)
     return bytes(decrypted)
+
+
+def provider_round_trip(provider: InMemoryCryptoProvider, plaintext: bytes = b"top secret", aad: bytes = b"") -> bytes:
+    value = bytearray(provider.get_value_buffer_length(len(plaintext)))
+    written = provider.encrypt(bytearray(plaintext), aad, value)
+    assert written == len(value) == AeadValue.get_length(len(plaintext))
+    assert AeadValue.is_canonical(value)
+    decrypted = bytearray(provider.get_max_plaintext_length(written))
+    length = provider.decrypt(value, aad, decrypted)
+    return bytes(decrypted[:length])
 
 
 # --- EncryptionBudget -------------------------------------------------------------------------
@@ -225,12 +157,6 @@ def test_budget_under_concurrency_never_exceeds_the_limit() -> None:
 def test_budget_refuses_an_invalid_threshold_or_limit(threshold: int, limit: int) -> None:
     with pytest.raises(ValueError):
         EncryptionBudget(threshold, limit)
-
-
-def test_the_budget_registry_is_keyed_by_the_keys_value() -> None:
-    key = os.urandom(32)
-    assert EncryptionBudget.for_key(key) is EncryptionBudget.for_key(bytearray(key))
-    assert EncryptionBudget.for_key(key) is not EncryptionBudget.for_key(os.urandom(32))
 
 
 # --- AesGcmCryptoSession ----------------------------------------------------------------------
@@ -355,176 +281,88 @@ def test_session_concurrent_operations_each_round_trip_under_their_own_nonce() -
     assert len(nonces) == 2400
 
 
-# --- AesGcmCryptoProvider ---------------------------------------------------------------------
+# --- InMemoryCryptoProvider -------------------------------------------------------------------
 
 
-def test_create_reveals_the_first_key_eagerly() -> None:
-    wrapper = FakeKeyWrapper()
-    with create(wrapper):
-        assert wrapper.unwrap_calls == 1
+@pytest.mark.parametrize("algorithm", list(AeadAlgorithm))
+@pytest.mark.parametrize("plaintext", [b"", b"x", b"top secret", os.urandom(3000)])
+def test_in_memory_provider_round_trips_in_the_value_form(algorithm: AeadAlgorithm, plaintext: bytes) -> None:
+    with InMemoryCryptoProvider.create(algorithm) as provider:
+        assert provider.algorithm is algorithm
+        assert provider_round_trip(provider, plaintext, b"aad") == plaintext
 
 
-def test_create_propagates_a_key_wrapper_failure() -> None:
-    wrapper = FakeKeyWrapper()
-    wrapper.throw_on_unwrap = RuntimeError("reveal failed")
-    with pytest.raises(RuntimeError, match="reveal failed"):
-        create(wrapper)
+@pytest.mark.parametrize("algorithm", list(AeadAlgorithm))
+def test_in_memory_provider_values_are_what_the_session_seals_in_base64(algorithm: AeadAlgorithm) -> None:
+    dek = os.urandom(32)
+    with InMemoryCryptoProvider._from_dek(algorithm, bytearray(dek)) as provider:
+        value = bytearray(provider.get_value_buffer_length(5))
+        provider.encrypt(bytearray(b"hello"), b"aad", value)
+    session = create_session(algorithm, bytearray(dek))
+    result = bytearray(5)
+    assert session.decrypt(base64.b64decode(value, validate=True), result, aad=b"aad") == 5
+    assert result == b"hello"
+    session.close()
 
 
-@pytest.mark.parametrize("expiry", [0, -1, 301])
-def test_create_refuses_an_expiry_out_of_range_before_any_unwrap(expiry: int) -> None:
-    wrapper = FakeKeyWrapper()
-    with pytest.raises(ValueError):
-        create(wrapper, expiry)
-    assert wrapper.unwrap_calls == 0
+def test_in_memory_provider_refuses_another_algorithm_another_key_and_another_aad() -> None:
+    dek = os.urandom(32)
+    with (InMemoryCryptoProvider._from_dek(AeadAlgorithm.AES_256_GCM, bytearray(dek)) as aes,
+          InMemoryCryptoProvider._from_dek(AeadAlgorithm.CHACHA20_POLY1305, bytearray(dek)) as chacha,
+          InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM) as other):
+        value = bytearray(aes.get_value_buffer_length(5))
+        aes.encrypt(bytearray(b"hello"), b"aad", value)
+        for provider, aad in ((chacha, b"aad"), (other, b"aad"), (aes, b"other")):
+            result = bytearray(b"\xaa" * 8)
+            with pytest.raises(AuthenticationTagMismatchError):
+                provider.decrypt(value, aad, result)
+            assert result[:5] == bytes(5)
 
 
-@pytest.mark.parametrize("failures", [0, -1, 101, 2**31])
-def test_create_refuses_max_refresh_failures_outside_one_to_one_hundred(failures: int) -> None:
-    with pytest.raises(ValueError, match="between 1 and 100"):
-        create(FakeKeyWrapper(), max_refresh_failures=failures)
+@pytest.mark.parametrize("value", [b"", b"enc::v1::" + base64.b64encode(bytes(30)), base64.b64encode(bytes(30)) + b"\n",
+                                   base64.b64encode(bytes(31)).rstrip(b"="), base64.b64encode(bytes(27))])
+def test_in_memory_provider_refuses_a_value_that_isnt_canonical(value: bytes) -> None:
+    with InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM) as provider, pytest.raises(ValueError, match="malformed"):
+        provider.decrypt(value, b"", bytearray(64))
 
 
-def test_create_accepts_the_largest_allowed_max_refresh_failures() -> None:
-    assert RefreshFailurePolicy.MAX_ALLOWED_REFRESH_FAILURES == 100
-    with create(FakeKeyWrapper(), max_refresh_failures=100) as provider:
-        assert provider.max_refresh_failures == 100
+def test_in_memory_provider_refuses_a_small_value_buffer_zeroing_the_plaintext_and_sparing_the_budget() -> None:
+    with InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM) as provider:
+        plaintext = bytearray(b"top secret")
+        with pytest.raises(ValueError, match="too small"):
+            provider.encrypt(plaintext, b"", bytearray(provider.get_value_buffer_length(10) - 1))
+        assert plaintext == bytearray(10)
+        assert provider.encryption_count == 0
 
 
-@pytest.mark.parametrize("written", [0, 16, 31, 33])
-def test_create_refuses_a_key_of_the_wrong_length(written: int) -> None:
-    wrapper = FakeKeyWrapper()
-    wrapper.bytes_written_override = written
-    with pytest.raises(CryptographicError, match=f"revealed {written} bytes"):
-        create(wrapper)
+def test_in_memory_provider_lengths_are_the_value_forms() -> None:
+    with InMemoryCryptoProvider.create(AeadAlgorithm.CHACHA20_POLY1305) as provider:
+        for n in (0, 1, 2, 3, 100):
+            assert provider.get_value_buffer_length(n) == AeadValue.get_length(n)
+            assert provider.get_max_plaintext_length(AeadValue.get_length(n)) == AeadValue.get_max_plaintext_length(AeadValue.get_length(n))
 
 
-def test_allocation_lengths_add_and_remove_the_nonce_and_tag() -> None:
-    with create(FakeKeyWrapper()) as provider:
-        assert provider.get_encrypted_allocation_length(10) == 38
-        assert provider.get_decrypted_allocation_length(38) == 10
-        assert [provider.get_decrypted_allocation_length(n) for n in (0, 27, 28)] == [0, 0, 0]
+def test_in_memory_provider_encrypt_past_the_keys_limit_fails_while_decrypt_still_works() -> None:
+    with InMemoryCryptoProvider(AeadAlgorithm.AES_256_GCM, bytearray(os.urandom(32)), EncryptionBudget(1, 2)) as provider:
+        value = bytearray(provider.get_value_buffer_length(5))
+        provider.encrypt(bytearray(b"value"), b"", value)
+        provider.encrypt(bytearray(b"value"), b"", bytearray(len(value)))
 
-
-def test_background_refresh_reveals_the_key_again_and_close_stops_it() -> None:
-    wrapper = FakeKeyWrapper()
-    provider = create(wrapper, 1)
-    time.sleep(1.5)
-    assert wrapper.unwrap_calls == 2
-
-    provider.close()
-    time.sleep(1.2)
-    assert wrapper.unwrap_calls == 2
-    with pytest.raises(ObjectClosedError):
-        provider.encrypt(bytearray(b"\x01"), bytearray(64))
-
-
-def test_close_twice_is_safe_and_zeroes_the_wrapped_payload_and_the_key() -> None:
-    wrapped = bytearray(WRAPPED)
-    provider = AesGcmCryptoProvider.create(FakeKeyWrapper(), wrapped, 60)
-    session_ = provider._current_session
-    assert session_ is not None
-
-    provider.close()
-    provider.close()
-
-    assert wrapped == bytearray(len(WRAPPED))
-    assert session_._key_buffer == bytearray(32)
-
-
-def test_a_refresh_swaps_in_a_new_session_and_retires_the_old_one_an_interval_later() -> None:
-    with create(FakeKeyWrapper(os.urandom(32)), 1) as provider:
-        first = provider._current_session
-        assert first is not None
-        time.sleep(1.3)
-        assert provider._current_session is not first
-        assert not first.closed
-        time.sleep(1.0)
-        assert first.closed
-
-
-def test_a_failing_or_short_refresh_is_recorded_and_the_current_session_stays(spans: InMemorySpanExporter) -> None:
-    wrapper = FakeKeyWrapper()
-    with create(wrapper, 1) as provider:
-        ciphertext = bytearray(40)
-        written = provider.encrypt(bytearray(b"still works!"), ciphertext)
-
-        wrapper.bytes_written_override = 16
-        time.sleep(1.4)
-        wrapper.bytes_written_override = None
-        wrapper.throw_on_unwrap = CryptographicError("unwrap failed")
-        time.sleep(1.0)
-
-        refreshes = finished(spans, SpanNames.CryptoProviderManaged.BACKGROUND_REFRESH)
-        assert any(s.status.status_code == StatusCode.ERROR and "revealed 16 bytes" in (s.status.description or "") for s in refreshes)
-        assert any(s.status.description == "unwrap failed" for s in refreshes)
-        result = bytearray(12)
-        provider.decrypt(ciphertext[:written], result)
-        assert result == b"still works!"
-
-
-def test_refreshes_under_concurrent_load_never_fail_an_operation_mid_swap() -> None:
-    failures: list[BaseException] = []
-    with create(FakeKeyWrapper(os.urandom(32)), 1) as provider:
-        deadline = time.monotonic() + 2.5
-
-        def worker() -> None:
-            encrypted = bytearray(14 + 28)
-            decrypted = bytearray(14)
-            while time.monotonic() < deadline:
-                try:
-                    provider.encrypt(bytearray(b"pounding on it"), encrypted)
-                    provider.decrypt(encrypted, decrypted)
-                except BaseException as error:
-                    failures.append(error)
-                    return
-
-        threads = [threading.Thread(target=worker) for _ in range(4)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-
-    assert failures == []
-
-
-def test_encrypt_past_the_keys_limit_fails_while_decrypt_still_works() -> None:
-    with create(FakeKeyWrapper(os.urandom(32)), max_refresh_failures=None, budget=EncryptionBudget(1, 2)) as provider:
-        ciphertext = bytearray(33)
-        provider.encrypt(bytearray(b"value"), ciphertext)
-        provider.encrypt(bytearray(b"value"), bytearray(33))
-
-        with pytest.raises(CryptographicError, match="must be rotated"):
-            provider.encrypt(bytearray(b"value"), bytearray(33))
+        plaintext = bytearray(b"value")
+        with pytest.raises(EncryptionLimitReachedError, match="must be rotated"):
+            provider.encrypt(plaintext, b"", bytearray(len(value)))
+        assert plaintext == bytearray(5)
         assert provider.encryption_count == 2
-        result = bytearray(5)
-        provider.decrypt(ciphertext, result)
-        assert result == b"value"
-
-
-def test_the_encryption_count_survives_a_refresh_and_is_shared_by_providers_of_one_key() -> None:
-    key = os.urandom(32)
-    with create(FakeKeyWrapper(key), 1, budget=EncryptionBudget(1, 4)) as provider:
-        provider.encrypt(bytearray(b"one"), bytearray(64))
-        time.sleep(1.4)
-        provider.encrypt(bytearray(b"two"), bytearray(64))
-        assert provider.encryption_count == 2
-
-    with create(FakeKeyWrapper(key)) as first, create(FakeKeyWrapper(key)) as second, create(FakeKeyWrapper(os.urandom(32))) as other:
-        first.encrypt(bytearray(b"one"), bytearray(64))
-        second.encrypt(bytearray(b"two"), bytearray(64))
-        assert first.encryption_count == second.encryption_count == 2
-        assert other.encryption_count == 0
-
-    with create(FakeKeyWrapper(key)) as rebuilt:
-        assert rebuilt.encryption_count == 2
+        result = bytearray(8)
+        assert provider.decrypt(value, b"", result) == 5
+        assert result[:5] == b"value"
 
 
 def test_crossing_the_warning_threshold_raises_one_event_and_one_log_entry(spans: InMemorySpanExporter) -> None:
     logger, handler = recording_logger()
-    with create(FakeKeyWrapper(os.urandom(32)), logger=logger, budget=EncryptionBudget(2, 7919)) as provider:
+    with InMemoryCryptoProvider(AeadAlgorithm.CHACHA20_POLY1305, bytearray(os.urandom(32)), EncryptionBudget(2, 7919), logger) as provider:
         for _ in range(4):
-            provider.encrypt(bytearray(b"value"), bytearray(64))
+            provider.encrypt(bytearray(b"value"), b"", bytearray(64))
 
     warnings = [e for s in finished(spans, SpanNames.CryptoProviderManaged.ENCRYPT) for e in s.events
                 if e.name == EventNames.ENCRYPTION_BUDGET_WARNING]
@@ -536,251 +374,74 @@ def test_crossing_the_warning_threshold_raises_one_event_and_one_log_entry(spans
     assert "2 encryptions of its 7919" in entry.getMessage()
 
 
-def test_public_limits_match_the_budget_defaults() -> None:
-    assert AesGcmCryptoProvider.MAX_ENCRYPTIONS_PER_KEY == 1 << 31
-    assert AesGcmCryptoProvider.ENCRYPTION_WARNING_THRESHOLD == 1 << 28
+@pytest.mark.parametrize("algorithm", list(AeadAlgorithm))
+def test_in_memory_provider_close_zeroes_the_key_and_refuses_later_use_zeroing_the_plaintext(algorithm: AeadAlgorithm) -> None:
+    provider = InMemoryCryptoProvider.create(algorithm)
+    value = bytearray(provider.get_value_buffer_length(5))
+    provider.encrypt(bytearray(b"value"), b"", value)
+    session = provider._current_session
+    assert session is not None
+    key = session._key_buffer
+
+    provider.close()
+    provider.close()
+    assert key == bytearray(32)
+    assert provider._current_session is None
+    plaintext = bytearray(b"top secret")
+    with pytest.raises(ObjectClosedError):
+        provider.encrypt(plaintext, b"aad", bytearray(64))
+    assert plaintext == bytearray(10)
+    with pytest.raises(ObjectClosedError):
+        provider.decrypt(value, b"", bytearray(8))
 
 
-def test_fail_closed_is_the_default_and_none_opts_into_fail_open() -> None:
-    with create(FakeKeyWrapper()) as defaulted, create(FakeKeyWrapper(), max_refresh_failures=None) as fail_open:
-        assert defaulted.max_refresh_failures == 3
-        assert fail_open.max_refresh_failures is None
-        assert not defaulted.key_access_suspended
+def test_in_memory_provider_refuses_an_unknown_algorithm() -> None:
+    with pytest.raises(ValueError, match="not a supported AEAD algorithm"):
+        InMemoryCryptoProvider.create(3)  # type: ignore[arg-type]
 
 
-def test_fail_closed_suspends_after_consecutive_failures_and_resumes_on_success(spans: InMemorySpanExporter) -> None:
+def test_in_memory_providers_have_independent_keys_and_budgets() -> None:
+    with InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM) as first, InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM) as second:
+        value = bytearray(first.get_value_buffer_length(1))
+        first.encrypt(bytearray(b"x"), b"", value)
+        assert (first.encryption_count, second.encryption_count) == (1, 0)
+        with pytest.raises(AuthenticationTagMismatchError):
+            second.decrypt(value, b"", bytearray(4))
+
+
+def test_in_memory_provider_serves_concurrent_operations() -> None:
+    with InMemoryCryptoProvider.create(AeadAlgorithm.CHACHA20_POLY1305) as provider, ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda i: provider_round_trip(provider, f"value {i}".encode(), str(i).encode()), range(200)))
+    assert results == [f"value {i}".encode() for i in range(200)]
+    assert provider.encryption_count == 200
+
+
+# --- ManagedCryptoProviderFactory -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("algorithm", list(AeadAlgorithm))
+def test_factory_mints_fresh_in_memory_keys_with_its_logger(algorithm: AeadAlgorithm) -> None:
     logger, handler = recording_logger()
-    wrapper = FakeKeyWrapper(os.urandom(32))
-    with create(wrapper, 1, 2, logger) as provider:
-        ciphertext = bytearray(36)
-        provider.encrypt(bytearray(b"survives"), ciphertext)
-
-        revoked = CryptographicError("KEK revoked")
-        wrapper.throw_on_unwrap = revoked  # ticks ~1 s and ~2 s fail
-        time.sleep(2.6)
-
-        assert provider.key_access_suspended
-        plaintext = bytearray(b"x")
-        with pytest.raises(CryptographicError, match="suspended"):
-            provider.encrypt(plaintext, bytearray(64))
-        assert plaintext == bytearray(1)
-        with pytest.raises(CryptographicError):
-            provider.decrypt(ciphertext, bytearray(8))
-
-        suspended = [e for s in finished(spans, SpanNames.CryptoProviderManaged.BACKGROUND_REFRESH) for e in s.events
-                     if e.name == EventNames.KEY_ACCESS_SUSPENDED]
-        assert len(suspended) == 1
-        assert suspended[0].attributes[AttributeNames.CONSECUTIVE_FAILURES] == 2
-        failures = handler.with_event_id(HkdfGuardEventId.KEY_REFRESH_FAILED)
-        assert len(failures) == 2
-        assert all(r.levelno == logging.ERROR and r.exc_info and r.exc_info[1] is revoked for r in failures)
-        assert all("fail closed after 2 consecutive failures" in r.getMessage() for r in failures)
-        (critical,) = handler.with_event_id(HkdfGuardEventId.KEY_ACCESS_SUSPENDED)
-        assert critical.levelno == logging.CRITICAL
-
-        wrapper.throw_on_unwrap = None  # tick ~3 s succeeds
-        time.sleep(1.0)
-
-        assert not provider.key_access_suspended
-        result = bytearray(8)
-        provider.decrypt(ciphertext, result)
-        assert result == b"survives"
-        (resumed,) = handler.with_event_id(HkdfGuardEventId.KEY_ACCESS_RESUMED)
-        assert resumed.levelno == logging.INFO
-
-
-def test_fail_open_logs_every_failure_but_never_suspends() -> None:
-    logger, handler = recording_logger()
-    wrapper = FakeKeyWrapper(os.urandom(32))
-    with create(wrapper, 1, None, logger) as provider:
-        wrapper.throw_on_unwrap = CryptographicError("KEK unreachable")
-        time.sleep(2.6)
-
-        failures = handler.with_event_id(HkdfGuardEventId.KEY_REFRESH_FAILED)
-        assert len(failures) >= 2
-        assert all("fail open" in r.getMessage() for r in failures)
-        assert any("(2 consecutive)" in r.getMessage() for r in failures)
-        assert not handler.with_event_id(HkdfGuardEventId.KEY_ACCESS_SUSPENDED)
-        assert not provider.key_access_suspended
-
-        wrapper.throw_on_unwrap = None
-        time.sleep(1.2)
-        assert not handler.with_event_id(HkdfGuardEventId.KEY_ACCESS_RESUMED)
-
-
-def test_successful_refreshes_log_nothing() -> None:
-    logger, handler = recording_logger()
-    with create(FakeKeyWrapper(), 1, 1, logger):
-        time.sleep(1.3)
+    factory = ManagedCryptoProviderFactory(logger)
+    with factory.create_ephemeral(algorithm) as first, factory.create_ephemeral(algorithm) as second:
+        assert isinstance(first, InMemoryCryptoProvider)
+        assert first.algorithm is second.algorithm is algorithm
+        assert provider_round_trip(first, b"hello") == b"hello"
+        value = bytearray(first.get_value_buffer_length(1))
+        first.encrypt(bytearray(b"x"), b"", value)
+        with pytest.raises(AuthenticationTagMismatchError):
+            second.decrypt(value, b"", bytearray(4))
+        assert first._current_session is not None
+        assert first._current_session._logger is logger
     assert handler.records == []
 
 
-def test_fail_closed_counts_only_consecutive_failures() -> None:
-    wrapper = FakeKeyWrapper(os.urandom(32))
-    with create(wrapper, 1, 2) as provider:
-        wrapper.throw_on_unwrap = CryptographicError("blip")  # ~1 s fails
-        time.sleep(1.3)
-        wrapper.throw_on_unwrap = None                         # ~2 s succeeds
-        time.sleep(1.0)
-        wrapper.throw_on_unwrap = CryptographicError("blip")  # ~3 s fails
-        time.sleep(1.0)
-
-        assert wrapper.unwrap_calls >= 4
-        assert not provider.key_access_suspended
-        assert provider.encrypt(bytearray(b"still open"), bytearray(64)) == 38
-
-
-def test_close_while_suspended_reports_closed_not_suspended() -> None:
-    wrapper = FakeKeyWrapper()
-    provider = create(wrapper, 1, 1)
-    wrapper.throw_on_unwrap = CryptographicError("KEK unavailable")
-    time.sleep(1.5)
-    assert provider.key_access_suspended
-
-    provider.close()
-
-    assert not provider.key_access_suspended
-    with pytest.raises(ObjectClosedError):
-        provider.encrypt(bytearray(b"\x01"), bytearray(64))
-
-
-def test_close_while_a_refresh_is_failing_because_of_the_shutdown_does_not_raise() -> None:
-    class FailsOnShutdown(FakeKeyWrapper):
-        def __init__(self) -> None:
-            super().__init__()
-            self.refresh_started = threading.Event()
-            self.shutdown = threading.Event()
-
-        def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-            if self.unwrap_calls == 0:
-                return super().unwrap(wrapped, result)
-            self.refresh_started.set()
-            self.shutdown.wait(10)
-            raise CryptographicError("KMS connection closed during shutdown.")
-
-    wrapper = FailsOnShutdown()
-    provider = create(wrapper, 1)
-    assert wrapper.refresh_started.wait(10)
-
-    closing = threading.Thread(target=provider.close)
-    closing.start()
-    time.sleep(0.1)
-    wrapper.shutdown.set()
-    closing.join(10)
-    assert not closing.is_alive()
-
-
-def test_close_from_inside_a_key_wrapper_call_does_not_deadlock() -> None:
-    holder: list[AesGcmCryptoProvider] = []
-    closed = threading.Event()
-
-    class ClosesFromInside(FakeKeyWrapper):
-        def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-            written = super().unwrap(wrapped, result)
-            if self.unwrap_calls > 1:
-                holder[0].close()
-                closed.set()
-            return written
-
-    holder.append(create(ClosesFromInside(os.urandom(32)), 1))
-
-    assert closed.wait(10)
-    with pytest.raises(ObjectClosedError):
-        holder[0].encrypt(bytearray(b"\x01"), bytearray(64))
-
-
-def test_encrypt_zeroes_the_plaintext_on_success_failure_and_after_close() -> None:
-    provider = create(FakeKeyWrapper())
-    plaintext = bytearray(b"top secret")
-    provider.encrypt(plaintext, bytearray(64))
-    assert plaintext == bytearray(10)
-
-    plaintext = bytearray(b"top secret")
-    with pytest.raises(ValueError):
-        provider.encrypt(plaintext, bytearray(1))
-    assert plaintext == bytearray(10)
-
-    provider.close()
-    plaintext = bytearray(b"top secret")
-    with pytest.raises(ObjectClosedError):
-        provider.encrypt(plaintext, bytearray(64), aad=b"aad")
-    assert plaintext == bytearray(10)
-
-
-def test_a_failed_reveal_zeroes_what_the_wrapper_wrote() -> None:
-    captured: list[WritableBuffer] = []
-
-    class ShortWrapper(FakeKeyWrapper):
-        def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-            captured.append(result)
-            super().unwrap(wrapped, result)
-            return 16
-
-    with pytest.raises(CryptographicError):
-        create(ShortWrapper(os.urandom(32)))
-    assert bytes(captured[0]) == bytes(32)
-
-
-# --- AesGcmCryptoProviderFactory --------------------------------------------------------------
-
-
-def test_factory_creates_working_providers_passing_the_policy_through() -> None:
-    factory = AesGcmCryptoProviderFactory()
-    wrapper = FakeKeyWrapper()
-
-    with factory.create(wrapper, bytearray(WRAPPED), 60, 4) as created, factory.create_ephemeral(wrapper, 60, 5) as ephemeral, \
-            factory.create(wrapper, bytearray(WRAPPED), 60) as defaulted, factory.create(wrapper, bytearray(WRAPPED), 60, None) as fail_open:
-        assert round_trip(created) == round_trip(ephemeral) == b"top secret"
-        assert (created.max_refresh_failures, ephemeral.max_refresh_failures) == (4, 5)
-        assert defaulted.max_refresh_failures == RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES
-        assert fail_open.max_refresh_failures is None
-    assert wrapper.generate_calls == 1
-
-
-def test_factory_hands_its_logger_to_every_provider() -> None:
-    logger, handler = recording_logger()
-    factory = AesGcmCryptoProviderFactory(logger)
-    wrapper = FakeKeyWrapper()
-    with factory.create(wrapper, bytearray(WRAPPED), 1), factory.create_ephemeral(wrapper, 1):
-        wrapper.throw_on_unwrap = CryptographicError("KEK revoked")
-        time.sleep(1.4)
-        assert len(handler.with_event_id(HkdfGuardEventId.KEY_REFRESH_FAILED)) >= 2
-
-
-@pytest.mark.parametrize(("expiry", "failures"), [(0, None), (301, None), (60, 0)])
-def test_factory_refuses_bad_arguments_before_calling_the_key_wrapper(expiry: int, failures: int | None) -> None:
-    factory = AesGcmCryptoProviderFactory()
-    wrapper = FakeKeyWrapper()
-    with pytest.raises(ValueError):
-        factory.create(wrapper, bytearray(WRAPPED), expiry, failures)
-    with pytest.raises(ValueError):
-        factory.create_ephemeral(wrapper, expiry, failures)
-    assert (wrapper.unwrap_calls, wrapper.generate_calls) == (0, 0)
-
-
-def test_factory_refuses_an_impossible_wrapped_length() -> None:
-    class Oversized(FakeKeyWrapper):
-        def generate_and_wrap(self, result: WritableBuffer) -> int:
-            return len(memoryview(result)) + 1
-
-    wrapper = Oversized()
-    with pytest.raises(CryptographicError):
-        AesGcmCryptoProviderFactory().create_ephemeral(wrapper, 60)
-    assert wrapper.unwrap_calls == 0
-
-
-def test_create_blocks_only_until_a_slow_key_wrapper_answers() -> None:
-    wrapper = GatedKeyWrapper()
-    result: list[AesGcmCryptoProvider] = []
-    thread = threading.Thread(target=lambda: result.append(AesGcmCryptoProviderFactory().create_ephemeral(wrapper, 60)))
-    thread.start()
-
-    assert wrapper.started.wait(10)
-    assert not result
-    wrapper.released.set()
-    thread.join(10)
-    with result[0] as provider:
-        assert round_trip(provider) == b"top secret"
+def test_factory_opens_no_key_files_and_makes_no_native_ephemeral_keys() -> None:
+    factory = ManagedCryptoProviderFactory()
+    with pytest.raises(PlatformNotSupportedError, match="only the native library reads key files"):
+        factory.open_key_file("com.example", "/keys/v1.key", AeadAlgorithm.AES_256_GCM)
+    with pytest.raises(PlatformNotSupportedError, match="native library"):
+        factory.create_native_ephemeral("com.example", AeadAlgorithm.AES_256_GCM)
 
 
 # --- AesGcmPipelineDataProtector --------------------------------------------------------------
@@ -820,13 +481,13 @@ def test_pipeline_encrypts_a_utf8_buffer_as_it_does_the_str(plaintext: str, kind
 def test_pipeline_encrypts_a_buffer_from_a_zeroed_copy_leaving_the_callers_buffer_as_it_was(monkeypatch: pytest.MonkeyPatch) -> None:
     plaintext = bytearray("pässwörd".encode())
     seen: list[WritableBuffer] = []
-    original = AesGcmCryptoSession.encrypt
+    original = AesGcmCryptoSession.try_encrypt
 
-    def spy(session: AesGcmCryptoSession, source: WritableBuffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
+    def spy(session: AesGcmCryptoSession, source: WritableBuffer, result: WritableBuffer, *, aad: Buffer = b"") -> int | None:
         seen.append(source)
         return original(session, source, result, aad=aad)
 
-    monkeypatch.setattr(AesGcmCryptoSession, "encrypt", spy)
+    monkeypatch.setattr(AesGcmCryptoSession, "try_encrypt", spy)
     with pipeline() as protector:
         formatted = protector.encrypt(memoryview(plaintext), ID)
 
@@ -1162,163 +823,3 @@ def test_encrypt_accepts_adjacent_views_of_one_buffer() -> None:
     plaintext = bytearray(6)
     assert cipher.decrypt(view[6 : 6 + written], plaintext) == 6
     assert plaintext == b"secret"
-
-
-class ThrowingLogger(logging.Logger):
-    """A logger whose every record raises - a broken sink or filter that logging doesn't swallow."""
-
-    def handle(self, record: logging.LogRecord) -> None:
-        raise RuntimeError("logging sink is down")
-
-
-def test_fail_closed_still_suspends_at_the_limit_when_the_logger_raises() -> None:
-    wrapper = FakeKeyWrapper(os.urandom(32))
-    with create(wrapper, 1, 2, ThrowingLogger("throwing")) as provider:
-        wrapper.throw_on_unwrap = CryptographicError("KEK revoked")  # ticks ~1 s and ~2 s fail
-        time.sleep(2.6)
-        assert provider.key_access_suspended
-
-        # A raising "resumed" log can't turn a successful refresh into a failure, nor stop the refreshes.
-        wrapper.throw_on_unwrap = None  # tick ~3 s succeeds
-        time.sleep(1.0)
-        assert not provider.key_access_suspended
-
-
-class ExitingLogger(logging.Logger):
-    """A logger whose every record raises SystemExit - a handler that calls sys.exit()."""
-
-    def handle(self, record: logging.LogRecord) -> None:
-        raise SystemExit(3)
-
-
-def test_fail_closed_still_suspends_and_keeps_refreshing_when_the_logger_raises_system_exit() -> None:
-    wrapper = FakeKeyWrapper(os.urandom(32))
-    with create(wrapper, 1, 2, ExitingLogger("exiting")) as provider:
-        wrapper.throw_on_unwrap = CryptographicError("KEK revoked")  # ticks ~1 s and ~2 s fail
-        time.sleep(2.6)
-        assert provider.key_access_suspended
-
-        # The refresh thread survived the SystemExit from the "failed" and "suspended" logs.
-        wrapper.throw_on_unwrap = None  # tick ~3 s succeeds
-        time.sleep(1.0)
-        assert not provider.key_access_suspended
-
-
-def _end_the_refresh_loop(provider: AesGcmCryptoProvider) -> None:
-    def fatal() -> None:
-        raise SystemExit(4)
-
-    provider._refresh_once = fatal  # type: ignore[method-assign]
-
-
-def test_a_refresh_loop_that_ends_unexpectedly_fails_closed_and_says_so() -> None:
-    logger, handler = recording_logger()
-    with create(FakeKeyWrapper(os.urandom(32)), 1, 3, logger) as provider:
-        _end_the_refresh_loop(provider)
-        time.sleep(1.3)
-
-        assert provider.key_access_suspended
-        plaintext = bytearray(b"refused")
-        with pytest.raises(CryptographicError, match="background key refresh stopped unexpectedly"):
-            provider.encrypt(plaintext, bytearray(64))
-        assert plaintext == bytearray(len(plaintext))
-        [record] = handler.with_event_id(HkdfGuardEventId.BACKGROUND_TASK_TERMINATED)
-        assert record.levelno == logging.CRITICAL
-        assert "background key refresh stopped unexpectedly" in record.getMessage()
-        assert "Key access has been suspended" in record.getMessage()
-        assert record.exc_info and isinstance(record.exc_info[1], SystemExit)
-
-
-def test_a_refresh_loop_that_ends_unexpectedly_under_fail_open_keeps_the_key_and_says_so() -> None:
-    logger, handler = recording_logger()
-    with create(FakeKeyWrapper(os.urandom(32)), 1, None, logger) as provider:
-        _end_the_refresh_loop(provider)
-        time.sleep(1.3)
-
-        assert not provider.key_access_suspended
-        assert provider.encrypt(bytearray(b"still open"), bytearray(64)) == 38
-        [record] = handler.with_event_id(HkdfGuardEventId.BACKGROUND_TASK_TERMINATED)
-        assert "fails open" in record.getMessage()
-
-
-def test_closing_ends_the_refresh_loop_without_reporting_it_terminated() -> None:
-    logger, handler = recording_logger()
-    with create(FakeKeyWrapper(), 1, 3, logger):
-        pass
-    assert not handler.with_event_id(HkdfGuardEventId.BACKGROUND_TASK_TERMINATED)
-
-
-def test_fail_closed_counts_each_timed_out_refresh_while_the_key_wrapper_hangs_without_piling_up_calls() -> None:
-    logger, handler = recording_logger()
-    wrapper = FakeKeyWrapper(os.urandom(32))
-    gate = threading.Event()
-    with AesGcmCryptoProvider.create(wrapper, bytearray(WRAPPED), 1, 2, logger, _refresh_timeout=0.3) as provider:
-        ciphertext = bytearray(36)
-        provider.encrypt(bytearray(b"survives"), ciphertext)
-        wrapper.block = gate
-        calls_before = wrapper.unwrap_calls
-
-        # Tick ~1 s hangs and times out at ~1.3 s (failure 1); tick ~2 s finds it still running
-        # (failure 2) rather than starting another call.
-        time.sleep(2.6)
-        assert provider.key_access_suspended
-        assert wrapper.unwrap_calls == calls_before + 1
-        failures = handler.with_event_id(HkdfGuardEventId.KEY_REFRESH_FAILED)
-        assert len(failures) == 2
-        assert all(r.exc_info and isinstance(r.exc_info[1], TimeoutError) for r in failures)
-
-        # The key wrapper recovers: the abandoned call returns, its key discarded, and tick ~3 s resumes.
-        wrapper.block = None
-        gate.set()
-        time.sleep(1.0)
-        assert not provider.key_access_suspended
-        result = bytearray(8)
-        provider.decrypt(ciphertext, result)
-        assert result == b"survives"
-
-
-def test_close_between_a_refresh_starting_its_reveal_and_waiting_on_it_doesnt_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    # close runs just after the refresh started its reveal but before registering it as the one to
-    # wake: the refresh must see the provider closing rather than wait out its whole timeout.
-    wrapper = FakeKeyWrapper()
-    gate = threading.Event()
-    provider = AesGcmCryptoProvider.create(wrapper, bytearray(WRAPPED), 300, 3, _refresh_timeout=30)
-    wrapper.block = gate
-    real_reveal = provider_module._Reveal
-
-    def reveal_then_close(*args: Any) -> Any:
-        started = real_reveal(*args)
-        with provider._gate:  # what close does first, before it looks for a reveal to wake
-            provider._closed = True
-        provider._stop.set()
-        return started
-
-    monkeypatch.setattr(provider_module, "_Reveal", reveal_then_close)
-    started = time.monotonic()
-    try:
-        provider._refresh_once()
-        elapsed = time.monotonic() - started
-    finally:
-        gate.set()
-        provider._closed = False
-        provider.close()
-    assert elapsed < 2, f"the refresh waited {elapsed:.2f} s"
-    assert provider._consecutive_failures == 0  # closing isn't a failed refresh
-
-
-def test_close_does_not_wait_for_a_key_wrapper_that_hangs() -> None:
-    wrapper = FakeKeyWrapper()
-    gate = threading.Event()
-    provider = create(wrapper, 1)
-    wrapper.block = gate
-    time.sleep(1.2)  # the refresh at ~1 s is now stuck in the key wrapper
-
-    started = time.monotonic()
-    provider.close()
-    elapsed = time.monotonic() - started
-    gate.set()
-
-    assert elapsed < 0.5, f"close took {elapsed:.2f} s"
-    with pytest.raises(ObjectClosedError):
-        provider.encrypt(bytearray(b"x"), bytearray(64))
-

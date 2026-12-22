@@ -46,8 +46,8 @@ MACOS_PROVISIONING_TOOL = "hkdfguard"
 def kek_exists(service: str) -> tuple[int, bool]:
     """hkdfguard_kek_exists(const char* service, int32_t* out_exists) on the library the verified
     Windows loader loaded: the library's status, and whether the KEK exists when it is 0."""
-    from hkdfguard.keywrapping.v1._interop._kms import OK
-    from hkdfguard.keywrapping.v1._interop._windows import WindowsNativeLibraryLoader
+    from hkdfguard.native.interop._native import OK
+    from hkdfguard.native.interop._windows import WindowsNativeLibraryLoader
 
     function = WindowsNativeLibraryLoader.load().hkdfguard_kek_exists
     function.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int32)]
@@ -61,21 +61,21 @@ def windows_test_environment(default_service: str) -> tuple[str | None, str]:
     """Whether the installed Windows library reports the default test service provisioned and usable.
     ``(service, "")`` to run against it - also when the library can't answer, so that failure is
     reported - or ``(None, why)`` to skip."""
-    from hkdfguard.keywrapping.v1._interop._kms import AbstractHkdfGuardKmsLibrary
-    from hkdfguard.keywrapping.v1._interop._windows import WindowsNativeLibraryLoader
+    from hkdfguard.native.interop import NativeStatus
+    from hkdfguard.native.interop._windows import WindowsNativeLibraryLoader
 
     if not os.path.isfile(WindowsNativeLibraryLoader.installed_path()):
-        return None, f"The native KMS library is not installed at {WindowsNativeLibraryLoader.installed_path()}."
+        return None, f"The native library is not installed at {WindowsNativeLibraryLoader.installed_path()}."
     try:
         status, exists = kek_exists(default_service)
     except Exception:
         return default_service, ""
     if status == 0 and exists:
         return default_service, ""
-    if status in (0, AbstractHkdfGuardKmsLibrary.ERR_KEK_NOT_FOUND):
+    if status in (0, NativeStatus.KEK_NOT_FOUND):
         return None, (f"The test KEK '{default_service}' is not provisioned. Run scripts/provision-windows-test-key.ps1 from an elevated PowerShell, "
                       f"or set {SERVICE_VARIABLE} to a provisioned service.")
-    if status == AbstractHkdfGuardKmsLibrary.ERR_KEK_ACCESS_DENIED:
+    if status == NativeStatus.KEK_ACCESS_DENIED:
         return None, (f"The test KEK '{default_service}' exists, but this account may not use it. Add it to the HkdfGuardUsers group "
                       "(then sign out and in), or run the tests elevated.")
     return default_service, ""
@@ -83,9 +83,9 @@ def windows_test_environment(default_service: str) -> tuple[str | None, str]:
 
 def macos_installed_library() -> str | None:
     """The macOS install the loader would choose, or ``None`` when there is none."""
-    from hkdfguard.keywrapping.v1 import NativeLibraryNotFoundError
-    from hkdfguard.keywrapping.v1._interop._macos import MacOsNativeLibraryLoader
-    from hkdfguard.keywrapping.v1._interop._unix import probe
+    from hkdfguard.native.interop import NativeLibraryNotFoundError
+    from hkdfguard.native.interop._macos import MacOsNativeLibraryLoader
+    from hkdfguard.native.interop._unix import probe
 
     try:
         return MacOsNativeLibraryLoader.choose_path(probe, os.path.expanduser("~")).path
@@ -113,7 +113,7 @@ def macos_test_environment(default_service: str) -> tuple[str | None, str]:
     library from this process would. ``(service, "")`` to run against it - also when the tool can't
     answer, so that failure is reported - or ``(None, why)`` to skip."""
     if macos_installed_library() is None:
-        return None, "The macOS native KMS library is not installed."
+        return None, "The macOS native library is not installed."
     tool = macos_provisioning_tool()
     if tool is None:
         return default_service, ""
@@ -171,14 +171,31 @@ _first_call_failures: dict[str, str | None] = {}
 _first_call_lock = threading.Lock()
 
 
-def _generate_and_wrap(service: str) -> None:
-    from hkdfguard.abstractions import WrappedKeyLimits
-    from hkdfguard.keywrapping.v1 import NativeHkdfKeyWrapperV1
+def _load_native_library() -> object:
+    """The library this platform's verified loader loads."""
+    if sys.platform == "win32":
+        from hkdfguard.native.interop._windows import WindowsNativeLibraryLoader
+        return WindowsNativeLibraryLoader.load()
+    if sys.platform == "darwin":
+        from hkdfguard.native.interop._macos import MacOsNativeLibraryLoader
+        return MacOsNativeLibraryLoader.load()
+    from hkdfguard.native.interop._linux import LinuxNativeLibraryLoader
+    return LinuxNativeLibraryLoader.load()
 
-    NativeHkdfKeyWrapperV1(service).generate_and_wrap(bytearray(WrappedKeyLimits.MAX_BYTES))
+
+def generate_and_wrap(service: str) -> int:
+    """hkdfguard_generate_and_wrap_dek(const char* service, uint8_t* out, int* out_len) under
+    ``service``, on the library this platform's verified loader loaded: the library's status. A
+    native call that needs the service's KEK and leaves no key behind in this process."""
+    function = _load_native_library().hkdfguard_generate_and_wrap_dek  # type: ignore[attr-defined]
+    function.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    function.restype = ctypes.c_int
+    payload = (ctypes.c_ubyte * 1024)()
+    length = ctypes.c_int(len(payload))
+    return int(function(service.encode("utf-8"), payload, ctypes.byref(length)))
 
 
-def await_native_access(service: str, first_call: Callable[[str], object] = _generate_and_wrap, *, timeout: float = NATIVE_CALL_TIMEOUT,
+def await_native_access(service: str, first_call: Callable[[str], object] = generate_and_wrap, *, timeout: float = NATIVE_CALL_TIMEOUT,
                         platform: str = sys.platform) -> None:
     """On macOS, makes the first native call under ``service`` in a worker thread with a deadline,
     once per process, and fails the test - and every later one under that service - with what to do
@@ -338,7 +355,7 @@ def key_directory(tmp_path: Path) -> Iterator[Path]:
         yield long_path(tmp_path)
 
 
-# --- Folders TrustedFile and TrustedKeyFile accept ------------------------------------------------------
+# --- Folders TrustedFile accepts ------------------------------------------------------------------
 
 
 @functools.cache
@@ -363,7 +380,7 @@ def current_user_trust() -> KeyFileTrust:
 
 @contextmanager
 def trusted_directory() -> Iterator[Path]:
-    """A new, empty folder that TrustedFile and TrustedKeyFile accept under current_user_trust (and
+    """A new, empty folder that TrustedFile accepts under current_user_trust (and
     refuse under KeyFileTrust.ADMINISTRATORS_ONLY, unless the tests run as root), removed afterwards.
 
     On Windows, a folder under the user's temp folder, named by its long path - Windows may report the

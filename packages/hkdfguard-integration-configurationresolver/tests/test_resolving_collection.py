@@ -62,9 +62,10 @@ def test_resolved_value_is_cached_encrypted_not_as_the_sources_values(ring: KeyR
 
     max_length = collection.find_max_decrypted_length("conn")
 
-    # An AEAD bound: longer than the 32-byte resolved value it encloses.
+    # The bound comes from the encrypted value's length: at least the 32-byte resolved value it
+    # encloses, and never more than base64 padding (2 bytes) past it.
     assert max_length is not None
-    assert max_length > len(CONN)
+    assert len(CONN) <= max_length <= len(CONN) + 2
 
 
 def test_value_without_items_is_answered_by_its_source_which_is_remembered(ring: KeyRing) -> None:

@@ -1,4 +1,4 @@
-"""The Win32 calls TrustedKeyFile makes on Windows, through ctypes: the full and long form of a path
+"""The Win32 calls TrustedFile makes on Windows, through ctypes: the full and long form of a path
 (GetFullPathNameW, GetLongPathNameW), the drive type, opening and reading the file with read sharing
 only (CreateFileW, ReadFile), the opened handle's final path (GetFinalPathNameByHandleW: the file it
 actually refers to, after every symbolic link, junction, mount point and substituted drive has been
@@ -7,7 +7,7 @@ resolved, in long-name form), file attributes, and the owner and DACL of the ope
 
 kernel32 is a KnownDLL, always mapped from System32; advapi32 is loaded by its absolute System32 path
 with its dependencies resolved from System32 only, never the application directory or PATH. These
-are this package's own bindings - it doesn't depend on hkdfguard-keywrapping-v1 - and every function
+are this package's own bindings - it doesn't depend on the native library - and every function
 is given explicit argument and result types. Everything is bound on first use, so importing this
 module is safe off Windows. 64-bit Windows only.
 """

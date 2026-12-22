@@ -6,21 +6,22 @@ from typing import Any
 
 import pytest
 from hkdfguard.abstractions import (
+    AeadAlgorithm,
+    AeadValue,
     ArrayUtility,
     DataEncryptionKey,
+    EphemeralKeyStorage,
     InvalidKeyFileError,
     KeyNotFoundError,
     KeyRing,
     KeyTrackingValue,
-    KeyWrapper,
+    PlatformNotSupportedError,
     ProtectedCacheBase,
     ProtectedConfigurationPurpose,
     ProtectedReadOnlyCache,
-    RefreshFailurePolicy,
     ServiceNames,
     Utf8,
     VersionedKey,
-    WrappedKeyLimits,
     WritableBuffer,
 )
 from hkdfguard.diagnostics import HkdfGuardTelemetry
@@ -208,8 +209,8 @@ def test_purposes_refuse_an_unpaired_surrogate_and_accept_a_pair() -> None:
 
 
 def test_shared_limits_match_the_other_ports() -> None:
-    assert RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES == 3
-    assert WrappedKeyLimits.MAX_BYTES == 512
+    assert (AeadAlgorithm.AES_256_GCM, AeadAlgorithm.CHACHA20_POLY1305) == (1, 2)
+    assert (EphemeralKeyStorage.MANAGED, EphemeralKeyStorage.NATIVE) == (0, 1)
     assert ProtectedCacheBase.AAD_PREFIX == "HkdfGuard.Cache:"
     assert ProtectedConfigurationPurpose.PREFIX == "HkdfGuard.EncryptedConfiguration"
 
@@ -225,7 +226,8 @@ def test_key_tracking_value_is_immutable() -> None:
 
 
 class MaskingKey(DataEncryptionKey):
-    """A reversible stand-in for real AEAD: XORs every byte with a fixed mask."""
+    """A reversible stand-in for real AEAD in the value form: XORs every byte with a fixed mask,
+    between a zero nonce and a zero tag."""
 
     MASK = 0xA5
 
@@ -234,17 +236,31 @@ class MaskingKey(DataEncryptionKey):
         self.encrypt_aads: list[bytes] = []
         self.decrypt_aads: list[bytes] = []
 
-    def encrypt(self, plaintext: WritableBuffer, *, aad: Buffer = b"") -> bytes:
-        self.encrypt_aads.append(bytes(aad))
-        output = bytes(b ^ self.MASK for b in memoryview(plaintext).cast("B"))
-        ArrayUtility.zero_memory(plaintext)
-        return output
+    @property
+    def algorithm(self) -> AeadAlgorithm:
+        return AeadAlgorithm.AES_256_GCM
 
-    def decrypt(self, ciphertext: Buffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
+    def get_value_buffer_length(self, plaintext_length: int) -> int:
+        return AeadValue.get_length(plaintext_length)
+
+    def encrypt(self, plaintext: WritableBuffer, *, aad: Buffer = b"") -> bytes:
+        value = bytearray(self.get_value_buffer_length(len(memoryview(plaintext))))
+        return bytes(value[: self.encrypt_into(plaintext, value, aad=aad)])
+
+    def encrypt_into(self, plaintext: WritableBuffer, value: WritableBuffer, *, aad: Buffer = b"") -> int:
+        self.encrypt_aads.append(bytes(aad))
+        sealed = bytes(AeadValue.NONCE_LENGTH) + bytes(b ^ self.MASK for b in memoryview(plaintext).cast("B")) + bytes(AeadValue.TAG_LENGTH)
+        ArrayUtility.zero_memory(plaintext)
+        return AeadValue.encode(sealed, value)
+
+    def decrypt(self, value: Buffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
         self.decrypt_aads.append(bytes(aad))
         if self.throw_on_decrypt:
             raise RuntimeError("decrypt failed")
-        data = bytes(ciphertext)
+        sealed = bytearray(len(memoryview(value)))
+        length = AeadValue.try_decode(value, sealed)
+        assert length is not None
+        data = sealed[AeadValue.NONCE_LENGTH : length - AeadValue.TAG_LENGTH]
         view = memoryview(result).cast("B")
         if len(view) < len(data):
             raise ValueError("Result buffer too small.")
@@ -507,7 +523,7 @@ def test_decrypt_async_for_a_stored_name_reveals_the_value() -> None:
     cache.store("item", "héllo")
 
     assert run(decrypt_bytes_async(cache, "ITEM")) == "héllo".encode()
-    assert run(cache.find_max_decrypted_length_async("item")) == 6
+    assert run(cache.find_max_decrypted_length_async("item")) == AeadValue.get_max_plaintext_length(AeadValue.get_length(6))
     assert cache.populate_requests == []
 
 
@@ -675,19 +691,6 @@ def test_key_versions_accept_exactly_the_signed_32_bit_range() -> None:
 # --- Key files ----------------------------------------------------------------------------------
 
 
-class _MinimalKeyWrapper(KeyWrapper):
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-
-def test_a_key_wrapper_must_read_its_own_key_files_there_is_no_unchecked_default() -> None:
-    # Whoever can replace a key file chooses the DEK, so every key wrapper decides how it trusts one.
-    with pytest.raises(TypeError, match="read_key_file"):
-        _MinimalKeyWrapper()  # type: ignore[abstract]
+def test_key_file_and_platform_errors_are_what_callers_already_catch() -> None:
     assert issubclass(InvalidKeyFileError, OSError)
+    assert issubclass(PlatformNotSupportedError, RuntimeError)

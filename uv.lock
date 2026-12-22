@@ -22,7 +22,7 @@ members = [
     "hkdfguard-diagnostics",
     "hkdfguard-integration-configurationresolver",
     "hkdfguard-integration-hashicorpvault",
-    "hkdfguard-keywrapping-v1",
+    "hkdfguard-native-interop",
     "hkdfguard-options",
     "hkdfguard-options-certificate",
     "hkdfguard-pipeline",
@@ -626,7 +626,7 @@ dependencies = [
     { name = "hkdfguard-diagnostics" },
     { name = "hkdfguard-integration-configurationresolver" },
     { name = "hkdfguard-integration-hashicorpvault" },
-    { name = "hkdfguard-keywrapping-v1" },
+    { name = "hkdfguard-native-interop" },
     { name = "hkdfguard-options" },
     { name = "hkdfguard-options-certificate" },
     { name = "hkdfguard-pipeline" },
@@ -663,7 +663,7 @@ requires-dist = [
     { name = "hkdfguard-diagnostics", editable = "packages/hkdfguard-diagnostics" },
     { name = "hkdfguard-integration-configurationresolver", editable = "packages/hkdfguard-integration-configurationresolver" },
     { name = "hkdfguard-integration-hashicorpvault", editable = "packages/hkdfguard-integration-hashicorpvault" },
-    { name = "hkdfguard-keywrapping-v1", editable = "packages/hkdfguard-keywrapping-v1" },
+    { name = "hkdfguard-native-interop", editable = "packages/hkdfguard-native-interop" },
     { name = "hkdfguard-options", editable = "packages/hkdfguard-options" },
     { name = "hkdfguard-options-certificate", editable = "packages/hkdfguard-options-certificate" },
     { name = "hkdfguard-pipeline", editable = "packages/hkdfguard-pipeline" },
@@ -875,19 +875,15 @@ requires-dist = [
 ]
 
 [[package]]
-name = "hkdfguard-keywrapping-v1"
+name = "hkdfguard-native-interop"
 version = "0.9.2"
-source = { editable = "packages/hkdfguard-keywrapping-v1" }
+source = { editable = "packages/hkdfguard-native-interop" }
 dependencies = [
     { name = "cryptography" },
-    { name = "hkdfguard-abstractions" },
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "cryptography", specifier = ">=50" },
-    { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
-]
+requires-dist = [{ name = "cryptography", specifier = ">=50" }]
 
 [[package]]
 name = "hkdfguard-options"

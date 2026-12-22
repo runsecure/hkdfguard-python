@@ -1,4 +1,4 @@
-"""The Linux native KMS binding, and the loader that verifies libhkdfguard.so.1 before mapping it."""
+"""The Linux native binding, and the loader that verifies libhkdfguard.so.1 before mapping it."""
 
 from __future__ import annotations
 
@@ -11,15 +11,15 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Final
 
-from hkdfguard.keywrapping.v1._interop._elf import ElfDependencies
-from hkdfguard.keywrapping.v1._interop._kms import CpuArchitecture, KmsFunctions, NativeKmsLibrary, NativeLibraryNotFoundError
-from hkdfguard.keywrapping.v1._interop._unix import UnixFileStatus, UnixFileType, probe
+from hkdfguard.native.interop._elf import ElfDependencies
+from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, NativeFunctions, NativeLibraryNotFoundError
+from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType, probe
 
 
 class LinuxNativeLibraryLoader:
-    """Loads the Linux native KMS library from its package's install location and nowhere else. The
-    library receives every plaintext DEK on unwrap and chooses every "random" DEK on
-    generate-and-wrap, and the tpm2-tss library it loads receives every ECDH shared secret, so
+    """Loads the Linux native library from its package's install location and nowhere else. The
+    library receives every plaintext it encrypts and every secret it reveals, and chooses every
+    "random" key it generates, and the tpm2-tss library it loads receives every ECDH shared secret, so
     loading an impostor of either would hand over every key. ``ctypes.CDLL`` of a bare name would
     search LD_LIBRARY_PATH; this loader replaces that search.
 
@@ -123,7 +123,7 @@ class LinuxNativeLibraryLoader:
             try:
                 library = ctypes.CDLL(path, mode=os.RTLD_NOW | os.RTLD_LOCAL)  # type: ignore[attr-defined,unused-ignore]
             except OSError as error:
-                raise NativeLibraryNotFoundError(f"The HkdfGuard native KMS library '{path}' passed verification but could not be loaded: "
+                raise NativeLibraryNotFoundError(f"The HkdfGuard native library '{path}' passed verification but could not be loaded: "
                                                  f"{error}") from error
             try:
                 export = getattr(library, cls.PROBE_EXPORT, None)
@@ -146,7 +146,7 @@ class LinuxNativeLibraryLoader:
         triplets = {CpuArchitecture.X64: "x86_64-linux-gnu", CpuArchitecture.ARM64: "aarch64-linux-gnu"}
         triplet = triplets.get(architecture)
         if triplet is None:
-            raise OSError(errno.ENOTSUP, "The HkdfGuard native KMS library is built for x64 and arm64 Linux only; "
+            raise OSError(errno.ENOTSUP, "The HkdfGuard native library is built for x64 and arm64 Linux only; "
                                          f"this process is {architecture.value}.")
         return [f"/usr/lib/{triplet}/{cls.FILE_NAME}", f"{cls.LIB64_DIRECTORY}/{cls.FILE_NAME}"]
 
@@ -167,7 +167,7 @@ class LinuxNativeLibraryLoader:
                                       f"{error}); refusing to guess or to fall back to another location.")
 
         locations = " or ".join(f"'{candidate}'" for candidate in candidates)
-        raise NativeLibraryNotFoundError("The HkdfGuard native KMS library is not installed. Install the libhkdfguard1 package "
+        raise NativeLibraryNotFoundError("The HkdfGuard native library is not installed. Install the libhkdfguard1 package "
                                          f"(hkdfguard-libs on RPM distributions); it is loaded only from {locations}.")
 
     @classmethod
@@ -612,30 +612,14 @@ def _dlclose(handle: int) -> None:
     library.dlclose(handle)
 
 
-class LinuxHkdfGuardKmsLibrary(NativeKmsLibrary):
+class LinuxNativeLibrary(BoundNativeLibrary):
     """Binds libhkdfguard.so.1 from the libhkdfguard1 package, loaded only from its install location
     after the checks in :class:`LinuxNativeLibraryLoader`. It holds the per-service KEK on the
     strongest provider the root-owned policy allows - TPM2, PKCS#11 or an external secret file. No
     call creates a KEK: ``hkdfguard provision --service-name <name>`` (/usr/bin/hkdfguard) must
-    create it first, or wrap fails with ERR_KEK_NOT_FOUND."""
+    create it first, or every call fails with KEK_NOT_FOUND."""
 
-    _PLATFORM_DESCRIPTIONS: Final[dict[int, str]] = {
-        NativeKmsLibrary.ERR_PROVIDER_UNAVAILABLE:
-            "no KEK provider could be reached: no usable TPM, PKCS#11 token or external secret under /etc/hkdfguard/policy.toml",
-        NativeKmsLibrary.ERR_PROVIDER_ERROR:
-            "a KEK provider was reached but failed (policy file, secret file permissions, TPM or token error); the native library's log names the reason",
-        NativeKmsLibrary.ERR_POLICY_INVALID:
-            "/etc/hkdfguard/policy.toml can't be used: unparsable, an invalid or contradictory setting, insecure ownership or permissions, "
-            "or a provider this build lacks",
-        NativeKmsLibrary.ERR_KEK_NOT_FOUND: "no KEK is provisioned for this service; run hkdfguard provision",
-        NativeKmsLibrary.ERR_KEK_FINGERPRINT_MISMATCH:
-            "the payload was wrapped under a different KEK than this service's current one: another service, or the KEK or TPM derivation secret "
-            "has changed",
-        NativeKmsLibrary.ERR_PROCESS_HARDENING_FAILED: "process hardening failed: core dumps or ptrace access could not be disabled",
-    }
+    PLATFORM = "linux"
 
-    def describe_status(self, status: int) -> str | None:
-        return self._PLATFORM_DESCRIPTIONS.get(status) or super().describe_status(status)
-
-    def _bind(self) -> KmsFunctions:
-        return KmsFunctions(LinuxNativeLibraryLoader.load())
+    def _bind(self) -> NativeFunctions:
+        return NativeFunctions(LinuxNativeLibraryLoader.load())

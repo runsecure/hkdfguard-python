@@ -18,9 +18,9 @@ from typing import ClassVar
 
 import pytest
 from hkdfguard import abstractions
-from hkdfguard.abstractions import KeyNotFoundError, KeyWrapper, PipelineDataProtector, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, KeyNotFoundError, PipelineDataProtector
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError, SecretJsonBody, SecretValueReceiver
-from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider, AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector, InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
@@ -424,7 +424,7 @@ class TestSecretPipelineWriter(SecretPipelineWriterContract):
         """FilePerSecretCache over ``folder``, with a ring holding the protector's key as it will once wrapped and registered."""
         key = bytearray(base64.b64decode(bytes(self.protector.get_key_as_base64())))
         with DefaultKeyRing(DefaultFormatProvider()) as ring:
-            ring.add(KEY_VERSION, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(key), b"wrapped", 60)))
+            ring.add(KEY_VERSION, DataEncryptionKey(InMemoryCryptoProvider._from_dek(AeadAlgorithm.AES_256_GCM, bytearray(key))))
             cache = FilePerSecretCache(folder, current_user_trust(), ring, DefaultFormatProvider())
             for name, value in expected.items():
                 result = bytearray(64)
@@ -441,26 +441,6 @@ def system_tar() -> str:
     if path is None:
         pytest.skip("No tar to unpack with.")
     return path
-
-
-class FixedKeyWrapper(KeyWrapper):
-    """Reveals one fixed key: the pipeline's, as the wrap tool would have wrapped it."""
-
-    def __init__(self, key: bytearray) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
 
 
 class TestReceiver:

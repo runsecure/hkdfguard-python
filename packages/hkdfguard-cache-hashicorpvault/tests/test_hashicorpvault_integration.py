@@ -29,12 +29,11 @@ import ssl
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 
 import pytest
-from hkdfguard.abstractions import KeyWrapper, ProtectedReadOnlyCache, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, ProtectedReadOnlyCache
 from hkdfguard.cache.hashicorpvault import HashiCorpVaultSecretCache, HashiCorpVaultSecretCacheOptions
-from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.integration.hashicorpvault import StaticVaultToken
@@ -117,24 +116,6 @@ def expected_members() -> list[tuple[str, str]]:
     return members
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Any, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Any, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 def ssl_context() -> ssl.SSLContext | None:
     # A context trusting HKDFGUARD_TEST_VAULT_CACERT, and only it, when set; otherwise the cache's
     # default, the system's trust store.
@@ -149,7 +130,7 @@ def cache() -> Iterator[HashiCorpVaultSecretCache]:
         pytest.fail(f"Set {TOKEN_VARIABLE} in the environment (never in {SETTINGS_FILE}) to a token allowed to read {SECRET_NAME_VARIABLE}.")
 
     with DefaultKeyRing(DefaultFormatProvider()) as ring:
-        ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+        ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
         protector = ring.create_protector(HashiCorpVaultSecretCache.TOKEN_PURPOSE)
         provider = StaticVaultToken.protect(protector, token)
         del token

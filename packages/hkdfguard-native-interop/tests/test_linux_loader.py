@@ -18,12 +18,11 @@ import tempfile
 from collections.abc import Mapping
 
 import pytest
-from hkdfguard.keywrapping.v1 import NativeLibraryNotFoundError
-from hkdfguard.keywrapping.v1._interop import _linux
-from hkdfguard.keywrapping.v1._interop._elf import ElfDependencies
-from hkdfguard.keywrapping.v1._interop._kms import OK, CpuArchitecture
-from hkdfguard.keywrapping.v1._interop._linux import LinuxHkdfGuardKmsLibrary, LinuxNativeLibraryLoader
-from hkdfguard.keywrapping.v1._interop._unix import UnixFileStatus, UnixFileType, probe
+from hkdfguard.native.interop import NativeLibraryNotFoundError, _linux
+from hkdfguard.native.interop._elf import ElfDependencies
+from hkdfguard.native.interop._linux import LinuxNativeLibrary, LinuxNativeLibraryLoader
+from hkdfguard.native.interop._native import CpuArchitecture
+from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType, probe
 
 Loader = LinuxNativeLibraryLoader
 
@@ -515,7 +514,7 @@ def test_the_binding_loads_through_the_verified_loader(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(LinuxNativeLibraryLoader, "load", load)
     with pytest.raises(PermissionError) as error:
-        LinuxHkdfGuardKmsLibrary().wrap_dek("svc", bytes(32), bytearray(512))
+        LinuxNativeLibrary().load()
     assert error.value is refused
 
 
@@ -933,7 +932,7 @@ def test_without_the_package_the_loader_and_the_binding_report_it_not_installed(
     with pytest.raises(NativeLibraryNotFoundError, match="libhkdfguard1"):
         Loader.load()
     with pytest.raises(NativeLibraryNotFoundError):
-        LinuxHkdfGuardKmsLibrary().wrap_dek("svc", bytes(32), bytearray(512))
+        LinuxNativeLibrary().load()
 
 
 @installed_linux_library_only
@@ -950,11 +949,8 @@ def test_the_installed_library_loads_through_the_verified_loader_and_answers_the
     assert library is not None
     assert Loader.load() is library  # once per process
 
-    # Through the binding: a wrap for a service nobody provisioned. Whatever this host's providers
-    # say, the answer is a status code the binding can describe - never a load failure.
-    binding = LinuxHkdfGuardKmsLibrary()
-    status = binding.wrap_dek("hkdfguard.loadertest.unprovisioned", bytes(32), bytearray(512)).status
-    assert status == OK or binding.describe_status(status) is not None, f"undescribed status {status}"
+    # Through the binding: it binds against the verified library - never a load failure.
+    LinuxNativeLibrary().load()
 
     # And the dynamic linker places the export in the verified file.
     export = getattr(library, Loader.PROBE_EXPORT)

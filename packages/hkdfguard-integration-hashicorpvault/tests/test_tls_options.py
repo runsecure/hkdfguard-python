@@ -22,8 +22,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
-from hkdfguard.abstractions import DataProtector, KeyWrapper, WritableBuffer
-from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider
+from hkdfguard.abstractions import AeadAlgorithm, DataProtector
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.integration.hashicorpvault import VaultTlsOptions, _tls
@@ -102,28 +102,10 @@ def pki(tmp_path_factory: pytest.TempPathFactory) -> Pki:
                tmp_path_factory.mktemp("pki"))
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Any, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Any, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 @pytest.fixture
 def protector() -> Iterator[DataProtector]:
     ring = DefaultKeyRing(DefaultFormatProvider())
-    ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+    ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
     yield ring.create_protector(VaultTlsOptions.PASSWORD_PURPOSE)
     ring.close()
 
@@ -304,7 +286,7 @@ def test_an_unprotected_password_is_refused_without_quoting_or_chaining(pki: Pki
 
 def test_a_password_protected_for_another_purpose_is_refused(pki: Pki, protector: DataProtector) -> None:
     ring = DefaultKeyRing(DefaultFormatProvider())
-    ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+    ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
     try:
         other = ring.create_protector("another purpose").encrypt(PASSWORD)
     finally:

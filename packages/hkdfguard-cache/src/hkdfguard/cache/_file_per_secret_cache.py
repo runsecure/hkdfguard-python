@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from typing import Final
 
 from hkdfguard.abstractions import (
+    AeadValue,
     ArrayUtility,
     EncryptedFormatProvider,
     KeyRing,
@@ -155,7 +156,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         :raises PermissionError: the file's location isn't trusted, or this account may not read it
         """
         value = self._get_value(name)
-        return None if value is None else len(value.value)
+        return None if value is None else AeadValue.get_max_plaintext_length(len(value.value))
 
     async def decrypt_async(self, name: str, result: WritableBuffer) -> int:
         """:meth:`decrypt`, reading a file not yet loaded in a worker thread.
@@ -172,7 +173,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         :raises TypeError: ``name`` is ``None``
         """
         value = await self._get_value_async(name)
-        return None if value is None else len(value.value)
+        return None if value is None else AeadValue.get_max_plaintext_length(len(value.value))
 
     @contextmanager
     def _decrypt_span(self, name: str) -> Iterator[None]:
@@ -239,7 +240,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         # Decrypts value once into a buffer that is zeroed at once, so only a value that authenticates
         # under name - and a key version the ring holds - is ever cached. AEAD ciphertext is never
         # shorter than its plaintext, so the buffer is always large enough.
-        plaintext = bytearray(len(value.value))
+        plaintext = bytearray(AeadValue.get_max_plaintext_length(len(value.value)))
         try:
             self._decrypt_value(name, value, plaintext)
         finally:

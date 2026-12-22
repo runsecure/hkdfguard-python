@@ -1,0 +1,256 @@
+"""The macOS loader's decisions on simulated filesystems: these run everywhere. The system-call layer
+against the real filesystem and Security framework is in test_macos_native.py."""
+
+from __future__ import annotations
+
+import errno
+from dataclasses import replace
+
+import pytest
+from hkdfguard.native.interop import NativeLibraryNotFoundError
+from hkdfguard.native.interop._macos import MacOsNativeLibraryLoader
+from hkdfguard.native.interop._native import CpuArchitecture
+from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType
+
+# --- macOS loader policy, on simulated filesystems (runs everywhere) --------------------------
+
+ROOT, USER, OTHER_USER, WHEEL, ADMIN, STAFF = 0, 501, 502, 0, 80, 20
+HOME = "/Users/dev"
+
+
+def d(owner: int, group: int, mode: int) -> UnixFileStatus:
+    return UnixFileStatus(owner, group, mode, UnixFileType.DIRECTORY)
+
+
+def f(owner: int, group: int, mode: int) -> UnixFileStatus:
+    return UnixFileStatus(owner, group, mode, UnixFileType.REGULAR_FILE)
+
+
+def system_install() -> dict[str, UnixFileStatus]:
+    return {"/": d(ROOT, WHEEL, 0o755), "/Library": d(ROOT, WHEEL, 0o755), "/Library/Application Support": d(ROOT, ADMIN, 0o775),
+            "/Library/Application Support/HkdfGuard": d(ROOT, WHEEL, 0o755), "/Library/Application Support/HkdfGuard/v1": d(ROOT, WHEEL, 0o755),
+            MacOsNativeLibraryLoader.system_path(): f(ROOT, WHEEL, 0o644)}
+
+
+def user_install() -> dict[str, UnixFileStatus]:
+    return {"/": d(ROOT, WHEEL, 0o755), "/Users": d(ROOT, ADMIN, 0o755), HOME: d(USER, STAFF, 0o755),
+            f"{HOME}/.hkdfguard": d(USER, STAFF, 0o700), f"{HOME}/.hkdfguard/v1": d(USER, STAFF, 0o700),
+            MacOsNativeLibraryLoader.user_path(HOME): f(USER, STAFF, 0o644)}
+
+
+def verify_system(fs: dict[str, UnixFileStatus]) -> None:
+    MacOsNativeLibraryLoader.verify_location(MacOsNativeLibraryLoader.system_path(), fs.__getitem__, [ROOT])
+
+
+def verify_user(fs: dict[str, UnixFileStatus]) -> None:
+    MacOsNativeLibraryLoader.verify_location(MacOsNativeLibraryLoader.user_path(HOME), fs.__getitem__, [ROOT, USER])
+
+
+@pytest.mark.parametrize("version", ["13.0", "15.4", "26.0", "14.7.1"])
+def test_arm64_on_macos_13_or_later_is_supported(version: str) -> None:
+    MacOsNativeLibraryLoader.require_supported_platform(CpuArchitecture.ARM64, version)
+
+
+def test_x64_and_other_architectures_and_old_macos_are_refused() -> None:
+    with pytest.raises(OSError, match="Rosetta"):
+        MacOsNativeLibraryLoader.require_supported_platform(CpuArchitecture.X64, "15.0")
+    for arch in (CpuArchitecture.X86, CpuArchitecture.ARM, CpuArchitecture.OTHER):
+        with pytest.raises(OSError, match=arch.value):
+            MacOsNativeLibraryLoader.require_supported_platform(arch, "15.0")
+    with pytest.raises(OSError, match=r"macOS 13 or later; this is macOS 12\.7\.6"):
+        MacOsNativeLibraryLoader.require_supported_platform(CpuArchitecture.ARM64, "12.7.6")
+
+
+def test_the_two_locations_are_the_agreed_paths() -> None:
+    assert MacOsNativeLibraryLoader.system_path() == "/Library/Application Support/HkdfGuard/v1/libhkdfguard.dylib"
+    assert MacOsNativeLibraryLoader.user_path("/Users/dev") == MacOsNativeLibraryLoader.user_path("/Users/dev/") \
+        == "/Users/dev/.hkdfguard/v1/libhkdfguard.dylib"
+
+
+def test_choose_path_prefers_the_system_install_and_falls_back_only_when_it_is_absent() -> None:
+    assert MacOsNativeLibraryLoader.choose_path(lambda p: 0, HOME).is_system
+    user = MacOsNativeLibraryLoader.user_path(HOME)
+    for absent in (errno.ENOENT, errno.ENOTDIR):
+        choice = MacOsNativeLibraryLoader.choose_path(lambda p, a=absent: 0 if p == user else a, HOME)  # type: ignore[misc]
+        assert (choice.path, choice.is_system) == (user, False)
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, 62, errno.EIO])
+def test_a_system_install_that_cannot_be_examined_is_refused_without_falling_back(error: int) -> None:
+    probed: list[str] = []
+
+    def probe(path: str) -> int:
+        probed.append(path)
+        return error
+
+    with pytest.raises(PermissionError, match=f"errno {error}"):
+        MacOsNativeLibraryLoader.choose_path(probe, HOME)
+    assert probed == [MacOsNativeLibraryLoader.system_path()]
+
+
+@pytest.mark.parametrize("home", [HOME, "", "relative/home"])
+def test_with_neither_install_usable_both_locations_are_named(home: str) -> None:
+    with pytest.raises(NativeLibraryNotFoundError) as error:
+        MacOsNativeLibraryLoader.choose_path(lambda p: 0 if not p.startswith("/") else errno.ENOENT, home)
+    assert MacOsNativeLibraryLoader.system_path() in str(error.value)
+    assert ".hkdfguard/v1/libhkdfguard.dylib" in str(error.value)
+
+
+@pytest.mark.parametrize(("path", "parent"), [("/a/b/c.dylib", "/a/b"), ("/a/b/", "/a"), ("/a", "/"), ("/", None)])
+def test_parent_of_walks_up_to_root(path: str, parent: str | None) -> None:
+    assert MacOsNativeLibraryLoader.parent_of(path) == parent
+
+
+def test_standard_installs_pass() -> None:
+    verify_system(system_install())
+    verify_user(user_install())
+
+
+def test_ownership_and_write_permission_rules() -> None:
+    fs = system_install()
+    fs["/Library/Application Support/HkdfGuard/v1"] = d(USER, STAFF, 0o755)
+    with pytest.raises(PermissionError, match=r"owned by uid 501.*owned by root\."):
+        verify_system(fs)
+
+    fs = user_install()
+    fs[MacOsNativeLibraryLoader.user_path(HOME)] = f(OTHER_USER, STAFF, 0o644)
+    with pytest.raises(PermissionError, match="root or the current user"):
+        verify_user(fs)
+
+    fs = user_install()
+    fs[f"{HOME}/.hkdfguard"] = d(USER, STAFF, 0o702)
+    with pytest.raises(PermissionError, match="writable by every user"):
+        verify_user(fs)
+
+    fs = user_install()
+    fs[HOME] = d(USER, STAFF, 0o775)
+    with pytest.raises(PermissionError, match="writable by group 20"):
+        verify_user(fs)
+
+
+def test_only_the_shared_system_directories_may_be_admin_writable() -> None:
+    for directory in ("/", "/Library", "/Library/Application Support"):
+        fs = system_install()
+        fs[directory] = d(ROOT, ADMIN, 0o775)
+        verify_system(fs)
+
+    fs = system_install()
+    fs["/Library/Application Support"] = d(ROOT, STAFF, 0o775)
+    with pytest.raises(PermissionError):
+        verify_system(fs)
+
+    for directory in ("/Library/Application Support/HkdfGuard", "/Library/Application Support/HkdfGuard/v1"):
+        for group in (WHEEL, ADMIN):
+            fs = system_install()
+            fs[directory] = d(ROOT, group, 0o775)
+            with pytest.raises(PermissionError, match=f"'{directory}' is writable by group {group}"):
+                verify_system(fs)
+
+    fs = system_install()
+    fs[MacOsNativeLibraryLoader.system_path()] = f(ROOT, ADMIN, 0o664)
+    with pytest.raises(PermissionError):
+        verify_system(fs)
+
+    fs = user_install()
+    fs["/Users"] = d(ROOT, ADMIN, 0o775)
+    verify_user(fs)
+    fs[HOME] = d(ROOT, ADMIN, 0o775)
+    with pytest.raises(PermissionError):
+        verify_user(fs)
+
+
+@pytest.mark.parametrize("kind", [UnixFileType.SYMBOLIC_LINK, UnixFileType.DIRECTORY, UnixFileType.OTHER])
+def test_the_library_must_be_a_regular_file_and_its_parents_real_directories(kind: UnixFileType) -> None:
+    fs = system_install()
+    fs[MacOsNativeLibraryLoader.system_path()] = UnixFileStatus(ROOT, WHEEL, 0o644, kind)
+    with pytest.raises(PermissionError, match=rf"\(it is a {kind.value}\)"):
+        verify_system(fs)
+
+    fs = user_install()
+    fs[f"{HOME}/.hkdfguard"] = UnixFileStatus(USER, STAFF, 0o755, UnixFileType.SYMBOLIC_LINK)
+    with pytest.raises(PermissionError, match=r"is not a directory \(it is a symbolic link\)"):
+        verify_user(fs)
+
+
+def identified(fs: dict[str, UnixFileStatus]) -> dict[str, UnixFileStatus]:
+    # Each path a file of its own (device and inode), last changed at the same moment.
+    return {path: replace(status, device=1, inode=number, changed_ns=1_000) for number, (path, status) in enumerate(fs.items(), start=2)}
+
+
+def test_a_path_that_stayed_the_same_from_the_checks_to_the_load_is_accepted() -> None:
+    fs = identified(user_install())
+    path = MacOsNativeLibraryLoader.user_path(HOME)
+    verified = MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT, USER])
+    assert next(iter(verified)) == path and set(verified) == set(fs)
+
+    # The shared folders above the install change for reasons of their own: only which they are counts.
+    for shared in ("/", "/Users", HOME):
+        fs[shared] = replace(fs[shared], changed_ns=2_000)
+    MacOsNativeLibraryLoader.verify_unchanged(verified, MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT, USER]))
+
+
+def test_a_library_or_folder_replaced_between_the_checks_and_the_load_is_refused() -> None:
+    path = MacOsNativeLibraryLoader.user_path(HOME)
+    for replaced in (path, f"{HOME}/.hkdfguard/v1", f"{HOME}/.hkdfguard", HOME, "/Users", "/"):
+        fs = identified(user_install())
+        verified = MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT, USER])
+        fs[replaced] = replace(fs[replaced], inode=99)  # another file by the same name
+        with pytest.raises(PermissionError, match=rf"'{replaced}' changed while"):
+            MacOsNativeLibraryLoader.verify_unchanged(verified, MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT, USER]))
+
+
+def test_a_library_swapped_and_put_back_between_the_checks_and_the_load_is_refused() -> None:
+    # Moved away and back, the genuine file is the same file again - but a rename changed it, and its folder.
+    path = MacOsNativeLibraryLoader.system_path()
+    for touched in (path, "/Library/Application Support/HkdfGuard/v1", "/Library/Application Support/HkdfGuard"):
+        fs = identified(system_install())
+        verified = MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT])
+        fs[touched] = replace(fs[touched], changed_ns=2_000)
+        with pytest.raises(PermissionError, match=rf"'{touched}' changed while"):
+            MacOsNativeLibraryLoader.verify_unchanged(verified, MacOsNativeLibraryLoader.verify_location(path, fs.__getitem__, [ROOT]))
+
+    verified = MacOsNativeLibraryLoader.verify_location(path, identified(system_install()).__getitem__, [ROOT])
+    with pytest.raises(PermissionError, match="changed while"):
+        MacOsNativeLibraryLoader.verify_unchanged(verified, {})
+
+
+def test_the_code_requirement_pins_the_hkdfguard_team_and_any_failure_is_refused() -> None:
+    assert MacOsNativeLibraryLoader.CODE_REQUIREMENT == (
+        'identifier "libhkdfguard" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists'
+        ' and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "MFW3T8R8J3"')
+    checked: list[str] = []
+    MacOsNativeLibraryLoader.verify_signature("/x.dylib", lambda p, r: checked.append(r) or 0)  # type: ignore[func-returns-value]
+    assert checked == [MacOsNativeLibraryLoader.CODE_REQUIREMENT]
+    for status in (-67050, -67062):
+        with pytest.raises(PermissionError, match=rf"MFW3T8R8J3.*OSStatus {status}"):
+            MacOsNativeLibraryLoader.verify_signature("/x.dylib", lambda p, r, s=status: s)  # type: ignore[misc]
+
+
+def test_dyld_library_path_shadowing_is_refused_and_only_that_variable_is_read() -> None:
+    for search_path in (None, "", "/opt/lib:/usr/local/lib"):
+        MacOsNativeLibraryLoader.refuse_shadowing(lambda n, s=search_path: s if n == "DYLD_LIBRARY_PATH" else None, lambda p: False)  # type: ignore[misc]
+    for search_path in ("/tmp/decoy", "/opt/lib:/tmp/decoy/:/usr/local/lib"):
+        with pytest.raises(PermissionError, match=r"/tmp/decoy/libhkdfguard\.dylib.*DYLD_LIBRARY_PATH"):
+            MacOsNativeLibraryLoader.refuse_shadowing(lambda n, s=search_path: s if n == "DYLD_LIBRARY_PATH" else None,  # type: ignore[misc]
+                                                      lambda p: p == "/tmp/decoy/libhkdfguard.dylib")
+    asked: list[str] = []
+    MacOsNativeLibraryLoader.refuse_shadowing(asked.append, lambda p: True)
+    assert asked == [*MacOsNativeLibraryLoader.REFUSED_DYLD_VARIABLES, "DYLD_LIBRARY_PATH"]
+
+
+@pytest.mark.parametrize("variable", ["DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH",
+                                      "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX"])
+def test_a_dyld_variable_that_injects_or_substitutes_code_refuses_the_load(variable: str) -> None:
+    with pytest.raises(PermissionError, match=variable):
+        MacOsNativeLibraryLoader.refuse_shadowing(lambda n: "/tmp/inject.dylib" if n == variable else None, lambda p: False)
+    # Set but empty is the same as unset.
+    MacOsNativeLibraryLoader.refuse_shadowing(lambda n: "" if n == variable else None, lambda p: False)
+
+
+def test_the_loaded_image_must_be_the_verified_file() -> None:
+    system = MacOsNativeLibraryLoader.system_path()
+    MacOsNativeLibraryLoader.verify_loaded_image(system, system)
+    with pytest.raises(PermissionError, match="unloaded"):
+        MacOsNativeLibraryLoader.verify_loaded_image(system, "/tmp/decoy/libhkdfguard.dylib")
+    with pytest.raises(PermissionError, match=MacOsNativeLibraryLoader.PROBE_EXPORT):
+        MacOsNativeLibraryLoader.verify_loaded_image(system, None)

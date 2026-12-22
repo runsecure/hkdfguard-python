@@ -32,7 +32,6 @@ class SpanNames:
     class CryptoProviderManaged:
         ENCRYPT: Final = "hkdfguard.crypto_provider_managed.encrypt"
         DECRYPT: Final = "hkdfguard.crypto_provider_managed.decrypt"
-        BACKGROUND_REFRESH: Final = "hkdfguard.crypto_provider_managed.background_refresh"
 
     class EncryptedConfiguration:
         DECRYPT: Final = "hkdfguard.encrypted_configuration.decrypt"
@@ -53,7 +52,10 @@ class AttributeNames:
     RESULT: Final = "hkdfguard.result"
     ENCRYPTION_COUNT: Final = "hkdfguard.encryption_count"
     ENCRYPTION_LIMIT: Final = "hkdfguard.encryption_limit"
-    CONSECUTIVE_FAILURES: Final = "hkdfguard.consecutive_failures"
+    ALGORITHM: Final = "hkdfguard.algorithm"
+    """The AEAD a key is used with, by its .NET AeadAlgorithm name ("Aes256Gcm", "ChaCha20Poly1305"), as every port writes it."""
+    TRIGGER: Final = "hkdfguard.trigger"
+    """What started an ephemeral key rotation: "schedule" (the timer) or "limit" (the current key refused to encrypt)."""
 
 
 class EventNames:
@@ -64,9 +66,6 @@ class EventNames:
 
     ENCRYPTION_BUDGET_WARNING: Final = "hkdfguard.encryption_budget_warning"
     """Raised once, on the encrypt span that crosses a key's encryption-count warning threshold."""
-
-    KEY_ACCESS_SUSPENDED: Final = "hkdfguard.key_access_suspended"
-    """Raised on the background-refresh span whose failure reached the consecutive-failure limit."""
 
 
 class MetricNames:

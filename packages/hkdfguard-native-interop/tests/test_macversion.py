@@ -7,8 +7,8 @@ import struct
 from pathlib import Path
 
 import pytest
-from hkdfguard.keywrapping.v1 import NativeLibraryNotFoundError
-from hkdfguard.keywrapping.v1._interop._macos import MacOsNativeLibraryLoader as Loader
+from hkdfguard.native.interop import NativeLibraryNotFoundError
+from hkdfguard.native.interop._macos import MacOsNativeLibraryLoader as Loader
 
 ARM64 = 0x0100000C
 X86_64 = 0x01000007

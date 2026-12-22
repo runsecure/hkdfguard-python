@@ -6,6 +6,7 @@ import threading
 from collections.abc import Buffer, Iterator
 from contextlib import contextmanager
 
+from hkdfguard.abstractions._aead_value import AeadValue
 from hkdfguard.abstractions._buffers import ArrayUtility, Utf8, WritableBuffer
 from hkdfguard.abstractions._interfaces import KeyRing, KeyTrackingValue, ProtectedReadOnlyCache
 from hkdfguard.abstractions._rules import ascii_upper
@@ -123,7 +124,7 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
 
     def find_max_decrypted_length(self, name: str) -> int | None:
         entry = self._find_entry(name)
-        return None if entry is None else len(entry.value)
+        return None if entry is None else AeadValue.get_max_plaintext_length(len(entry.value))
 
     async def decrypt_async(self, name: str, result: WritableBuffer) -> int:
         """:raises KeyNotFoundError: the entry's key version is no longer in the ring"""
@@ -135,7 +136,7 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
 
     async def find_max_decrypted_length_async(self, name: str) -> int | None:
         entry = await self._find_entry_async(name)
-        return None if entry is None else len(entry.value)
+        return None if entry is None else AeadValue.get_max_plaintext_length(len(entry.value))
 
     @contextmanager
     def _decrypt_span(self, name: str) -> Iterator[None]:

@@ -2,18 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import threading
 import time
-from collections.abc import Awaitable, Buffer, Callable, Coroutine, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
-from hkdfguard.abstractions import KeyRing, KeyWrapper, ProtectedReadOnlyCache, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, KeyRing, ProtectedReadOnlyCache, WritableBuffer
 from hkdfguard.cache import InvalidSecretDataError, ProtectedCache, ProtectedCacheCollection, RemoteSecretCache, SecretNameMatching, SecretValueSink
 from hkdfguard.cache._secret_names import entry_name, secret_name
-from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, MetricNames, SpanNames
@@ -27,28 +26,10 @@ from opentelemetry.trace import StatusCode
 # --- Helpers ----------------------------------------------------------------------------------
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 @pytest.fixture
 def ring() -> Iterator[DefaultKeyRing]:
     with DefaultKeyRing(DefaultFormatProvider()) as ring:
-        ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+        ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
         yield ring
 
 

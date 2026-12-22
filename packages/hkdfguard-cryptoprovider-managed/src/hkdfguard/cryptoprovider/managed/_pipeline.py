@@ -7,19 +7,20 @@ import threading
 from collections.abc import Buffer
 
 from hkdfguard.abstractions import (
+    AeadValue,
     ArrayUtility,
     AsyncBinaryDestination,
     BinaryDestination,
     EncryptedFormatProvider,
     KeyNotFoundError,
-    KeyTrackingValue,
     ObjectClosedError,
     PipelineDataProtector,
     ProtectedConfigurationPurpose,
     Utf8,
     WritableBuffer,
 )
-from hkdfguard.cryptoprovider.managed._session import KEY_LENGTH, NONCE_SIZE, TAG_SIZE, AesGcmCryptoSession, EncryptionBudget
+from hkdfguard.cryptoprovider.managed._in_memory import open_value, seal
+from hkdfguard.cryptoprovider.managed._session import KEY_LENGTH, AesGcmCryptoSession, EncryptionBudget
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
 
 _BASE64_ALPHABET = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -195,9 +196,11 @@ class AesGcmPipelineDataProtector(PipelineDataProtector):
             aad = ProtectedConfigurationPurpose.aad_for(secret_identifier)
             plaintext_bytes = Utf8.encode(text) if text is not None else _copy_utf8(source)
             try:
-                ciphertext = bytearray(NONCE_SIZE + len(plaintext_bytes) + TAG_SIZE)
-                session.encrypt(plaintext_bytes, ciphertext, aad=aad)
-                return self._format_provider.format(KeyTrackingValue(self._key_version, bytes(ciphertext)))
+                value = bytearray(AeadValue.get_length(len(plaintext_bytes)))
+                written = seal(session, plaintext_bytes, aad, value)
+                if written is None:
+                    raise ObjectClosedError("This pipeline data protector has been closed.")
+                return self._format_provider.format(self._key_version, memoryview(value)[:written])
             finally:
                 ArrayUtility.zero_memory(plaintext_bytes)
 
@@ -214,7 +217,10 @@ class AesGcmPipelineDataProtector(PipelineDataProtector):
             value = self._format_provider.parse(encrypted)
             if value.key_version != self._key_version:
                 raise KeyNotFoundError(f"No key is registered for version {value.key_version}.")
-            return session.decrypt(value.value, result, aad=aad)
+            written = open_value(session, value.value, aad, result)
+            if written is None:
+                raise ObjectClosedError("This pipeline data protector has been closed.")
+            return written
 
     def get_max_decrypted_length(self, encrypted: str) -> int:
         return self._format_provider.get_max_decrypted_length(encrypted)

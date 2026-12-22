@@ -35,11 +35,10 @@ class OpenedFile(NamedTuple):
 
 class TrustedFile:
     """Reads a file only after its location passes the platform's checks (WindowsKeyFileChecks,
-    UnixKeyFileChecks) - the same symbolic-link, ownership and permission checks
-    :class:`TrustedKeyFile <hkdfguard.securefile.TrustedKeyFile>` applies - but with none of a key
-    file's rules about its contents: for secret files, certificates and anything else that must come
-    from where only the operating system's administrators and :class:`KeyFileTrust` principals could
-    have put it. What the contents must look like is the caller's to check.
+    UnixKeyFileChecks) - the same symbolic-link, ownership and permission checks the native
+    library applies to a key file - but with none of a key file's rules about its contents: for
+    secret files, certificates and anything else that must come from where only the operating
+    system's administrators and :class:`KeyFileTrust` principals could have put it. What the contents must look like is the caller's to check.
 
     The caller says how large the file may be. At most one byte past that is read, whatever the file
     reports as its length, so a wrong path (a log, a device) can't make it read without end; the

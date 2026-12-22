@@ -1,4 +1,4 @@
-"""The Windows native KMS binding, and the loader that verifies HkdfGuard.dll before mapping it."""
+"""The Windows native binding, and the loader that verifies HkdfGuard.dll before mapping it."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ from typing import Any, ClassVar, Final
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.x509.oid import ExtendedKeyUsageOID
-from hkdfguard.keywrapping.v1._interop import _win32
-from hkdfguard.keywrapping.v1._interop._kms import CpuArchitecture, KmsFunctions, NativeKmsLibrary, NativeLibraryNotFoundError
+from hkdfguard.native.interop import _win32
+from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, NativeFunctions, NativeLibraryNotFoundError
 
 
 @dataclass(frozen=True)
@@ -29,9 +29,9 @@ class VerifiedSigner:
 
 
 class WindowsNativeLibraryLoader:
-    """Loads the Windows native KMS library from its one installed location and nowhere else. The
-    library receives every plaintext DEK on unwrap and chooses every "random" DEK on
-    generate-and-wrap, so loading an impostor would hand over every key. Five checks, all of which
+    """Loads the Windows native library from its one installed location and nowhere else. The
+    library receives every plaintext it encrypts and every secret it reveals, and chooses every
+    "random" key it generates, so loading an impostor would hand over every key. Five checks, all of which
     must pass before the file is mapped:
 
     1. The file exists at ``%ProgramFiles%\\HkdfGuard\\v1\\HkdfGuard.dll``, with Program Files read
@@ -108,7 +108,7 @@ class WindowsNativeLibraryLoader:
     def load_from(cls, path: str, expected_publisher: str) -> Any:
         if not os.path.isfile(path):
             raise NativeLibraryNotFoundError(
-                f"The HkdfGuard native KMS library is not installed at '{path}'. Install it there; it is never loaded from anywhere else.")
+                f"The HkdfGuard native library is not installed at '{path}'. Install it there; it is never loaded from anywhere else.")
 
         cls.verify_location(path)
         cls.verify_signature(path, expected_publisher)
@@ -372,36 +372,14 @@ def windows_subject_name(name: x509.Name) -> str:
     return ", ".join(rdns)
 
 
-class WindowsHkdfGuardKmsLibrary(NativeKmsLibrary):
+class WindowsNativeLibrary(BoundNativeLibrary):
     """Binds HkdfGuard.dll, loaded only from %ProgramFiles%\\HkdfGuard\\v1 after the checks in
     :class:`WindowsNativeLibraryLoader`. It holds the per-service KEK as a persistent, machine-wide,
     non-exportable P-256 key in the Microsoft Platform Crypto Provider (TPM) when available, or the
     Software Key Storage Provider otherwise. No call creates a KEK: an elevated
     ``hkdfguard provision`` must create it first. A service name is 1-128 ASCII letters, digits or '.'."""
 
-    _PLATFORM_DESCRIPTIONS: Final[dict[int, str]] = {
-        NativeKmsLibrary.ERR_PROVIDER_UNAVAILABLE:
-            "payload version 2 is unavailable on this host: the TPM can't be used for it and KeyStoragePolicy, or an existing TPM KEK, "
-            r"rules out the software key store (event 2008 names the reason); set HKLM\Software\Policies\HkdfGuard\ClassicalMode to 1 "
-            "to keep using version 1",
-        NativeKmsLibrary.ERR_PROVIDER_ERROR:
-            "the KEK's key storage provider (Platform Crypto Provider or Software KSP) could not open or create the key",
-        NativeKmsLibrary.ERR_POLICY_INVALID: r"a machine policy value under HKLM\Software\Policies\HkdfGuard is invalid",
-        NativeKmsLibrary.ERR_PAYLOAD_VERSION_REFUSED:
-            r"the wrapped payload is the other payload version from the one HKLM\Software\Policies\HkdfGuard\ClassicalMode selects "
-            "(absent or 0: version 2; 1: version 1); a host unwraps only its own version",
-        NativeKmsLibrary.ERR_KEK_NOT_FOUND: "no KEK is provisioned for this service; run hkdfguard provision from an elevated prompt",
-        NativeKmsLibrary.ERR_KEK_ACCESS_DENIED:
-            "the KEK exists, but this account is not authorized to use it (or, for a new KEK, the process is not elevated); "
-            "add it to the HkdfGuardUsers group or a KeyUseGroups group",
-        NativeKmsLibrary.ERR_KEK_INVALID: "the existing KEK's ACL is missing, lacks SYSTEM/Administrators, or grants an over-broad principal",
-        NativeKmsLibrary.ERR_PROCESS_HARDENING_FAILED:
-            "process hardening failed: the crash-report heap exclusion or the process and thread access lists could not be set, "
-            "or (with REQUIRE_PROTECTED_SIGNATURE) the process could not be closed to its own user",
-    }
+    PLATFORM = "win32"
 
-    def describe_status(self, status: int) -> str | None:
-        return self._PLATFORM_DESCRIPTIONS.get(status) or super().describe_status(status)
-
-    def _bind(self) -> KmsFunctions:
-        return KmsFunctions(WindowsNativeLibraryLoader.load())
+    def _bind(self) -> NativeFunctions:
+        return NativeFunctions(WindowsNativeLibraryLoader.load())

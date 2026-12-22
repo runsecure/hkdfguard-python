@@ -9,8 +9,9 @@ wrong, or the native spec must change first (aead-sessions-v1 §1.1).
 Nothing may rely on ``K_chacha`` until ``test_k_chacha_matches_the_vectors`` passes: a wrong
 derivation would make every ChaCha20-Poly1305 value from a pipeline fail on the host.
 
-The base64-level ``invalid`` vectors (padding, alphabet, whitespace, an ``enc::`` prefix) are for the
-strict value decoding, and are checked where that decoding lives.
+The sessions take raw sealed messages, so they see only the byte-level ``invalid`` vectors; every
+vector, the base64-level ones too (padding, alphabet, whitespace, an ``enc::`` prefix), also goes
+through :class:`InMemoryCryptoProvider`, which takes the value form and decodes it strictly.
 """
 
 from __future__ import annotations
@@ -25,11 +26,12 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.hmac import HMAC
-from hkdfguard.abstractions import AeadAlgorithm, AuthenticationTagMismatchError
+from hkdfguard.abstractions import AeadAlgorithm, AeadValue, AuthenticationTagMismatchError
 from hkdfguard.cryptoprovider.managed import (
     AesGcmCryptoSession,
     ChaCha20Poly1305CryptoSession,
     EncryptionBudget,
+    InMemoryCryptoProvider,
     create_session,
     derive_chacha20_poly1305_key,
 )
@@ -138,6 +140,42 @@ def test_every_byte_level_invalid_vector_fails(vector: dict[str, Any]) -> None:
         assert not any(result)
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("vector", _ids("valid"))
+def test_every_valid_vector_decrypts_in_the_value_form(vector: dict[str, Any]) -> None:
+    assert AeadValue.is_canonical(vector["value"])
+    with InMemoryCryptoProvider._from_dek(AeadAlgorithm(vector["algorithm"]), dek()) as provider:
+        value = vector["value"].encode("ascii")
+        result = bytearray(provider.get_max_plaintext_length(len(value)))
+        written = provider.decrypt(value, bytes.fromhex(vector["aad"]), result)
+        assert result[:written].hex() == vector["plaintext"]
+
+
+def _value_form_invalid() -> list[Any]:
+    return [pytest.param(vector, id=vector["id"]) for vector in vectors()["invalid"] if vector["expect"] in {_AUTH_FAILED, _MALFORMED}]
+
+
+@pytest.mark.parametrize("vector", _value_form_invalid())
+def test_every_invalid_vector_fails_in_the_value_form(vector: dict[str, Any]) -> None:
+    value = vector["value"].encode("ascii")
+    assert AeadValue.is_canonical(value) == (vector["expect"] == _AUTH_FAILED)
+    with InMemoryCryptoProvider._from_dek(AeadAlgorithm(vector["algorithm"]), dek()) as provider:
+        result = bytearray(b"\xaa" * (len(value) + 1))
+        if vector["expect"] == _AUTH_FAILED:
+            with pytest.raises(AuthenticationTagMismatchError):
+                provider.decrypt(value, bytes.fromhex(vector["aad"]), result)
+            plaintext_length = len(base64.b64decode(value, validate=True)) - AeadValue.OVERHEAD
+            assert not any(result[:plaintext_length])
+        else:
+            with pytest.raises(ValueError, match="malformed"):
+                provider.decrypt(value, bytes.fromhex(vector["aad"]), result)
+            assert result == bytearray(b"\xaa" * len(result))
+
+
+def test_the_value_form_sees_every_base64_level_vector() -> None:
+    ids = {param.id for param in _value_form_invalid()}
+    assert {"enc-prefix", "unpadded", "url-safe-alphabet", "embedded-newline", "trailing-newline", "empty", "too-short"} <= ids
 
 
 def test_the_byte_level_invalid_vectors_include_every_authentication_failure() -> None:

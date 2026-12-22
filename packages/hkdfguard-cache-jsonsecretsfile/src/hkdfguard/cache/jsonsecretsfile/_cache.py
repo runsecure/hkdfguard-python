@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from typing import Final
 
 from hkdfguard.abstractions import (
+    AeadValue,
     ArrayUtility,
     EncryptedFormatProvider,
     JsonReader,
@@ -165,7 +166,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
         Any failure to load the file raises as :meth:`decrypt` lists.
         """
         value = self._get_value(name)
-        return None if value is None else len(value.value)
+        return None if value is None else AeadValue.get_max_plaintext_length(len(value.value))
 
     async def decrypt_async(self, name: str, result: WritableBuffer) -> int:
         """:meth:`decrypt`, loading the file in a worker thread if it isn't loaded yet.
@@ -182,7 +183,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
         :raises TypeError: ``name`` is ``None``
         """
         value = await self._get_value_async(name)
-        return None if value is None else len(value.value)
+        return None if value is None else AeadValue.get_max_plaintext_length(len(value.value))
 
     @contextmanager
     def _decrypt_span(self, name: str) -> Iterator[None]:
@@ -313,7 +314,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
         # under their names - and key versions the ring holds - are ever kept. AEAD ciphertext is never
         # shorter than its plaintext, so the buffer is always large enough; the AAD ignores ASCII case,
         # so the name in lower case binds as it was spelled.
-        plaintext = bytearray(len(value.value))
+        plaintext = bytearray(AeadValue.get_max_plaintext_length(len(value.value)))
         try:
             self._decrypt_value(key, value, plaintext)
         finally:

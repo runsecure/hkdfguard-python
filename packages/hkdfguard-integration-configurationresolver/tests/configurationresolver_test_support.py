@@ -3,43 +3,22 @@ over plain text that counts what it is asked, a remote cache over a dict, and a 
 
 from __future__ import annotations
 
-import os
 import threading
-from collections.abc import Buffer, Callable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
-from hkdfguard.abstractions import KeyWrapper, ProtectedReadOnlyCache, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, ProtectedReadOnlyCache, WritableBuffer
 from hkdfguard.cache import ProtectedCache, RemoteSecretCache, SecretNameMatching, SecretValueSink
-from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider, KeyRing
 from hkdfguard.integration.configurationresolver import ValueProviderBase, ValueStatus
-
-
-class FixedKeyWrapper(KeyWrapper):
-    """A key wrapper that always reveals the same key."""
-
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
 
 
 @contextmanager
 def new_ring() -> Iterator[KeyRing]:
     """A ring holding one real AES-256-GCM key as version 1, its current version."""
     with KeyRing(DefaultFormatProvider()) as ring:
-        ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+        ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
         yield ring
 
 

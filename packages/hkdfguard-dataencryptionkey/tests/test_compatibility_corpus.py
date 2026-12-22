@@ -18,19 +18,17 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Buffer
 from functools import cache
 from pathlib import Path
 from typing import Any
 
 import pytest
-from hkdfguard.abstractions import CryptoProvider, ProtectedConfigurationPurpose, WritableBuffer
-from hkdfguard.cryptoprovider.managed import AesGcmCryptoSession
+from hkdfguard.abstractions import AeadAlgorithm, AeadValue, ProtectedConfigurationPurpose
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider, KeyRing
 
 CORPORA = ("corpus-python-0.9.2.json", "corpus-dotnet-0.9.2.json")
 _FOLDER = Path(__file__).parent / "compatibility"
-_NONCE_AND_TAG = 12 + 16
 
 
 @cache
@@ -43,28 +41,6 @@ def load(file_name: str) -> dict[str, Any]:
 def entries() -> list[Any]:
     return [pytest.param(file_name, index, id=f"{file_name.split('-')[1]}-{index}")
             for file_name in CORPORA for index in range(len(load(file_name)["entries"]))]
-
-
-class _FixedKeyProvider(CryptoProvider):
-    """AES-256-GCM over the corpus DEK, as a revealed key file's provider decrypts."""
-
-    def __init__(self, dek: bytes) -> None:
-        self._session = AesGcmCryptoSession(bytearray(dek))
-
-    def encrypt(self, plaintext: WritableBuffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
-        return self._session.encrypt(plaintext, result, aad=aad)
-
-    def decrypt(self, ciphertext: Buffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
-        return self._session.decrypt(ciphertext, result, aad=aad)
-
-    def get_encrypted_allocation_length(self, length: int) -> int:
-        return length + _NONCE_AND_TAG
-
-    def get_decrypted_allocation_length(self, length: int) -> int:
-        return max(0, length - _NONCE_AND_TAG)
-
-    def close(self) -> None:
-        self._session.close()
 
 
 @pytest.mark.parametrize("file_name", CORPORA)
@@ -97,6 +73,8 @@ def test_every_entry_records_the_aad_its_writer_uses(file_name: str, index: int)
     assert base64.b64decode(entry["aad"], validate=True) == expected
     assert base64.b64decode(entry["plaintextBase64"], validate=True).decode("utf-8") == entry["plaintext"]
     assert entry["value"].startswith(f"enc::v{entry['keyVersion']}::")
+    # Every value a 0.9.2 port wrote is already a canonical value: the value form changes no stored value.
+    assert AeadValue.is_canonical(entry["value"].split("::", 2)[2])
 
 
 @pytest.mark.parametrize(("file_name", "index"), entries())
@@ -104,7 +82,8 @@ def test_every_entry_decrypts_to_its_plaintext(file_name: str, index: int) -> No
     corpus = load(file_name)
     entry = corpus["entries"][index]
     ring = KeyRing(DefaultFormatProvider())
-    ring.add(entry["keyVersion"], DataEncryptionKey(_FixedKeyProvider(base64.b64decode(corpus["dek"]))))
+    ring.add(entry["keyVersion"], DataEncryptionKey(InMemoryCryptoProvider._from_dek(AeadAlgorithm.AES_256_GCM,
+                                                                                    bytearray(base64.b64decode(corpus["dek"])))))
 
     purpose = ProtectedConfigurationPurpose.for_key(entry["name"]) if entry["kind"] == "pipeline" else entry["name"]
     protector = ring.create_protector(purpose)

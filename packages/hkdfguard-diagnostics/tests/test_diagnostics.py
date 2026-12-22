@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
-from datetime import UTC, datetime
 
 import pytest
 from hkdfguard.diagnostics import (
@@ -30,7 +29,6 @@ ALL_COMPONENTS = [
     HkdfGuardTelemetry.DATA_PROTECTION,
     HkdfGuardTelemetry.ENCRYPTED_CONFIGURATION,
     HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED,
-    HkdfGuardTelemetry.KEY_WRAPPING,
 ]
 
 
@@ -137,16 +135,14 @@ def test_root_shares_its_flag_with_cache_data_protection_and_encrypted_configura
     assert not HkdfGuardTelemetry.DATA_PROTECTION.sensitive_logging_enabled
 
 
-def test_crypto_provider_and_key_wrapping_flags_are_independent(sensitive: None) -> None:
+def test_the_crypto_provider_flag_is_independent(sensitive: None) -> None:
     HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.sensitive_logging_enabled = False
-    HkdfGuardTelemetry.KEY_WRAPPING.sensitive_logging_enabled = False
 
     HkdfGuardTelemetry.ROOT.sensitive_logging_enabled = True
     assert not HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.sensitive_logging_enabled
-    assert not HkdfGuardTelemetry.KEY_WRAPPING.sensitive_logging_enabled
 
     HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.sensitive_logging_enabled = True
-    assert not HkdfGuardTelemetry.KEY_WRAPPING.sensitive_logging_enabled
+    assert HkdfGuardTelemetry.ROOT.sensitive_logging_enabled
 
 
 # --- Metrics --------------------------------------------------------------------------------
@@ -187,17 +183,18 @@ def test_event_ids_match_every_port() -> None:
     assert {member.name: member.value for member in HkdfGuardEventId} == {
         "SENSITIVE_OPERATION_LOGGED": 1,
         "OPERATION_FAILED": 2,
-        "KEY_REFRESH_FAILED": 3,
-        "KEY_ACCESS_SUSPENDED": 4,
-        "KEY_ACCESS_RESUMED": 5,
         "EPHEMERAL_KEY_ROTATED": 6,
         "EPHEMERAL_KEY_ROTATION_FAILED": 7,
         "EPHEMERAL_KEY_RETIRED": 8,
         "EPHEMERAL_KEY_RETIREMENT_FAILED": 9,
         "ENCRYPTION_BUDGET_WARNING": 10,
-        "KEY_FILE_AGE_WARNING": 11,
-        "KEY_FILE_EXPIRED": 12,
         "BACKGROUND_TASK_TERMINATED": 13,
+        "EPHEMERAL_KEY_ROTATION_STARTED": 14,
+        "NATIVE_KEY_ACCESS_SUSPENDED": 15,
+        "NATIVE_KEY_ACCESS_RESUMED": 16,
+        "NATIVE_ENCRYPTION_LIMIT_REACHED": 17,
+        "NATIVE_KEY_ROTATION_REQUIRED": 18,
+        "NATIVE_PAYLOAD_EXPIRED": 19,
     }
 
 
@@ -205,13 +202,13 @@ def test_background_task_terminated_writes_a_critical_entry_carrying_the_excepti
     logger, handler = recording_logger()
     failure = SystemExit(3)
 
-    HkdfGuardLog.background_task_terminated(logger, "background key refresh", "Key access has been suspended.", failure)
+    HkdfGuardLog.background_task_terminated(logger, "ephemeral key rotation", "The current ephemeral key stays in use.", failure)
 
     record = _single(handler)
     assert record.levelno == logging.CRITICAL
     assert _event_id(record) == 13
-    assert record.getMessage() == ("The background key refresh stopped unexpectedly and will not run again until the process restarts. "
-                                   "Key access has been suspended.")
+    assert record.getMessage() == ("The ephemeral key rotation stopped unexpectedly and will not run again until the process restarts. "
+                                   "The current ephemeral key stays in use.")
     assert record.exc_info is not None and record.exc_info[1] is failure
 
 
@@ -223,11 +220,11 @@ def test_cache_span_names_match_every_port() -> None:
 def test_a_record_carries_its_event_id_as_a_plain_int() -> None:
     logger, handler = recording_logger()
 
-    HkdfGuardLog.key_access_resumed(logger, 3)
+    HkdfGuardLog.native_key_access_resumed(logger, "key file '/etc/app/key.v3'")
 
     event_id = getattr(_single(handler), HkdfGuardLog.EVENT_ID_KEY)
     assert type(event_id) is int
-    assert event_id == HkdfGuardEventId.KEY_ACCESS_RESUMED
+    assert event_id == HkdfGuardEventId.NATIVE_KEY_ACCESS_RESUMED
 
 
 def test_sensitive_operation_logged_writes_a_debug_entry() -> None:
@@ -254,33 +251,7 @@ def test_operation_failed_writes_an_error_entry_carrying_the_exception() -> None
     assert record.exc_info is not None and record.exc_info[1] is failure
 
 
-def test_key_refresh_failed_writes_an_error_entry_with_the_count_and_policy() -> None:
-    logger, handler = recording_logger()
-    failure = RuntimeError("KEK unavailable")
-
-    HkdfGuardLog.key_refresh_failed(logger, 2, "fail closed after 3 consecutive failures", failure)
-
-    record = _single(handler)
-    assert record.levelno == logging.ERROR
-    assert _event_id(record) == 3
-    assert record.getMessage() == "Background key refresh failed (2 consecutive). Policy: fail closed after 3 consecutive failures."
-    assert record.exc_info is not None and record.exc_info[1] is failure
-
-
-def test_key_access_suspended_writes_a_critical_entry() -> None:
-    logger, handler = recording_logger()
-
-    HkdfGuardLog.key_access_suspended(logger, 3)
-
-    record = _single(handler)
-    assert record.levelno == logging.CRITICAL
-    assert _event_id(record) == 4
-    assert record.getMessage().startswith("Key access suspended after 3 consecutive failed refreshes")
-
-
 @pytest.mark.parametrize(("log", "event_id", "level", "message"), [
-    (lambda lg: HkdfGuardLog.key_access_resumed(lg, 4), 5, logging.INFO,
-     "Key access resumed: a background refresh succeeded after 4 consecutive failures."),
     (lambda lg: HkdfGuardLog.ephemeral_key_rotated(lg, 8), 6, logging.INFO, "Ephemeral key rotated: version 8 is now current."),
     (lambda lg: HkdfGuardLog.ephemeral_key_rotation_failed(lg, 7, RuntimeError()), 7, logging.ERROR,
      "Ephemeral key rotation failed; version 7 stays current until the next attempt."),
@@ -289,13 +260,19 @@ def test_key_access_suspended_writes_a_critical_entry() -> None:
     (lambda lg: HkdfGuardLog.ephemeral_key_retirement_failed(lg, 3, RuntimeError()), 9, logging.ERROR,
      "Ephemeral key version 3 was removed from the ring, but disposing it failed."),
     (lambda lg: HkdfGuardLog.encryption_budget_warning(lg, 2, 10), 10, logging.WARNING,
-     "This key has performed 2 encryptions of its 10 AES-GCM limit; rotate it before the limit, when it stops encrypting."),
-    (lambda lg: HkdfGuardLog.key_file_age_warning(lg, 3, "/etc/app/key.v3", datetime(2027, 1, 2, tzinfo=UTC)), 11, logging.WARNING,
-     "Key file '/etc/app/key.v3' (version 3) stops encrypting at 2027-01-02T00:00:00.000Z, when it reaches its maximum age; "
-     "deploy a new key file at a higher version before then."),
-    (lambda lg: HkdfGuardLog.key_file_expired(lg, 3, "/etc/app/key.v3"), 12, logging.CRITICAL,
-     "Key file '/etc/app/key.v3' (version 3) has passed its maximum age and no longer encrypts; values under it still decrypt. "
-     "Deploy a new key file at a higher version."),
+     "This key has performed 2 encryptions of its 10 limit; rotate it before the limit, when it stops encrypting."),
+    (lambda lg: HkdfGuardLog.ephemeral_key_rotation_started(lg, 4, "limit reached"), 14, logging.INFO,
+     "Early ephemeral key rotation started: version 4 can no longer encrypt (limit reached)."),
+    (lambda lg: HkdfGuardLog.native_key_access_suspended(lg, "K"), 15, logging.CRITICAL,
+     "Key access suspended for K: the native library could not refresh it and its policy fails closed. "
+     "Calls fail until a refresh succeeds; see the native audit log."),
+    (lambda lg: HkdfGuardLog.native_key_access_resumed(lg, "K"), 16, logging.INFO, "Key access resumed for K."),
+    (lambda lg: HkdfGuardLog.native_encryption_limit_reached(lg, "K"), 17, logging.ERROR,
+     "K has reached its encryption limit: it no longer encrypts; values under it still decrypt."),
+    (lambda lg: HkdfGuardLog.native_key_rotation_required(lg, "K", "Deploy a new key file."), 18, logging.CRITICAL,
+     "K has passed the native policy's encrypt_max_age_seconds and no longer encrypts; values under it still decrypt. Deploy a new key file."),
+    (lambda lg: HkdfGuardLog.native_payload_expired(lg, "K"), 19, logging.CRITICAL,
+     "K has passed the native policy's max_age_seconds, or its DEK is dated in the future: it no longer encrypts or decrypts."),
 ])
 def test_every_entry_carries_its_event_id_level_and_message(log, event_id: int, level: int, message: str) -> None:  # type: ignore[no-untyped-def]
     logger, handler = recording_logger()
@@ -311,7 +288,7 @@ def test_entries_below_the_loggers_level_and_a_none_logger_write_nothing() -> No
 
     HkdfGuardLog.sensitive_operation_logged(logger, "op", "item")
     HkdfGuardLog.operation_failed(logger, "op", RuntimeError())
-    HkdfGuardLog.key_access_suspended(logger, 1)
-    HkdfGuardLog.key_access_suspended(None, 1)
+    HkdfGuardLog.native_key_access_suspended(logger, "K")
+    HkdfGuardLog.native_key_access_suspended(None, "K")
 
     assert handler.records == []

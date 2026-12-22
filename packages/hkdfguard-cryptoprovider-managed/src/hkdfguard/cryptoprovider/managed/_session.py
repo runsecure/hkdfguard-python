@@ -12,7 +12,6 @@ from typing import ClassVar, Final
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
-from cryptography.hazmat.primitives.hmac import HMAC
 from cryptography.hazmat.primitives.kdf.kbkdf import KBKDFHMAC, CounterLocation, Mode
 from hkdfguard.abstractions import (
     AeadAlgorithm,
@@ -30,24 +29,18 @@ KEY_LENGTH: Final = 32
 
 
 class EncryptionBudget:
-    """Counts how many times one AES-256-GCM key has encrypted. With random 96-bit nonces, NIST SP
-    800-38D caps a key at 2^32 encryptions; past that, a repeated nonce - which breaks both
-    confidentiality and integrity - is no longer negligible. One budget is shared by every session
-    on the same key and, through :meth:`for_key`, by every provider in this process that reveals it.
-    Thread-safe."""
+    """Counts how many times one DEK has encrypted, under either AEAD. With random 96-bit nonces, NIST
+    SP 800-38D caps an AES-GCM key at 2^32 encryptions; past that the chance of a repeated nonce -
+    which breaks both confidentiality and integrity for everything under the key - is no longer
+    negligible. ChaCha20-Poly1305 has the same 96-bit random nonce, so the same limit applies. One
+    budget is shared by every session built on the same key. Thread-safe."""
 
     DEFAULT_LIMIT: Final = 1 << 31
-    """Hard stop: half the NIST limit, since this counter only sees its own process and every process
-    sharing a key file draws on the same budget."""
+    """Hard stop: half the NIST limit, leaving headroom below it. A managed key's DEK never leaves
+    its process, so this count is the whole of it; key files are counted by the native library."""
 
     DEFAULT_WARNING_THRESHOLD: Final = 1 << 28
     """Where a warning is raised - one eighth of the limit."""
-
-    # Budgets by key, for the life of the process. Indexed by an HMAC under a key generated for
-    # this process, never by the DEK or a plain hash of it, which would be a stable fingerprint.
-    _registry_key: Final = os.urandom(32)
-    _registry: Final[dict[bytes, EncryptionBudget]] = {}
-    _registry_lock: Final = threading.Lock()
 
     def __init__(self, warning_threshold: int = DEFAULT_WARNING_THRESHOLD, limit: int = DEFAULT_LIMIT) -> None:
         if limit < 1:
@@ -58,15 +51,6 @@ class EncryptionBudget:
         self.limit: Final = limit
         self._count = 0
         self._lock = threading.Lock()
-
-    @classmethod
-    def for_key(cls, key: Buffer) -> EncryptionBudget:
-        """The budget for ``key``, shared by every provider in this process revealing the same DEK."""
-        mac = HMAC(cls._registry_key, hashes.SHA256())
-        mac.update(memoryview(key))
-        identity = mac.finalize()
-        with cls._registry_lock:
-            return cls._registry.setdefault(identity, EncryptionBudget())
 
     @property
     def count(self) -> int:
@@ -82,7 +66,7 @@ class EncryptionBudget:
         with self._lock:
             if self._count >= self.limit:
                 raise EncryptionLimitReachedError(
-                    f"This key has reached its AES-GCM encryption limit of {self.limit} and must be rotated; decryption still works.")
+                    f"This key has reached its encryption limit of {self.limit} and must be rotated; decryption still works.")
             self._count += 1
             return self._count == self.warning_threshold
 

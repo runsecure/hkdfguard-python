@@ -1,4 +1,4 @@
-"""The macOS native KMS binding, and the loader that verifies libhkdfguard.dylib before mapping it."""
+"""The macOS native binding, and the loader that verifies libhkdfguard.dylib before mapping it."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final
 
-from hkdfguard.keywrapping.v1._interop._kms import CpuArchitecture, KmsFunctions, NativeKmsLibrary, NativeLibraryNotFoundError
-from hkdfguard.keywrapping.v1._interop._unix import UnixFileStatus, UnixFileType, probe
+from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, NativeFunctions, NativeLibraryNotFoundError
+from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType, probe
 
 _MH_MAGIC_64: Final = 0xFEEDFACF  # little-endian on arm64
 _FAT_MAGIC: Final = 0xCAFEBABE  # big-endian
@@ -50,7 +50,7 @@ class PathChoice:
 
 
 class MacOsNativeLibraryLoader:
-    """Loads the macOS native KMS library from one of its two install locations and nowhere else.
+    """Loads the macOS native library from one of its two install locations and nowhere else.
 
     1. **Location.** The system install, :attr:`SYSTEM_DIRECTORY`, whenever it exists; the per-user
        install, ``~/.hkdfguard/v1``, only when there is no system install - and never as a fallback
@@ -77,7 +77,7 @@ class MacOsNativeLibraryLoader:
                                      "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX")
     """The dyld variables whose presence alone refuses the load: each makes dyld inject code into this process,
     or load another file in place of a library it names - including the frameworks the HkdfGuard native library
-    calls with every DEK. None is set on a production host."""
+    calls with every key. None is set on a production host."""
     SYSTEM_DIRECTORY: Final = "/Library/Application Support/HkdfGuard/v1"
     USER_DIRECTORY_UNDER_HOME: Final = ".hkdfguard/v1"
     TEAM_ID: Final = "MFW3T8R8J3"
@@ -244,12 +244,12 @@ class MacOsNativeLibraryLoader:
         if architecture is not CpuArchitecture.ARM64:
             hint = (" - an Intel Mac, or an x64 Python running under Rosetta; on Apple silicon, use an arm64 Python."
                     if architecture is CpuArchitecture.X64 else ".")
-            raise OSError(errno.ENOTSUP, "The HkdfGuard native KMS library requires Apple silicon: an arm64 process on an arm64 Mac. "
+            raise OSError(errno.ENOTSUP, "The HkdfGuard native library requires Apple silicon: an arm64 process on an arm64 Mac. "
                                          f"This process is {architecture.value}{hint}")
 
         major = int("".join(c for c in os_version.split(".", maxsplit=1)[0] if c.isdigit()) or 0)
         if major < cls.MINIMUM_MAC_OS_MAJOR_VERSION:
-            raise OSError(errno.ENOTSUP, f"The HkdfGuard native KMS library requires macOS {cls.MINIMUM_MAC_OS_MAJOR_VERSION} or later; "
+            raise OSError(errno.ENOTSUP, f"The HkdfGuard native library requires macOS {cls.MINIMUM_MAC_OS_MAJOR_VERSION} or later; "
                                          f"this is macOS {os_version}.")
 
     @classmethod
@@ -268,7 +268,7 @@ class MacOsNativeLibraryLoader:
         if home_directory.startswith("/") and cls._is_present(user, probe, "per-user"):
             return PathChoice(user, False)
 
-        raise NativeLibraryNotFoundError(f"The HkdfGuard native KMS library is not installed. Install it at '{cls.system_path()}' "
+        raise NativeLibraryNotFoundError(f"The HkdfGuard native library is not installed. Install it at '{cls.system_path()}' "
                                          f"(system-wide) or '{user}' (this user); it is never loaded from anywhere else.")
 
     @staticmethod
@@ -351,7 +351,7 @@ class MacOsNativeLibraryLoader:
         folder's, which only root can set back. The folders above are shared and change for
         unrelated reasons, so only their identity is compared.
 
-        A library refused here has already run its initializers: the refusal keeps DEKs from it, and
+        A library refused here has already run its initializers: the refusal keeps keys and plaintext from it, and
         is no substitute for an install folder only root can write to.
 
         :raises PermissionError: something changed; try again once the install is settled
@@ -477,29 +477,12 @@ def _check_code_signature(path: str, requirement_text: str) -> int:
             core.CFRelease(reference)
 
 
-class MacOsHkdfGuardKmsLibrary(NativeKmsLibrary):
+class MacOsNativeLibrary(BoundNativeLibrary):
     """Binds libhkdfguard.dylib, which holds each service's KEK as its own Secure Enclave key,
     loaded only after the checks in :class:`MacOsNativeLibraryLoader`. No call creates a KEK: run
     ``hkdfguard provision --service-name <name>`` first."""
 
-    _PLATFORM_DESCRIPTIONS: Final[dict[int, str]] = {
-        NativeKmsLibrary.ERR_PROVIDER_UNAVAILABLE: "this Mac has no Secure Enclave",
-        NativeKmsLibrary.ERR_PAYLOAD_AUTH_FAILED:
-            "AES-GCM authentication failed: the payload was altered, or wrapped for another service under this KEK",
-        NativeKmsLibrary.ERR_PAYLOAD_UNSUPPORTED:
-            "the wrapped payload's suite is one this native library doesn't implement, or one this Mac's policy refuses (RequirePostQuantum "
-            "refuses a P-256 payload); check the KEK suite settings in the HkdfGuard policy",
-        NativeKmsLibrary.ERR_KEK_NOT_FOUND: "no KEK is provisioned for this service in this keychain mode; run hkdfguard provision",
-        NativeKmsLibrary.ERR_KEK_ACCESS_DENIED:
-            "the keychain denied access: it is locked, there is no session to prompt in, or this process isn't allowed",
-        NativeKmsLibrary.ERR_KEK_INVALID: "the keychain item for this service can't be reconstructed into a key",
-        NativeKmsLibrary.ERR_PROCESS_HARDENING_FAILED:
-            "process hardening failed: core dumps or debugger attachment could not be denied, or (with REQUIRE_PROTECTED_SIGNATURE) the host "
-            "executable's code signature still allows it - it needs the Hardened Runtime, without get-task-allow or DYLD_* entitlements",
-    }
+    PLATFORM = "darwin"
 
-    def describe_status(self, status: int) -> str | None:
-        return self._PLATFORM_DESCRIPTIONS.get(status) or super().describe_status(status)
-
-    def _bind(self) -> KmsFunctions:
-        return KmsFunctions(MacOsNativeLibraryLoader.load())
+    def _bind(self) -> NativeFunctions:
+        return NativeFunctions(MacOsNativeLibraryLoader.load())

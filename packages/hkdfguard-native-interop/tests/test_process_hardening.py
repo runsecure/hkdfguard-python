@@ -6,21 +6,19 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
-from collections.abc import Buffer, Callable
+from collections.abc import Callable
 from typing import Any
 
 import pytest
-from hkdfguard.abstractions import WritableBuffer
-from hkdfguard.keywrapping.v1 import NativeProcessHardening, ProcessHardeningOptions
-from hkdfguard.keywrapping.v1._interop._kms import OK, AbstractHkdfGuardKmsLibrary, CpuArchitecture, KmsResult
-from hkdfguard.keywrapping.v1._interop._linux import LinuxHkdfGuardKmsLibrary, LinuxNativeLibraryLoader
-from hkdfguard.keywrapping.v1._interop._macos import MacOsHkdfGuardKmsLibrary
-from hkdfguard.keywrapping.v1._interop._windows import WindowsHkdfGuardKmsLibrary, WindowsNativeLibraryLoader
+from hkdfguard.native.interop import NativeProcessHardening, NativeStatus, ProcessHardeningOptions
+from hkdfguard.native.interop._linux import LinuxNativeLibrary, LinuxNativeLibraryLoader
+from hkdfguard.native.interop._macos import MacOsNativeLibrary
+from hkdfguard.native.interop._native import OK, AbstractNativeLibrary, CpuArchitecture
+from hkdfguard.native.interop._windows import WindowsNativeLibrary, WindowsNativeLibraryLoader
 
 
-class FakeHardeningLibrary(AbstractHkdfGuardKmsLibrary):
-    """Answers hkdfguard_harden_process_with_flags with a scripted status, recording the flags; the
-    KMS calls are never reached."""
+class FakeHardeningLibrary(AbstractNativeLibrary):
+    """Answers hkdfguard_harden_process_with_flags with a scripted status, recording the flags."""
 
     def __init__(self, status: int = OK, describe: Callable[[int], str | None] | None = None) -> None:
         self.status = status
@@ -35,18 +33,6 @@ class FakeHardeningLibrary(AbstractHkdfGuardKmsLibrary):
         self.harden_call_count += 1
         self.last_harden_flags = flags
         return self.status
-
-    def wrap_dek(self, service: str, dek: Buffer, destination: WritableBuffer) -> KmsResult:
-        raise AssertionError("not reached")
-
-    def unwrap_dek(self, service: str, wrapped: Buffer, destination: WritableBuffer) -> KmsResult:
-        raise AssertionError("not reached")
-
-    def generate_and_wrap_dek(self, service: str, destination: WritableBuffer) -> KmsResult:
-        raise AssertionError("not reached")
-
-    def _open_file(self, path: str, destination: WritableBuffer) -> KmsResult:
-        raise AssertionError("not reached")
 
 
 # --- The decision, against a fake library (runs everywhere) -----------------------------------
@@ -73,8 +59,8 @@ def test_apply_require_protected_signature_passes_the_native_flag() -> None:
 
     NativeProcessHardening.apply(ProcessHardeningOptions.REQUIRE_PROTECTED_SIGNATURE, _library=library)
 
-    assert library.last_harden_flags == AbstractHkdfGuardKmsLibrary.HARDEN_REQUIRE_PROTECTED_SIGNATURE
-    assert AbstractHkdfGuardKmsLibrary.HARDEN_REQUIRE_PROTECTED_SIGNATURE == 0x1
+    assert library.last_harden_flags == AbstractNativeLibrary.HARDEN_REQUIRE_PROTECTED_SIGNATURE
+    assert AbstractNativeLibrary.HARDEN_REQUIRE_PROTECTED_SIGNATURE == 0x1
     assert int(ProcessHardeningOptions.REQUIRE_PROTECTED_SIGNATURE) == 1
     assert int(ProcessHardeningOptions.NONE) == 0
 
@@ -99,8 +85,8 @@ def test_apply_refuses_options_that_are_not_flags(options: object) -> None:
 
 def test_apply_raises_naming_the_status_and_its_meaning() -> None:
     library = FakeHardeningLibrary(
-        AbstractHkdfGuardKmsLibrary.ERR_PROCESS_HARDENING_FAILED,
-        lambda s: "could not disable core dumps" if s == AbstractHkdfGuardKmsLibrary.ERR_PROCESS_HARDENING_FAILED else None)
+        NativeStatus.PROCESS_HARDENING_FAILED,
+        lambda s: "could not disable core dumps" if s == NativeStatus.PROCESS_HARDENING_FAILED else None)
 
     with pytest.raises(RuntimeError) as raised:
         NativeProcessHardening.apply(_library=library)
@@ -118,23 +104,23 @@ def test_apply_raises_with_just_the_status_when_its_meaning_is_unknown() -> None
 
 
 def test_an_unknown_flag_the_native_library_refuses_is_reported_too() -> None:
-    library = FakeHardeningLibrary(AbstractHkdfGuardKmsLibrary.ERR_INVALID_ARGUMENT)
+    library = FakeHardeningLibrary(NativeStatus.INVALID_ARGUMENT)
 
     with pytest.raises(RuntimeError, match="status -1 "):
         NativeProcessHardening.apply(_library=library)
 
 
 @pytest.mark.parametrize(("create", "hint"), [
-    (WindowsHkdfGuardKmsLibrary, "access lists"),
-    (LinuxHkdfGuardKmsLibrary, "ptrace"),
-    (MacOsHkdfGuardKmsLibrary, "Hardened Runtime"),
+    (WindowsNativeLibrary, "access lists"),
+    (LinuxNativeLibrary, "ptrace"),
+    (MacOsNativeLibrary, "Hardened Runtime"),
 ])
-def test_each_platform_describes_a_hardening_failure_in_its_own_terms(create: Callable[[], AbstractHkdfGuardKmsLibrary], hint: str) -> None:
-    assert hint in (create().describe_status(AbstractHkdfGuardKmsLibrary.ERR_PROCESS_HARDENING_FAILED) or "")
+def test_each_platform_describes_a_hardening_failure_in_its_own_terms(create: Callable[[], AbstractNativeLibrary], hint: str) -> None:
+    assert hint in (create().describe_status(NativeStatus.PROCESS_HARDENING_FAILED) or "")
 
 
 def test_the_options_are_exported_from_the_package() -> None:
-    import hkdfguard.keywrapping.v1 as package
+    import hkdfguard.native.interop as package
 
     assert "NativeProcessHardening" in package.__all__
     assert "ProcessHardeningOptions" in package.__all__

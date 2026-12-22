@@ -9,22 +9,20 @@ import re
 import secrets
 import shutil
 import sys
-from collections.abc import Buffer, Coroutine, Iterator
+from collections.abc import Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from hkdfguard.abstractions import (
+    AeadAlgorithm,
     AuthenticationTagMismatchError,
     KeyNotFoundError,
-    KeyTrackingValue,
-    KeyWrapper,
     ProtectedConfigurationPurpose,
     ProtectedReadOnlyCache,
-    WritableBuffer,
 )
 from hkdfguard.cache import FilePerSecretCache, ProtectedCache, ProtectedCacheCollection
-from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames
@@ -40,26 +38,8 @@ from opentelemetry.trace import StatusCode
 # --- Helpers ----------------------------------------------------------------------------------
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 def new_key() -> DataEncryptionKey:
-    return DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60))
+    return DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM))
 
 
 @pytest.fixture
@@ -329,7 +309,7 @@ def test_a_value_under_an_older_key_version_still_decrypts_after_rotation(folder
 
 
 def test_a_value_under_a_key_version_the_ring_doesnt_hold_raises(folder: Path, ring: DefaultKeyRing) -> None:
-    (folder / "item").write_text(DefaultFormatProvider().format(KeyTrackingValue(7, os.urandom(40))))
+    (folder / "item").write_text(DefaultFormatProvider().format(7, base64.b64encode(os.urandom(40))))
     cache = create_cache(folder, ring)
 
     with pytest.raises(KeyNotFoundError):

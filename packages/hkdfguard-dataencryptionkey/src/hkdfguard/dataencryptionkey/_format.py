@@ -1,4 +1,4 @@
-"""Base64 rules and the ``enc::v{version}::{base64}`` wire format."""
+"""Base64 rules and the ``enc::v{version}::{value}`` wire format."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 from collections.abc import Buffer
 from typing import Final
 
-from hkdfguard.abstractions import EncryptedFormatError, EncryptedFormatProvider, KeyTrackingValue, KeyVersions, WritableBuffer
+from hkdfguard.abstractions import AeadValue, EncryptedFormatError, EncryptedFormatProvider, KeyTrackingValue, KeyVersions, WritableBuffer
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
 
 _BASE64: Final = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?", re.ASCII)
@@ -68,9 +68,11 @@ class Base64ConversionUtility:
 
 
 class DefaultFormatProvider(EncryptedFormatProvider):
-    """The ``enc::v{version}::{base64}`` wire format, identical on every port. Formatted values are
-    capped at :attr:`max_encrypted_length` characters (4096 by default, room for about 3 KB of UTF-8
-    plaintext): parse rejects anything longer before decoding it, and format refuses to produce a
+    """The ``enc::v{version}::{value}`` wire format, identical on every port, where the value is the
+    providers' value form (:class:`~hkdfguard.abstractions.AeadValue`): canonical base64 text, copied
+    in and out byte for byte, never decoded here. Formatted values are capped at
+    :attr:`max_encrypted_length` characters (4096 by default, room for about 3 KB of UTF-8
+    plaintext): parse rejects anything longer before copying it, and format refuses to produce a
     value parse would reject."""
 
     DEFAULT_MAX_ENCRYPTED_LENGTH: Final = 4096
@@ -78,6 +80,7 @@ class DefaultFormatProvider(EncryptedFormatProvider):
     _PREFIX: Final = "enc"
     _DELIMITER: Final = "::"
     _MALFORMED: Final = "Invalid encrypted format. Expected 'enc::v<version>::<base64>'."
+    _NOT_CANONICAL: Final = "Encrypted value is not a canonical value: padded standard base64 of at least 40 characters."
 
     def __init__(self, max_encrypted_length: int = DEFAULT_MAX_ENCRYPTED_LENGTH) -> None:
         """:raises ValueError: ``max_encrypted_length`` is not positive"""
@@ -85,33 +88,38 @@ class DefaultFormatProvider(EncryptedFormatProvider):
             raise ValueError(f"max_encrypted_length must be positive; it is {max_encrypted_length}.")
         self.max_encrypted_length: Final = max_encrypted_length
 
-    def format(self, value: KeyTrackingValue) -> str:
-        """:raises ValueError: the key version is outside the signed 32-bit range, or the formatted value would exceed the limit"""
+    def format(self, key_version: int, value: Buffer) -> str:
+        """The value is ASCII base64, so decoding it as ASCII is the whole conversion. Providers
+        produce only canonical values, so it isn't validated again here.
+
+        :raises ValueError: the key version is outside the signed 32-bit range, the value isn't
+            ASCII, or the formatted value would exceed the limit
+        """
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
         with telemetry.start_span(SpanNames.DataProtection.FORMAT_PROVIDER_FORMAT) as span:
             if value is None:
                 raise TypeError("value must not be None.")
+            text = bytes(memoryview(value).cast("B")).decode("ascii")
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.DataProtection.FORMAT_PROVIDER_FORMAT,
-                                                  {AttributeNames.KEY_VERSION: value.key_version, AttributeNames.VALUE_LENGTH: len(value.value)})
+                                                  {AttributeNames.KEY_VERSION: key_version, AttributeNames.VALUE_LENGTH: len(text)})
 
-            KeyVersions.require_valid(value.key_version, "key_version")
-            prefix = f"{self._PREFIX}{self._DELIMITER}v{value.key_version}{self._DELIMITER}"
-            length = len(prefix) + Base64ConversionUtility.get_base64_length(value.value)
+            KeyVersions.require_valid(key_version, "key_version")
+            prefix = f"{self._PREFIX}{self._DELIMITER}v{key_version}{self._DELIMITER}"
+            length = len(prefix) + len(text)
             if length > self.max_encrypted_length:
                 raise ValueError(f"The formatted value would be {length} characters, over the {self.max_encrypted_length}-character limit.")
-            return prefix + Base64ConversionUtility.to_base64_string(value.value)
+            return prefix + text
 
     def parse(self, encrypted: str) -> KeyTrackingValue:
+        """:raises EncryptedFormatError: ``encrypted`` isn't in this format, or its value isn't canonical"""
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
         with telemetry.start_span(SpanNames.DataProtection.FORMAT_PROVIDER_PARSE) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.DataProtection.FORMAT_PROVIDER_PARSE, {AttributeNames.ENCRYPTED_LENGTH: len(encrypted)})
 
             version, text = self._segments(encrypted)
-            value = bytearray(Base64ConversionUtility.get_binary_length(text))
-            Base64ConversionUtility.from_base64(text, value)
-            return KeyTrackingValue(version, bytes(value))
+            return KeyTrackingValue(version, text.encode("ascii"))
 
     def get_max_decrypted_length(self, encrypted: str) -> int:
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
@@ -119,11 +127,12 @@ class DefaultFormatProvider(EncryptedFormatProvider):
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.DataProtection.FORMAT_PROVIDER_GET_MAX_DECRYPTED_LENGTH,
                                                   {AttributeNames.ENCRYPTED_LENGTH: len(encrypted)})
-            return Base64ConversionUtility.get_binary_length(self._segments(encrypted)[1])
+            return AeadValue.get_max_plaintext_length(len(self._segments(encrypted)[1]))
 
     def _segments(self, encrypted: str) -> tuple[int, str]:
         """Shared by parse and get_max_decrypted_length, so both agree on exactly what is well-formed:
-        only the canonical form format writes - ASCII digits with an optional '-', no whitespace."""
+        only the canonical form format writes - ASCII digits with an optional '-', no whitespace -
+        and a canonical value."""
         if encrypted is None:
             raise TypeError("encrypted must not be None.")
         if len(encrypted) > self.max_encrypted_length:
@@ -137,6 +146,6 @@ class DefaultFormatProvider(EncryptedFormatProvider):
         if _VERSION.fullmatch(digits) is None or not KeyVersions.is_valid(int(digits)):
             raise EncryptedFormatError(self._MALFORMED)
 
-        if not Base64ConversionUtility.is_base64(parts[2]):
-            raise EncryptedFormatError("Encrypted value is not valid base64.")
+        if not AeadValue.is_canonical(parts[2]):
+            raise EncryptedFormatError(self._NOT_CANONICAL)
         return int(digits), parts[2]
