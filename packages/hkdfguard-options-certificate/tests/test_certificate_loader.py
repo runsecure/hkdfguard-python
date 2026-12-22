@@ -4,9 +4,13 @@ their password, and what the loaded certificate does with its key."""
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import shutil
 import ssl
+import sys
 import threading
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 
@@ -41,7 +45,9 @@ from hkdfguard.options.certificate import (
     CertificateNotFoundError,
     CertificateNotValidNowError,
     CertificateOptions,
+    CertificateOptionsLoader,
     CertificateOptionsValidationError,
+    CertificateOptionsValidator,
     CertificateStoreOptions,
     InvalidCertificateFileError,
     LinuxOpenSslProviderOptions,
@@ -56,6 +62,16 @@ from hkdfguard.options.certificate import (
     WrongPasswordError,
 )
 from hkdfguard.options.certificate._private_files import leftover_directories
+from hkdfguard.securefile import KeyFileTrust
+from hkdfguard_test_support import current_user_trust, trusted_directory
+
+
+@pytest.fixture
+def tmp_path() -> Iterator[Path]:
+    """pytest's tmp_path, overridden: a folder TrustedFile accepts under current_user_trust, as the
+    loader the tests use trusts - a temporary folder another account can write to would be refused."""
+    with trusted_directory() as directory:
+        yield directory
 
 
 def windows(subject: str = SUBJECT, **kwargs: object) -> CertificateOptions:
@@ -66,6 +82,11 @@ def write(tmp_path: Path, name: str, data: bytes) -> Path:
     path = tmp_path / name
     path.write_bytes(data)
     return path
+
+
+def copied(tmp_path: Path, name: str) -> Path:
+    """A test data file, copied to the trusted tmp_path: where the repository lies is no concern of the tests."""
+    return Path(shutil.copyfile(fixture(name), tmp_path / name))
 
 
 def pfx(tmp_path: Path, key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey, certificate: x509.Certificate,
@@ -256,11 +277,11 @@ def test_the_password_is_zeroed_once_the_key_is_read(tmp_path: Path) -> None:
     assert not any(passwords.buffers[0])
 
 
-def test_an_openssl_and_a_dotnet_pfx_load_through_the_loader_and_serve_tls() -> None:
+def test_an_openssl_and_a_dotnet_pfx_load_through_the_loader_and_serve_tls(tmp_path: Path) -> None:
     leaf = fixture_certificate("rsa.crt")
     now = leaf.not_valid_before_utc + timedelta(hours=1)
     for name in ("openssl-aes.pfx", "openssl-3des.pfx", "dotnet-default.pfx", "dotnet-aes.pfx"):
-        with loader(FakePasswords(), now=now).load(pfx_options(fixture(name))) as loaded:
+        with loader(FakePasswords(), now=now).load(pfx_options(copied(tmp_path, name))) as loaded:
             assert loaded.certificate == leaf
             assert_signs(loaded)
             client = ssl.create_default_context(cadata=pem(leaf).decode())
@@ -290,11 +311,11 @@ def test_a_password_source_failure_is_reported(tmp_path: Path) -> None:
         loader(passwords).load(pfx_options(pfx(tmp_path, rsa_key(), self_signed(rsa_key()))))
 
 
-def test_an_unprotected_pfx_is_opened_when_allowed() -> None:
+def test_an_unprotected_pfx_is_opened_when_allowed(tmp_path: Path) -> None:
     leaf = fixture_certificate("rsa.crt")
     now = leaf.not_valid_before_utc + timedelta(hours=1)
     for name in ("openssl-nopass.pfx", "dotnet-nopassword.pfx"):
-        with loader(None, now=now).load(pfx_options(fixture(name), None, allow_unprotected=True)) as loaded:
+        with loader(None, now=now).load(pfx_options(copied(tmp_path, name), None, allow_unprotected=True)) as loaded:
             assert loaded.has_private_key
             assert_signs(loaded)
 
@@ -321,11 +342,11 @@ def test_a_pfx_only_to_be_trusted_drops_its_key_and_pins_its_certificate(tmp_pat
     assert leftover_directories() == []
 
 
-def test_an_unprotected_pfx_only_to_be_trusted_never_loads_its_key() -> None:
+def test_an_unprotected_pfx_only_to_be_trusted_never_loads_its_key(tmp_path: Path) -> None:
     leaf = fixture_certificate("rsa.crt")
     now = leaf.not_valid_before_utc + timedelta(hours=1)
     # No password and no AllowUnprotectedPrivateKey: valid only because the key is never kept.
-    with loader(None, now=now).load(pfx_options(fixture("openssl-nopass.pfx"), None, require_private_key=False)) as loaded:
+    with loader(None, now=now).load(pfx_options(copied(tmp_path, "openssl-nopass.pfx"), None, require_private_key=False)) as loaded:
         assert loaded.certificate == leaf
         assert not loaded.has_private_key
 
@@ -338,10 +359,10 @@ def test_a_pfx_chain_keeps_its_other_certificates_after_the_one_with_the_key(tmp
         assert loaded.chain == (issuer,)
 
 
-def test_a_legacy_rc2_pfx_is_refused_through_the_loader() -> None:
+def test_a_legacy_rc2_pfx_is_refused_through_the_loader(tmp_path: Path) -> None:
     now = fixture_certificate("rsa.crt").not_valid_before_utc + timedelta(hours=1)
     with pytest.raises(UnsupportedCertificateError, match="re-export it with AES"):
-        loader(FakePasswords(), now=now).load(pfx_options(fixture("openssl-rc2.pfx")))
+        loader(FakePasswords(), now=now).load(pfx_options(copied(tmp_path, "openssl-rc2.pfx")))
 
 
 # --- PEM ---------------------------------------------------------------------------------------
@@ -364,11 +385,11 @@ def test_a_pem_certificate_with_an_encrypted_key_is_opened_with_its_password(tmp
         assert not any(passwords.buffers[0])
 
 
-def test_the_fixtures_encrypted_pkcs8_keys_load_beside_their_certificates() -> None:
+def test_the_fixtures_encrypted_pkcs8_keys_load_beside_their_certificates(tmp_path: Path) -> None:
     for key, certificate in (("rsa-encrypted.key", "rsa.crt"), ("ec-encrypted.key", "ec.crt"), ("dotnet-encrypted.key", "rsa.crt")):
         leaf = fixture_certificate(certificate)
         with loader(FakePasswords(), now=leaf.not_valid_before_utc + timedelta(hours=1)).load(
-                pem_options(fixture(certificate), fixture(key))) as loaded:
+                pem_options(copied(tmp_path, certificate), copied(tmp_path, key))) as loaded:
             assert loaded.certificate == leaf
             assert_signs(loaded)
 
@@ -454,6 +475,47 @@ def test_a_missing_or_broken_file_is_reported(tmp_path: Path) -> None:
     with pytest.raises(InvalidCertificateFileError, match="holds no CERTIFICATE"):
         loader(None).load(pem_options(write(tmp_path, "none.crt", b"-----BEGIN JUNK-----\nAAAA\n-----END JUNK-----\n"), None, None,
                                       require_private_key=False))
+
+
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="Running as root, whose files are trusted.")
+def test_every_file_is_refused_unless_its_writer_is_trusted(tmp_path: Path) -> None:
+    # Whoever can replace a certificate file chooses the certificate presented, or trusted; whoever
+    # can replace a key file, the key. By default only the operating system's administrators are
+    # trusted to have written them - and every folder above them.
+    key = rsa_key()
+    certificate = self_signed(key)
+    validator = CertificateOptionsValidator("windows")
+    every = [
+        pfx_options(pfx(tmp_path, key, certificate)),
+        pem_options(write(tmp_path, "tls.crt", pem(certificate)), write(tmp_path, "tls.key", encrypted_key(key))),
+        pem_options(write(tmp_path, "alone.crt", pem(certificate)), None, None, require_private_key=False),
+    ]
+    for options in every:
+        with pytest.raises(PermissionError):
+            CertificateOptionsLoader(FakePasswords(), lambda: NOW, validator=validator).load(options)
+        with pytest.raises(PermissionError):
+            loader(FakePasswords(), file_trust=KeyFileTrust.ADMINISTRATORS_ONLY).load(options)
+        loader(FakePasswords(), file_trust=current_user_trust()).load(options).close()
+    linux = CertificateOptions(linux=LinuxOpenSslProviderOptions("tpm2", "/nowhere/tls.key", str(tmp_path / "alone.crt")))
+    with pytest.raises(PermissionError):
+        loader(platform="linux", file_trust=KeyFileTrust.ADMINISTRATORS_ONLY).load(linux)
+
+
+def test_a_file_over_a_mebibyte_is_refused(tmp_path: Path) -> None:
+    certificate = pem(self_signed(rsa_key()))
+    # A mebibyte is accepted: PEM text around the certificate is ignored.
+    path = write(tmp_path, "big.crt", certificate + b"\n" * (1024 * 1024 - len(certificate)))
+    loader(None).load(pem_options(path, None, None, require_private_key=False)).close()
+    write(tmp_path, "big.crt", certificate + b"\n" * (1024 * 1024 + 1 - len(certificate)))
+    with pytest.raises(InvalidCertificateFileError, match="larger than 1048576 bytes"):
+        loader(None).load(pem_options(path, None, None, require_private_key=False))
+    with pytest.raises(InvalidCertificateFileError, match="larger than 1048576 bytes"):
+        loader(FakePasswords()).load(pfx_options(write(tmp_path, "big.pfx", bytes(1024 * 1024 + 1))))
+
+
+def test_file_trust_of_the_wrong_type_is_refused() -> None:
+    with pytest.raises(TypeError, match="file_trust"):
+        CertificateOptionsLoader(file_trust="everyone")  # type: ignore[arg-type]
 
 
 # --- Linux, and options ------------------------------------------------------------------------

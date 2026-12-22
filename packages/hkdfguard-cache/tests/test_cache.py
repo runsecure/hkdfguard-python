@@ -170,6 +170,15 @@ def test_add_or_update_replaces_the_value_whatever_the_ascii_case(ring: DefaultK
     assert read(cache, "item-name", max_length) == "third-value"
 
 
+def test_a_too_small_buffer_is_left_untouched(ring: DefaultKeyRing) -> None:
+    cache = ProtectedCache(ring)
+    cache.add("name", "SECRET-VALUE")
+    result = bytearray(b"\xaa" * 8)
+    with pytest.raises(ValueError, match="too small"):
+        cache.decrypt("name", result)
+    assert result == bytearray(b"\xaa" * 8)
+
+
 def test_an_unknown_name_reads_as_nothing(ring: DefaultKeyRing) -> None:
     cache = ProtectedCache(ring)
     assert cache.decrypt("missing", bytearray(16)) == 0

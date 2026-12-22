@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Any, Final, Protocol
 
 from botocore.exceptions import ClientError
-from hkdfguard.abstractions import KeyRing
+from hkdfguard.abstractions import CryptographicError, KeyRing
 from hkdfguard.cache import RemoteSecretCache, SecretNameMatching, SecretValueSink
 from hkdfguard.cache.awssecretsmanager import _capture
 
@@ -118,9 +118,10 @@ class AwsSecretsManagerSecretCache(RemoteSecretCache):
         # The value reaches the sink through the capture; the response holds it as "", so it isn't read here.
         capture = _capture.SecretCapture(value)
         refused: Exception | None = None
+        response: object = None
         try:
             with _capture.active(capture):
-                self._client.get_secret_value(SecretId=name)
+                response = self._client.get_secret_value(SecretId=name)
         except ClientError as error:
             refused = capture.failure
             if refused is None:
@@ -142,3 +143,10 @@ class AwsSecretsManagerSecretCache(RemoteSecretCache):
         if not capture.captured:
             raise RuntimeError("The GetSecretValue response wasn't captured: the client never emitted "
                                f"{_capture.EVENT_NAME} (a stubbed client, or the handler was unregistered).")
+        # Secrets Manager's names are case-sensitive, and this cache asks by name, never ARN: the
+        # answer must be for exactly that secret. The value is in the sink already; raising discards
+        # it, since a fetch's values are kept only once it returns.
+        answered = response.get("Name") if isinstance(response, Mapping) else None
+        if answered != name:
+            raise CryptographicError(f"Secrets Manager answered a request for secret '{name}' with '{answered}'.")
+

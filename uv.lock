@@ -936,6 +936,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "hkdfguard-abstractions" },
     { name = "hkdfguard-options" },
+    { name = "hkdfguard-securefile" },
 ]
 
 [package.metadata]
@@ -943,6 +944,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50" },
     { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
     { name = "hkdfguard-options", editable = "packages/hkdfguard-options" },
+    { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
 ]
 
 [[package]]

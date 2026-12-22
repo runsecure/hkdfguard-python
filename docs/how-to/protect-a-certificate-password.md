@@ -83,7 +83,8 @@ certificate's key is read. Nothing is cached, so a password protected again is p
 next load. A name not in the mapping reads as missing.
 
 The certificate file itself isn't a key file. `CertificateOptionsLoader` reads it with its own
-trust rules (`KeyFileTrust`), wherever it is.
+trust rules, wherever it is: through `TrustedFile`, trusting administrators and whoever its
+`file_trust` (a `KeyFileTrust`) names.
 
 ## If something goes wrong
 

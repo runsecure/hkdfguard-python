@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from typing import Any, ClassVar, Final
+from urllib.parse import urlsplit
 
 from azure.core.credentials import TokenCredential
 from azure.core.exceptions import HttpResponseError
 from azure.keyvault.secrets import SecretClient
-from hkdfguard.abstractions import PipelineDataProtector
+from hkdfguard.abstractions import CryptographicError, PipelineDataProtector
 from hkdfguard.cache import ResponseBody, SecretJsonBody
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
@@ -150,7 +151,7 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         capture = Capture(take)
         options: dict[str, Any] = {CAPTURE_OPTION: capture}
         try:
-            self._client.get_secret(name, **options)
+            secret = self._client.get_secret(name, **options)
         except HttpResponseError as error:
             if error.status_code == 404:
                 # Missing: nothing handed over.
@@ -159,4 +160,24 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
 
         if not capture.captured:
             raise RuntimeError("Key Vault's response didn't pass through the writer's capture policy.")
+        # Key Vault's names ignore case, so the answer may differ from the request in case only. The
+        # values are encrypted already; dropping them keeps them from being written under name.
+        answered = _secret_name_of(getattr(secret, "id", None))
+        if answered is None or answered.lower() != name.lower():
+            raise CryptographicError(f"Key Vault answered a request for secret '{name}' with '{answered or getattr(secret, 'id', None)}'.")
         values.update(read)
+
+
+def _secret_name_of(secret_id: object) -> str | None:
+    # The secret's name in a Get Secret id (https://<vault>/secrets/<name>[/<version>]); None if there
+    # is no id or it isn't a secret's - a key's or a certificate's id names something else.
+    if not isinstance(secret_id, str):
+        return None
+    try:
+        parts = urlsplit(secret_id)
+    except ValueError:
+        return None
+    segments = parts.path.split("/")
+    if parts.scheme.lower() != "https" or len(segments) < 3 or segments[1].lower() != "secrets" or not segments[2]:
+        return None
+    return segments[2]

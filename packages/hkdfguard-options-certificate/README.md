@@ -55,6 +55,19 @@ with loader.load(options, "tls") as certificate:  # or: await loader.load_async(
     signature = certificate.sign(data, hashes.SHA256(), padding.PSS(padding.MGF1(hashes.SHA256()), padding.PSS.DIGEST_LENGTH))
 ```
 
+Every certificate and key file - a PKCS#12 file, a PEM certificate and its key, a Linux provider's
+certificate file - is read through `hkdfguard-securefile`'s `TrustedFile`, at most 1 MiB of it. It
+is refused with `PermissionError` unless only the operating system's administrators, and the
+principals the loader's `file_trust` adds, could have written or replaced it and every folder above
+it: whoever can replace a certificate file chooses the certificate presented or trusted. Name the
+account that deploys the files when it isn't an administrator:
+
+```python
+from hkdfguard.securefile import KeyFileTrust
+
+loader = CertificateOptionsLoader(passwords, file_trust=KeyFileTrust(unix_user_ids=[1001]))  # None: administrators only
+```
+
 `CertificateOptionsValidator` (also `options.validate()` / `options.require_valid()`) reports every
 failure at once; the loader validates first and raises `CertificateOptionsValidationError` (an
 `hkdfguard.options.OptionsValidationError`) listing them.

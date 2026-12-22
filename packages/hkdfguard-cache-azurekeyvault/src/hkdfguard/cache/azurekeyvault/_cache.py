@@ -6,11 +6,12 @@ import logging
 from collections.abc import Iterable, Mapping
 from types import TracebackType
 from typing import Any, ClassVar, Final, Self
+from urllib.parse import urlsplit
 
 from azure.core.credentials import TokenCredential
 from azure.core.exceptions import HttpResponseError
 from azure.keyvault.secrets import SecretClient
-from hkdfguard.abstractions import KeyRing
+from hkdfguard.abstractions import CryptographicError, KeyRing
 from hkdfguard.cache import RemoteSecretCache, SecretNameMatching, SecretValueSink
 from hkdfguard.cache.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
 
@@ -133,7 +134,7 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
         capture = Capture(value)
         options: dict[str, Any] = {CAPTURE_OPTION: capture}
         try:
-            self._client.get_secret(name, **options)
+            secret = self._client.get_secret(name, **options)
         except HttpResponseError as error:
             if error.status_code == 404:
                 return
@@ -141,6 +142,12 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
 
         if not capture.captured:
             raise RuntimeError("Key Vault's response didn't pass through the cache's capture policy.")
+        # Key Vault's names ignore case, so the answer may differ from the request in case only. The
+        # value is in the sink already; raising discards it, since a fetch's values are kept only once
+        # it returns.
+        answered = _secret_name_of(getattr(secret, "id", None))
+        if answered is None or answered.lower() != name.lower():
+            raise CryptographicError(f"Key Vault answered a request for secret '{name}' with '{answered or getattr(secret, 'id', None)}'.")
 
     def close(self) -> None:
         """Closes the cache's Key Vault client and its HTTP session. Values already cached stay readable."""
@@ -151,3 +158,18 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
 
     def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None) -> None:
         self.close()
+
+
+def _secret_name_of(secret_id: object) -> str | None:
+    # The secret's name in a Get Secret id (https://<vault>/secrets/<name>[/<version>]); None if there
+    # is no id or it isn't a secret's - a key's or a certificate's id names something else.
+    if not isinstance(secret_id, str):
+        return None
+    try:
+        parts = urlsplit(secret_id)
+    except ValueError:
+        return None
+    segments = parts.path.split("/")
+    if parts.scheme.lower() != "https" or len(segments) < 3 or segments[1].lower() != "secrets" or not segments[2]:
+        return None
+    return segments[2]

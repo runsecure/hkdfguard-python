@@ -26,7 +26,7 @@ from azure.core.pipeline.transport import RequestsTransport
 from azure.core.rest import HttpRequest, HttpResponse
 from azure.identity import DefaultAzureCredential
 from azure.keyvault.secrets import KeyVaultSecret, SecretClient
-from hkdfguard.abstractions import AeadAlgorithm, KeyRing, ProtectedReadOnlyCache
+from hkdfguard.abstractions import AeadAlgorithm, CryptographicError, KeyRing, ProtectedReadOnlyCache
 from hkdfguard.cache import InvalidSecretDataError, ProtectedCache, ProtectedCacheCollection, RemoteSecretCache, SecretNameMatching, SecretValueSink
 from hkdfguard.cache.azurekeyvault import AzureKeyVaultSecretCache
 from hkdfguard.cache.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
@@ -535,6 +535,29 @@ def test_a_response_that_is_not_json_is_refused(vault: SecretsHttpStub, ring: De
 
     with pytest.raises(InvalidSecretDataError):
         cache.decrypt("item", bytearray(16))
+
+
+@pytest.mark.parametrize("secret_id", [f"{VAULT}/secrets/other/0123456789abcdef0123456789abcdef", f"{VAULT}/keys/item/0123456789abcdef",
+                                       f"{VAULT}/certificates/item", None])
+def test_a_response_for_another_secret_is_refused_and_nothing_is_cached(vault: SecretsHttpStub, ring: DefaultKeyRing, secret_id: str | None) -> None:
+    cache = create(vault, ring)
+    body: dict[str, Any] = {"value": "s3cret", "attributes": {"enabled": True}}
+    if secret_id is not None:
+        body["id"] = secret_id
+    vault.raw_body = json.dumps(body)
+    with pytest.raises(CryptographicError, match="answered a request for secret 'item'"):
+        cache.decrypt("item", bytearray(64))
+
+    vault.raw_body = None
+    vault.set("item", "right")
+    assert decrypt_string(cache, "item") == "right"
+
+
+def test_a_response_naming_the_secret_in_another_case_is_accepted(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
+    # Key Vault's names ignore case.
+    cache = create(vault, ring)
+    vault.raw_body = json.dumps({"value": "s3cret", "id": f"{VAULT}/secrets/ITEM/0123456789abcdef0123456789abcdef"})
+    assert decrypt_string(cache, "item") == "s3cret"
 
 
 def test_a_credential_failure_propagates(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:

@@ -24,7 +24,7 @@ from azure.core.pipeline.transport import RequestsTransport
 from azure.core.rest import HttpRequest, HttpResponse
 from azure.keyvault.secrets import SecretClient
 from hkdfguard import abstractions
-from hkdfguard.abstractions import KeyNotFoundError, PipelineDataProtector
+from hkdfguard.abstractions import CryptographicError, KeyNotFoundError, PipelineDataProtector
 from hkdfguard.cache import InvalidSecretDataError
 from hkdfguard.pipeline.azurekeyvault import AzureKeyVaultSecretPipelineWriter
 from hkdfguard.pipeline.azurekeyvault._capture import CAPTURE_OPTION
@@ -243,6 +243,23 @@ class TestAzureKeyVaultSecretPipelineWriter(SecretPipelineWriterContract):
             with pytest.raises(InvalidSecretDataError):
                 writer.pull_secrets()
             assert len(writer.protected_secrets) == 0
+
+    @pytest.mark.parametrize("secret_id", [VAULT + "/secrets/Other/0123456789abcdef0123456789abcdef", VAULT + "/keys/Item/01234567", None])
+    def test_a_response_for_another_secret_is_refused_and_nothing_is_written(self, secret_id: str | None) -> None:
+        body: dict[str, Any] = {"value": '{"k":"s3cret"}'}
+        if secret_id is not None:
+            body["id"] = secret_id
+        self.vault.raw_body = json.dumps(body)
+        with self.create(self.protector, ["Item", "Item#k"]) as writer:
+            with pytest.raises(CryptographicError, match="answered a request for secret 'Item'"):
+                writer.pull_secrets()
+            assert len(writer.protected_secrets) == 0
+
+    def test_a_response_naming_the_secret_in_another_case_is_accepted(self) -> None:
+        self.vault.raw_body = json.dumps({"value": "s3cret", "id": VAULT + "/secrets/ITEM/0123456789abcdef0123456789abcdef"})
+        with self.create(self.protector, ["Item"]) as writer:
+            writer.pull_secrets()
+            assert self.decrypt(writer.protected_secrets["Item"], "Item") == "s3cret"
 
     def test_a_response_without_a_string_value_holds_nothing(self) -> None:
         self.vault.raw_body = '{"value":5,"id":"' + VAULT + '/secrets/Item/0123456789abcdef0123456789abcdef"}'

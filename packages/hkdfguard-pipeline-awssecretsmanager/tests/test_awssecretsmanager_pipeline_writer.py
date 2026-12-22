@@ -17,7 +17,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError, NoRegionError
 from botocore.stub import Stubber
 from hkdfguard import abstractions
-from hkdfguard.abstractions import KeyNotFoundError, PipelineDataProtector
+from hkdfguard.abstractions import CryptographicError, KeyNotFoundError, PipelineDataProtector
 from hkdfguard.cache import InvalidSecretDataError
 from hkdfguard.pipeline.awssecretsmanager import AwsSecretsManagerSecretPipelineWriter
 from pipeline_test_support import SecretPipelineWriterContract
@@ -214,6 +214,15 @@ class TestAwsSecretsManagerSecretPipelineWriter(SecretPipelineWriterContract):
         self.aws.raw_body = body
         with self.create(self.protector, ["item"]) as writer:
             with pytest.raises(InvalidSecretDataError):
+                writer.pull_secrets()
+            assert len(writer.protected_secrets) == 0
+
+    @pytest.mark.parametrize("answered", ["other", "ITEM", None])
+    def test_a_response_for_another_secret_is_refused_and_nothing_is_written(self, answered: str | None) -> None:
+        name_member = "" if answered is None else '"Name":' + json.dumps(answered) + ","
+        self.aws.raw_body = ("{" + name_member + '"SecretString":"{\\"k\\":\\"s3cret\\"}"}').encode()
+        with self.create(self.protector, ["item", "item#k"]) as writer:
+            with pytest.raises(CryptographicError, match="answered a request for secret 'item'"):
                 writer.pull_secrets()
             assert len(writer.protected_secrets) == 0
 

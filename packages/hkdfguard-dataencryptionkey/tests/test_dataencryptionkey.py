@@ -488,6 +488,18 @@ def test_a_protector_round_trips_small_and_large_values(plaintext: str, algorith
         assert bytes(result[: protector.decrypt(formatted, result)]) == plaintext.encode()
 
 
+def test_a_protector_leaves_a_too_small_buffer_untouched() -> None:
+    # .NET's GetChars wrote what fit before it threw; here the plaintext is bytes, and the size is
+    # checked before anything is written.
+    with ring_with_one_key() as ring:
+        protector = ring.create_protector("purpose")
+        formatted = protector.encrypt("SECRET-VALUE")
+        result = bytearray(b"\xaa" * 8)
+        with pytest.raises(ValueError, match="too small"):
+            protector.decrypt(formatted, result)
+        assert result == bytearray(b"\xaa" * 8)
+
+
 def test_a_protector_refuses_another_name_another_version_and_malformed_input() -> None:
     with ring_with_one_key() as ring:
         formatted = ring.create_protector("purpose-a").encrypt("hello")

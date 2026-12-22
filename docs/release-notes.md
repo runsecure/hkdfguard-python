@@ -127,6 +127,16 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 
 ### Fixes
 
+- **Remote cache secret bodies refuse a secret property in another case.** `SecretJsonBody`
+  matched `SecretString`, `SecretBinary`, `value` and path steps by exact case, and skipped a
+  property that differed only in case, which an SDK might still have read into a `str`. Such a
+  property is now refused with `InvalidSecretDataError`; other properties are left alone, as before.
+
+- **AWS and Azure responses must be for the secret asked for.** The caches and pipeline writers
+  check the response's secret name (Secrets Manager's `Name`, exactly; the name in Key Vault's
+  `id`, ignoring case as Key Vault does, and only under `secrets/`) and raise `CryptographicError`
+  otherwise, keeping nothing from it.
+
 - **System libraries are never searched for.** The trust checks call into libc on Linux, libSystem
   on macOS and kernel32 on Windows. libc and libSystem are now taken only as the copies the process
   already runs on (`RTLD_NOLOAD`), and kernel32 only from System32, never from python.exe's folder
@@ -175,6 +185,15 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   account** (`VaultClientOptions.from_environment(..., tls_file_trust=...)` for the environment's
   files). Each file may be at most 1 MiB. The client key and the key stores are read into a buffer
   zeroed once parsed. `hkdfguard-integration-hashicorpvault` now depends on `hkdfguard-securefile`.
+- **Certificate and key files are read through `TrustedFile`.** `CertificateOptionsLoader` read a
+  PKCS#12 file, a PEM certificate and its key, and a Linux provider's certificate file with no check
+  on who could write them, so whoever could replace one chose the certificate presented or trusted,
+  or the key. Each is now refused with `PermissionError` unless only administrators, and the
+  principals the loader's new `file_trust` names, could have written it and the folders above it.
+  **This refuses files a deployment or developer owns until `file_trust` names that account**:
+  `CertificateOptionsLoader(passwords, file_trust=KeyFileTrust(unix_user_ids=[1001]))`. Each file may
+  be at most 1 MiB (it was 4 MiB); a larger one is still `InvalidCertificateFileError`.
+  `hkdfguard-options-certificate` now depends on `hkdfguard-securefile`.
 
 - **Cached values outlive their key's retirement.** Once the ring retired a superseded ephemeral
   key, a value cached under it raised `KeyNotFoundError` for the rest of the process. Now

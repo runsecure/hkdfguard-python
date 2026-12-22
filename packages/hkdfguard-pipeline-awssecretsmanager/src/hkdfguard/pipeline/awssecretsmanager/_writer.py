@@ -7,7 +7,7 @@ from typing import Any, Final, Protocol
 
 import botocore.session
 from botocore.exceptions import ClientError
-from hkdfguard.abstractions import PipelineDataProtector
+from hkdfguard.abstractions import CryptographicError, PipelineDataProtector
 from hkdfguard.cache import ResponseBody, SecretJsonBody
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.awssecretsmanager import _capture
@@ -145,9 +145,10 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
 
         capture = _capture.SecretCapture(take)
         refused: Exception | None = None
+        response: object = None
         try:
             with _capture.active(capture):
-                self._client.get_secret_value(SecretId=name)
+                response = self._client.get_secret_value(SecretId=name)
         except ClientError as error:
             refused = capture.failure
             if refused is None:
@@ -170,4 +171,10 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
         if not capture.captured:
             raise RuntimeError("The GetSecretValue response wasn't captured: the client never emitted "
                                f"{_capture.EVENT_NAME} (a stubbed client, or the handler was unregistered).")
+        # Secrets Manager's names are case-sensitive, and this writer asks by name, never ARN: the
+        # answer must be for exactly that secret. The values are encrypted already; dropping them
+        # keeps them from being written under name.
+        answered = response.get("Name") if isinstance(response, Mapping) else None
+        if answered != name:
+            raise CryptographicError(f"Secrets Manager answered a request for secret '{name}' with '{answered}'.")
         values.update(read)

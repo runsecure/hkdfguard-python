@@ -275,6 +275,31 @@ def test_a_body_that_cant_be_trusted_is_refused_and_nothing_is_cached(ring: Defa
     assert cache.decrypt("item", bytearray(16)) == 0
 
 
+@pytest.mark.parametrize(("body", "text", "base64_property", "path", "refused"), [
+    ('{"secretString":"s3cret"}', "SecretString", "SecretBinary", (), "secretString"),
+    ('{"SECRETBINARY":"czNjcmV0"}', "SecretString", "SecretBinary", (), "SECRETBINARY"),
+    ('{"secret\\u0053tring":"s3cret"}', "SecretString", "SecretBinary", (), "secretString"),
+    ('{"Data":{"data":{"value":"s3cret"}}}', "value", None, ("data", "data"), "Data"),
+    ('{"data":{"DATA":{"value":"s3cret"}}}', "value", None, ("data", "data"), "DATA"),
+])
+def test_a_secret_property_in_another_case_is_refused(ring: DefaultKeyRing, body: str, text: str, base64_property: str | None,
+                                                      path: tuple[str, ...], refused: str) -> None:
+    # Matched exactly it would be passed over, and an SDK matching names ignoring case would read the
+    # secret from it into a str.
+    cache = SinkCache(ring)
+    cache.on_fetch = lambda name, sink: SecretJsonBody.capture(io.BytesIO(utf8(body)), sink, text, base64_property, object_path=path)
+
+    with pytest.raises(InvalidSecretDataError, match=f"property '{refused}', which differs from") as error:
+        cache.decrypt("item", bytearray(16))
+    assert "s3cret" not in str(error.value)
+
+
+def test_other_properties_in_any_case_are_still_skipped(ring: DefaultKeyRing) -> None:
+    redacted, value = captured(ring, '{"Name":"x","NAME":"y","SecretStrings":"z","SecretString":"s3cret"}', "SecretString", "SecretBinary")
+    assert value == b"s3cret"
+    assert redacted == '{"Name":"x","NAME":"y","SecretStrings":"z","SecretString":""}'
+
+
 @pytest.mark.parametrize(("body", "position"), [('{"value":"s3cr\\qt"}', 15), ('{"value":"s3cr\x01t"}', 14)])
 def test_a_malformed_secret_is_reported_by_position_only_never_by_the_byte_rejected(ring: DefaultKeyRing, body: str, position: int) -> None:
     cache = SinkCache(ring)

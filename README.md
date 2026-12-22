@@ -50,7 +50,7 @@ Each component distribution installs one subpackage of the `hkdfguard` namespace
 | `hkdfguard-pipeline-googlesecretmanager` | `hkdfguard.pipeline.googlesecretmanager` | HkdfGuard.Pipeline.GoogleSecretManager | `GoogleSecretManagerSecretPipelineWriter` over one Google Cloud project's Secret Manager, through a gRPC client's channel; each payload checked against its CRC32C and the secret it names |
 | `hkdfguard-pipeline-hashicorpvault`   | `hkdfguard.pipeline.hashicorpvault`     | HkdfGuard.Pipeline.HashiCorpVault    | `HashiCorpVaultSecretPipelineWriter` and `HashiCorpVaultPipelineOptions` over a HashiCorp Vault KV engine, version 1 or 2, with the token from a `VaultTokenSource`, through the standard library's HTTP client |
 | `hkdfguard-options`                   | `hkdfguard.options`                     | HkdfGuard.Options                    | `HkdfGuardOptions`, `KeyFileOptions`, `OptionsValidationError` |
-| `hkdfguard-options-certificate`       | `hkdfguard.options.certificate`         | HkdfGuard.Options.Certificate        | `CertificateOptions` (one of a Windows store, a macOS keychain, a Linux OpenSSL provider, or a password-protected PKCS#12 or PEM file, with .NET's configuration keys), `CertificateOptionsValidator`, `CertificateOptionsLoader` and the `LoadedCertificate` it opens: a store's key is never exported - `sign`/`decrypt` call CNG or the keychain - and File and Linux sources give an `ssl.SSLContext` |
+| `hkdfguard-options-certificate`       | `hkdfguard.options.certificate`         | HkdfGuard.Options.Certificate        | `CertificateOptions` (one of a Windows store, a macOS keychain, a Linux OpenSSL provider, or a password-protected PKCS#12 or PEM file, with .NET's configuration keys), `CertificateOptionsValidator`, `CertificateOptionsLoader` and the `LoadedCertificate` it opens: a store's key is never exported - `sign`/`decrypt` call CNG or the keychain - and File and Linux sources give an `ssl.SSLContext`. Every certificate and key file is read through `TrustedFile` with the loader's `file_trust` (administrators only by default) |
 | `hkdfguard-integration-configurationresolver` | `hkdfguard.integration.configurationresolver` | HkdfGuard.Integration.ConfigurationResolver | `ProtectedCacheValueProvider` and `ResolvingProtectedCacheCollection`, which resolve `${name}` templates from the caches; and the parts of ConfigurationResolver they use: `DefaultToken`, `ConfigurationItemReader`, `ConfigurationItemResolver`, `ConfigurationResolverBuilder`, `ValueProviderBase`, `CompositeValueProvider`, `ConfigurationKeyError` |
 
 Naming: abstract base classes drop the .NET `I` prefix (`ICryptoProvider` -> `CryptoProvider`), and
@@ -465,6 +465,11 @@ from hkdfguard.options.certificate import CertificateOptions, CertificateOptions
 with CertificateOptionsLoader(secrets).load(CertificateOptions.from_mapping(config["Certificate"])) as certificate:
     context = certificate.create_ssl_context(ssl.Purpose.CLIENT_AUTH)  # File and Linux sources
 ```
+
+Every certificate and key file is read through `TrustedFile`, and refused unless only the operating
+system's administrators, and the principals the loader's `file_trust` (a `KeyFileTrust`) adds, could
+have written it and the folders above it. Add the account that deploys the files when it isn't an
+administrator: `CertificateOptionsLoader(secrets, file_trust=deployers)`.
 
 A Windows or macOS store's key stays in CNG or the keychain: `sign` and `decrypt` call the store,
 and `create_ssl_context` refuses, since Python's `ssl` takes a key only from a file. A Linux provider's

@@ -203,6 +203,8 @@ def _read_object(reader: JsonReader, path: tuple[str, ...], target: _Target) -> 
     while reader.read() and reader.token() is JsonToken.PROPERTY_NAME:
         if path:
             is_parent = reader.value_text_equals(path[0])
+            if not is_parent:
+                _refuse_other_case(reader, path[0], None)
             reader.read()
             if is_parent and reader.token() is JsonToken.START_OBJECT:
                 _read_object(reader, path[1:], target)
@@ -218,6 +220,8 @@ def _read_property(reader: JsonReader, target: _Target) -> None:
     assert target.text_property is not None
     is_text = reader.value_text_equals(target.text_property)
     is_base64 = not is_text and target.base64_property is not None and reader.value_text_equals(target.base64_property)
+    if not (is_text or is_base64):
+        _refuse_other_case(reader, target.text_property, target.base64_property)
     reader.read()
 
     if not (is_text or is_base64) or reader.token() is not JsonToken.STRING:
@@ -232,6 +236,21 @@ def _read_property(reader: JsonReader, target: _Target) -> None:
         target.handed_over = True
 
     target.secrets.append((reader.token_start, reader.bytes_consumed))
+
+
+def _refuse_other_case(reader: JsonReader, expected: str, also_expected: str | None) -> None:
+    # A property name that is one of the expected ones in another case ("secretString" for
+    # "SecretString") is refused: matched exactly, it would be passed over, and an SDK that matches
+    # names ignoring case would read the secret from it into a str. No store sends one, so it means
+    # the body isn't what this was written for. Property names are short and not secret; only a name
+    # of about the right length is decoded.
+    if reader.value_length > 4 * max(len(expected), len(also_expected or "")):
+        return
+    name = reader.get_string()
+    for candidate in (expected, also_expected):
+        if candidate is not None and name.casefold() == candidate.casefold():
+            raise InvalidSecretDataError(f"The response body has a property '{name}', which differs from '{candidate}' only in case; "
+                                         "refusing it rather than leave a secret in it unprotected.")
 
 
 def _hand_over(reader: JsonReader, is_base64: bool, value: SecretValueReceiver) -> None:

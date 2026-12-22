@@ -113,6 +113,13 @@ passwords = NativeSecretSource("com.company.orders", {
 loader = CertificateOptionsLoader(passwords)
 ```
 
+The loader reads the certificate and key files through `TrustedFile`: each is refused with
+`PermissionError` unless only the operating system's administrators could have written it and the
+folders above it. When another account deploys them - `/etc/myapp` owned by a `deploy` user, say -
+name it: `CertificateOptionsLoader(passwords, file_trust=KeyFileTrust(unix_user_ids=[1001]))`
+(`KeyFileTrust` from `hkdfguard.securefile`; `windows_principals=[sid]` on Windows). Each file may be
+at most 1 MiB.
+
 The secret name is bound into the password's wrapping key exactly as given to `-sid`, so it must be
 1-64 lowercase ASCII letters, digits, `.`, `_` and `-`: rename a `PasswordSecretName` with uppercase
 letters. The file must lie beneath one of the native policy's key file roots, as a key file must.

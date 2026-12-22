@@ -21,7 +21,7 @@ from botocore.config import Config
 from botocore.credentials import CredentialResolver
 from botocore.exceptions import ClientError, NoCredentialsError
 from botocore.stub import Stubber
-from hkdfguard.abstractions import AeadAlgorithm, ProtectedReadOnlyCache
+from hkdfguard.abstractions import AeadAlgorithm, CryptographicError, ProtectedReadOnlyCache
 from hkdfguard.cache import InvalidSecretDataError, ProtectedCache, ProtectedCacheCollection, SecretJsonBody
 from hkdfguard.cache.awssecretsmanager import AwsSecretsManagerSecretCache, SecretsManagerClient
 from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
@@ -723,3 +723,19 @@ def test_the_constructor_refuses_a_none_client_or_ring_or_a_client_without_an_ev
     with pytest.raises(TypeError, match="botocore client"):
         AwsSecretsManagerSecretCache(not_botocore, ring)
     assert AwsSecretsManagerSecretCache(client, ring, None).decrypt("missing", bytearray(16)) == 0
+
+
+@pytest.mark.parametrize("answered", ["prod/other", "Prod/Db", None])
+def test_a_response_for_another_secret_is_refused_and_nothing_is_cached(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache,
+                                                                         answered: str | None) -> None:
+    # Names are exact in Secrets Manager, and the cache asks by name: anything else isn't the answer.
+    name_member = "" if answered is None else '"Name":' + json.dumps(answered) + ","
+    aws.raw_body = ("{" + name_member + '"SecretString":"s3cret","VersionId":"v"}').encode()
+    with pytest.raises(CryptographicError, match="answered a request for secret 'prod/Db'"):
+        cache.decrypt("prod/Db", bytearray(64))
+
+    # Nothing from it was kept: the next lookup fetches again.
+    aws.raw_body = None
+    aws.set_string("prod/Db", "right")
+    assert decrypt_string(cache, "prod/Db") == "right"
+    assert aws.gets == ["prod/Db", "prod/Db"]

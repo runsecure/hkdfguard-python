@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import binascii
-import os
 import re
 from dataclasses import dataclass
 
@@ -14,35 +13,25 @@ from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes, Pub
 from cryptography.hazmat.primitives.serialization import load_der_private_key, load_pem_private_key
 from hkdfguard.options.certificate import _pbe, _pkcs12
 from hkdfguard.options.certificate._errors import InvalidCertificateFileError, UnsupportedCertificateError
+from hkdfguard.securefile import FileTooLargeError, KeyFileTrust, TrustedFile
 
-_MAX_FILE_SIZE = 4 * 1024 * 1024  # far beyond any certificate, chain or key file
+MAX_FILE_BYTES = 1024 * 1024  # far beyond any certificate, chain or key file, as .NET's loader allows
 _BEGIN = re.compile(rb"-----BEGIN ([A-Z0-9 #]+)-----")
 _PLAIN_KEYS = frozenset({"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"})
 
 
-def read_file(path: str) -> bytearray:
-    """A whole file, read into a new ``bytearray`` sized once - so a key file is never copied into
-    memory that can't be wiped.
+def read_file(path: str, trust: KeyFileTrust) -> bytearray:
+    """A whole file, read through :class:`TrustedFile` - only once the file and every folder above it
+    pass its checks under ``trust`` - into a new ``bytearray`` the caller wipes, so a key file is never
+    left in memory that can't be wiped.
 
-    :raises OSError: it can't be read
-    :raises InvalidCertificateFileError: it is far larger than any certificate or key file
+    :raises OSError: it can't be read, or ``trust`` doesn't trust where it lies (``PermissionError``)
+    :raises InvalidCertificateFileError: it is larger than any certificate or key file
     """
-    with open(path, "rb", buffering=0) as file:
-        size = os.fstat(file.fileno()).st_size
-        if size > _MAX_FILE_SIZE:
-            raise InvalidCertificateFileError(f"'{path}' is {size} bytes: too large to be a certificate or key file.")
-        data = bytearray(size)
-        view = memoryview(data)
-        read = 0
-        while read < size:
-            count = file.readinto(view[read:])
-            if not count:
-                break
-            read += count
-        if read != size:
-            data[:] = bytes(size)
-            raise InvalidCertificateFileError(f"'{path}' changed while it was read.")
-        return data
+    try:
+        return TrustedFile.read(path, trust, MAX_FILE_BYTES)
+    except FileTooLargeError as error:
+        raise InvalidCertificateFileError(f"'{path}' is larger than {MAX_FILE_BYTES} bytes: too large to be a certificate or key file.") from error
 
 
 @dataclass(frozen=True)

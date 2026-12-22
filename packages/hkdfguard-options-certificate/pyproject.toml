@@ -8,6 +8,7 @@ requires-python = ">=3.12"
 dependencies = [
     "hkdfguard-abstractions",
     "hkdfguard-options",
+    "hkdfguard-securefile",
     "cryptography>=50",
 ]
 classifiers = [
