@@ -33,7 +33,7 @@ Each component distribution installs one subpackage of the `hkdfguard` namespace
 | `hkdfguard-diagnostics`               | `hkdfguard.diagnostics`                 | HkdfGuard.Diagnostics                | `HkdfGuardTelemetry`, `CacheMetrics`, span/attribute/event/metric names, `HkdfGuardLog` |
 | `hkdfguard-abstractions`              | `hkdfguard.abstractions`                | HkdfGuard.Abstractions               | `CryptoProvider`, `CryptoProviderFactory`, `AeadAlgorithm`, `EphemeralKeyStorage`, `AeadValue`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `BinaryDestination`/`AsyncBinaryDestination`, the process stdin a pipeline writes to; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose`, the exception types; `JsonReader`, the strict JSON reader secrets are parsed with |
 | `hkdfguard-cryptoprovider-managed`  | `hkdfguard.cryptoprovider.managed`    | HkdfGuard.CryptoProvider.Managed   | `InMemoryCryptoProvider`, `ManagedCryptoProviderFactory` (managed ephemeral keys, AES-256-GCM or ChaCha20-Poly1305), `PipelineDataProtector` (the pipeline's, AES-256-GCM or ChaCha20-Poly1305) |
-| `hkdfguard-native-interop`            | `hkdfguard.native.interop`              | HkdfGuard.Native.Interop             | `HkdfGuardNative` (the native library's functions and constants) and `NativeCapabilities`, the verified loaders of the native library, `NativeStatus` and `describe_status`, `NativeProcessHardening` |
+| `hkdfguard-native-interop`            | `hkdfguard.native.interop`              | HkdfGuard.Native.Interop             | `HkdfGuardNative` (the native library's functions and constants) and `NativeCapabilities`, the verified loaders of the native library, `NativeStatus` and `describe_status`, `NativeProcessHardening`, `NativeSessionMemory` (Windows: room for the library's locked session memory) |
 | `hkdfguard-native`                    | `hkdfguard.native`                      | HkdfGuard.Native                     | `NativeCryptoProviderFactory`, `NativeCryptoProvider`: key files and native ephemeral keys held in the native library's protected memory; `NativeSecretSource`: certificate passwords protected by `hkdfguard protect` (Linux) |
 | `hkdfguard-securefile`                | `hkdfguard.securefile`                  | HkdfGuard.SecureFile                 | `TrustedFile`, `KeyFileTrust`, `FileTooLargeError`: the native library's file location checks, in Python, for secrets files, certificates and any other file of a bounded size |
 | `hkdfguard-integration-hashicorpvault` | `hkdfguard.integration.hashicorpvault` | HkdfGuard.Integration.HashiCorpVault | The Vault client library, and what every Vault integration shares: `VaultTlsOptions` (PEM or PKCS#12 trust and client keys, store passwords protected by the key ring), the token sources, the address, path and token checks, the retries, and `VaultRequestError` |
@@ -105,6 +105,11 @@ unwraps it under the service's KEK. Each key is opened with a probe that runs ev
 checks, so a bad key fails `build`, not the first encrypt. A native ephemeral key's DEK is generated
 and wrapped by the library; the process keeps only the wrapped payload, and closing the ring ends
 its native session.
+
+On Windows, a process that holds more than two or three keys at once (key files and native
+ephemeral keys together) must first make room for their locked memory, once, before building a
+ring: `NativeSessionMemory.reserve(sessions)`. Without it the key past what fits fails `build`
+with status -118. See [Locked session memory on Windows](#locked-session-memory-on-windows).
 
 ## Encryption budget
 
@@ -348,6 +353,53 @@ file (-34), a file of the wrong size (-35, -36), one holding what looks like an 
 treat it as a key exposure), a right-size file that isn't a valid wrapped payload (-38), an
 untrusted path (-39), and a file outside the folders its policy allows key files in (-40). These
 checks can't be turned off.
+
+### Locked session memory on Windows
+
+The Windows library locks every open key's memory into RAM with `VirtualLock`, so it is never
+written to the page file: **28 KiB per session** (each key file, and each native ephemeral key),
+plus **4 KiB once per process**. Windows limits what a process may lock by its minimum working set,
+which starts at 200 KiB: about six sessions in a process that locks nothing else, fewer than the
+default `SessionMaxSessions` of 8. The library never raises it itself; the application does. If it
+doesn't, the session past what fits is refused with `MEMORY_PROTECTION_FAILED` (-118), which
+`KeyRingBuilder.build` raises as a `CryptographicError`. It depends on how many keys are open, so a
+process can run for weeks and then fail when a key rotation adds one.
+
+`NativeSessionMemory.reserve` raises the working set by what a number of sessions lock. Call it
+once, early in startup, before the first key ring is built:
+
+```python
+from hkdfguard.native.interop import NativeSessionMemory
+
+NativeSessionMemory.reserve(8 + 2)   # SessionMaxSessions, plus the native ephemeral keys held at once
+```
+
+Count every session the process holds at once:
+
+- each key file, once per identity that uses it, up to the policy's `SessionMaxSessions` (8 by
+  default, at most 64). Rings over the same key file share its session, and the session outlives
+  the ring until it has gone unused for `SessionIdleSeconds` (15 minutes by default), so count a
+  key file a ring used recently as well as one in use.
+- each native ephemeral key held (`EphemeralKeyStorage.NATIVE`), up to `SessionMaxWrappedSessions`
+  (16 by default, at most 256). Its session ends when its ring closes. Managed ephemeral keys lock
+  nothing.
+
+Sizing for the policy's limits (`8 + 16` by default) covers anything the library will open. Add
+room for anything else the process locks. Each call adds to what earlier calls reserved, so call it
+once. A process that holds no more than two or three keys at once doesn't need it.
+
+It raises the maximum working set and then the minimum, keeping both limits soft, as they are by
+default: Windows doesn't hold the process to them, and only locked pages are guaranteed to stay in
+RAM. It needs the "Increase a process working set" right (`SeIncreaseWorkingSetPrivilege`), which
+Windows grants to Users by default; if Windows refuses, it raises `OSError` and changes nothing.
+`NativeSessionMemory.bytes_for(sessions)` gives the number of bytes it adds.
+
+On Linux and macOS it does nothing, so cross-platform code can call it unconditionally. There the
+library locks with `mlock`, bounded by `RLIMIT_MEMLOCK`, which the service's configuration sets
+(`LimitMEMLOCK=` in a systemd unit), not the process.
+
+Don't set the policy's `SessionRequireLockedMemory` to 0 to avoid this: sessions then open with keys
+that can be paged out to disk.
 
 ### Process hardening
 

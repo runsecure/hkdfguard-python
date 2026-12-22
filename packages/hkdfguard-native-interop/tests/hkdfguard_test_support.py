@@ -171,15 +171,10 @@ def native_test_service() -> str:
 
 # --- The process's working set on Windows -------------------------------------------------------------
 #
-# The Windows library locks each session's key memory with VirtualLock (28 KiB a session, and 4 KiB
-# more once per process) unless SessionUseVbsEnclave is set, and refuses a session with
-# MEMORY_PROTECTION_FAILED (-118) when SessionRequireLockedMemory demands it and the lock fails. What
-# VirtualLock may lock is bounded by the process's minimum working set, which Windows starts at about
-# 200 KiB: a few sessions. The library leaves raising it to the host, so the tests, as the host, raise
-# it once per process before their first session.
+# The Windows library locks each session's keys with VirtualLock, which the process's minimum working
+# set bounds, and leaves raising it to the host: the tests, as the host, reserve room once per process
+# before their first session, with the helper the README tells applications to use.
 
-WINDOWS_SESSION_LOCK_BYTES = 28 * 1024
-WINDOWS_PROCESS_LOCK_BYTES = 4 * 1024
 WINDOWS_DEFAULT_MAX_SESSIONS = 8
 WINDOWS_WRAPPED_SESSIONS_HELD = 32
 """Wrapped-key (native ephemeral) sessions the tests may hold at once, beyond SessionMaxSessions."""
@@ -199,31 +194,14 @@ def windows_max_sessions() -> int:
 
 @functools.cache
 def raise_windows_working_set() -> None:
-    """Raises this process's maximum, then minimum, working set by what the library locks for
-    SessionMaxSessions plus WINDOWS_WRAPPED_SESSIONS_HELD sessions (SetProcessWorkingSetSizeEx),
-    keeping the current limits' flags. Fails the test if Windows refuses. Windows only."""
-    if sys.platform != "win32":
-        return
-    from ctypes import wintypes
+    """NativeSessionMemory.reserve for SessionMaxSessions plus WINDOWS_WRAPPED_SESSIONS_HELD
+    sessions; fails the test if Windows refuses. Windows only."""
+    from hkdfguard.native.interop import NativeSessionMemory
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel32.GetProcessWorkingSetSizeEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t),
-                                                    ctypes.POINTER(wintypes.DWORD)]
-    kernel32.GetProcessWorkingSetSizeEx.restype = wintypes.BOOL
-    kernel32.SetProcessWorkingSetSizeEx.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
-    kernel32.SetProcessWorkingSetSizeEx.restype = wintypes.BOOL
-
-    process = kernel32.GetCurrentProcess()
-    minimum, maximum, flags = ctypes.c_size_t(), ctypes.c_size_t(), wintypes.DWORD()
-    if not kernel32.GetProcessWorkingSetSizeEx(process, ctypes.byref(minimum), ctypes.byref(maximum), ctypes.byref(flags)):
-        pytest.fail(f"GetProcessWorkingSetSizeEx failed: {ctypes.WinError(ctypes.get_last_error())}")
-    extra = WINDOWS_PROCESS_LOCK_BYTES + WINDOWS_SESSION_LOCK_BYTES * (windows_max_sessions() + WINDOWS_WRAPPED_SESSIONS_HELD)
-    # The maximum first: a minimum above the current maximum is refused.
-    if not (kernel32.SetProcessWorkingSetSizeEx(process, minimum.value, maximum.value + extra, flags.value)
-            and kernel32.SetProcessWorkingSetSizeEx(process, minimum.value + extra, maximum.value + extra, flags.value)):
-        pytest.fail(f"SetProcessWorkingSetSizeEx could not raise the working set by {extra} bytes for the native library's locked "
-                    f"session memory: {ctypes.WinError(ctypes.get_last_error())}")
+    try:
+        NativeSessionMemory.reserve(windows_max_sessions() + WINDOWS_WRAPPED_SESSIONS_HELD)
+    except OSError as error:
+        pytest.fail(str(error))
 
 
 # --- The first native call on macOS -------------------------------------------------------------------

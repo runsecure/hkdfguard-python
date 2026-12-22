@@ -26,6 +26,13 @@ Only the native library reads a key file: Python hands it the path and never ope
 the file. Each key is opened with a probe that runs every check a first call would, so a bad key
 fails when the ring is built, not at its first encrypt.
 
+On Windows the library locks each open key's memory into RAM - 28 KiB per key file or native
+ephemeral key - and Windows allows a process only about six such keys unless it raises its working
+set. A process holding more than two or three at once calls
+`hkdfguard.native.interop.NativeSessionMemory.reserve(sessions)` once at startup, before building a
+ring; otherwise the key past what fits fails with status -118. See the repository README, "Locked
+session memory on Windows".
+
 `NativeSecretSource` is a `ProtectedReadOnlyCache` over protected-secret files: certificate passwords
 `hkdfguard protect` wrapped under a service's KEK and bound to a secret name, for
 `CertificateOptionsLoader` (`hkdfguard-options-certificate`). It is Linux only; on macOS and Windows a

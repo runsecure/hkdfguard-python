@@ -26,6 +26,11 @@ a pipeline in one language can deliver a DEK to a host running the other.
   with `PermissionError` (status -40, `FileOutsideRoots`). Give each service its own folder there,
   such as `/etc/hkdfguard/keys/com.company.orders/`, or add its folder to the policy. Setting the
   roots replaces the defaults.
+- **Windows: room for locked key memory.** The library locks each open key into RAM, 28 KiB per
+  key file or native ephemeral key, and Windows' default working set fits about six. A process
+  that holds more than two or three keys at once calls the new
+  `NativeSessionMemory.reserve(sessions)` (`hkdfguard-native-interop`) once at startup; otherwise
+  the key past what fits fails with `CryptographicError` (status -118, `MemoryProtectionFailed`).
 
 ### Packages
 
