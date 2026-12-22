@@ -1,7 +1,8 @@
 """Real calls into the installed native library through HkdfGuardNative, against the provisioned
 test service (hkdfguard_test_support.native_test_service): encrypt and decrypt through a key file,
 the same through a wrapped key held in memory, and the refusals a caller relies on. Key files go in
-key_file_directory, beneath the platform's key file root (native-integration-v1 §14.4)."""
+key_file_directory, beneath the platform's key file root (native-integration-v1 §14.4); the ones
+that open a session are shared_fresh_key_file's, since a process may hold only max_sessions."""
 
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from pathlib import Path
 import pytest
 from hkdfguard.abstractions import AeadAlgorithm
 from hkdfguard.native.interop import HkdfGuardNative, NativeCapabilities, NativeStatus
-from hkdfguard_test_support import key_file_directory, native_test_service, outside_key_roots_directory, write_key_file
+from hkdfguard_test_support import key_file_directory, native_test_service, outside_key_roots_directory, shared_fresh_key_file, write_key_file
 
 pytestmark = pytest.mark.native
 
@@ -120,7 +121,7 @@ def test_the_library_has_every_group_the_runtime_needs(service: str) -> None:
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS, ids=lambda a: a.name)
 def test_a_key_file_round_trips_under_each_algorithm(service: str, directory: Path, algorithm: AeadAlgorithm) -> None:
-    key_file = new_key_file(service, directory)
+    key_file = shared_fresh_key_file(service, algorithm)
     plaintext = os.urandom(1000)
 
     value = encrypt(service, key_file, algorithm, b"purpose", plaintext)
@@ -131,7 +132,7 @@ def test_a_key_file_round_trips_under_each_algorithm(service: str, directory: Pa
 
 
 def test_an_empty_plaintext_round_trips(service: str, directory: Path) -> None:
-    key_file = new_key_file(service, directory)
+    key_file = shared_fresh_key_file(service, AeadAlgorithm.AES_256_GCM)
 
     value = encrypt(service, key_file, AeadAlgorithm.AES_256_GCM, b"", b"")
 
@@ -140,12 +141,12 @@ def test_an_empty_plaintext_round_trips(service: str, directory: Path) -> None:
 
 
 def test_encrypting_twice_gives_different_values(service: str, directory: Path) -> None:
-    key_file = new_key_file(service, directory)
+    key_file = shared_fresh_key_file(service, AeadAlgorithm.AES_256_GCM)
     assert encrypt(service, key_file, AeadAlgorithm.AES_256_GCM, b"", b"same") != encrypt(service, key_file, AeadAlgorithm.AES_256_GCM, b"", b"same")
 
 
 def test_another_aad_or_another_algorithm_or_a_flipped_character_fails_authentication_and_zeroes_the_output(service: str, directory: Path) -> None:
-    key_file = new_key_file(service, directory)
+    key_file = shared_fresh_key_file(service, AeadAlgorithm.AES_256_GCM)
     value = encrypt(service, key_file, AeadAlgorithm.AES_256_GCM, b"purpose", b"secret")
     tampered = bytearray(value)
     tampered[20] = ord("B") if tampered[20] == ord("A") else ord("A")
@@ -156,7 +157,7 @@ def test_another_aad_or_another_algorithm_or_a_flipped_character_fails_authentic
 
 
 def test_a_value_that_is_not_strict_base64_is_malformed(service: str, directory: Path) -> None:
-    key_file = new_key_file(service, directory)
+    key_file = shared_fresh_key_file(service, AeadAlgorithm.AES_256_GCM)
     value = encrypt(service, key_file, AeadAlgorithm.AES_256_GCM, b"", b"secret")
 
     assert_decrypt_fails(service, key_file, AeadAlgorithm.AES_256_GCM, b"", value[:-4], NativeStatus.CIPHERTEXT_AUTH_FAILED)  # truncated, still base64
@@ -191,7 +192,7 @@ def test_a_key_file_outside_the_key_file_roots_is_not_opened(service: str, tmp_p
 
 
 def test_too_small_a_value_buffer_reports_the_size_to_retry_with(service: str, directory: Path) -> None:
-    key_file = new_key_file(service, directory)
+    key_file = shared_fresh_key_file(service, AeadAlgorithm.AES_256_GCM)
 
     status, needed = HkdfGuardNative.encrypt(service, key_file, AeadAlgorithm.AES_256_GCM, b"", b"x", bytearray(10))
 
@@ -220,7 +221,7 @@ def test_a_wrapped_key_round_trips_and_still_works_after_release(wrapped_service
 
 def test_a_wrapped_key_and_a_key_file_holding_it_read_each_others_values(wrapped_service: str, directory: Path) -> None:
     payload = new_payload(wrapped_service)
-    key_file = str(write_key_file(directory / "same-dek.key", payload))
+    key_file = str(write_key_file(directory / "same-dek.key", payload))  # its session counts against max_sessions (see shared_key_file)
     algorithm = AeadAlgorithm.CHACHA20_POLY1305
     try:
         from_file = encrypt(wrapped_service, key_file, algorithm, b"p", b"one")

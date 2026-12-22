@@ -22,6 +22,7 @@ members = [
     "hkdfguard-diagnostics",
     "hkdfguard-integration-configurationresolver",
     "hkdfguard-integration-hashicorpvault",
+    "hkdfguard-native",
     "hkdfguard-native-interop",
     "hkdfguard-options",
     "hkdfguard-options-certificate",
@@ -626,6 +627,7 @@ dependencies = [
     { name = "hkdfguard-diagnostics" },
     { name = "hkdfguard-integration-configurationresolver" },
     { name = "hkdfguard-integration-hashicorpvault" },
+    { name = "hkdfguard-native" },
     { name = "hkdfguard-native-interop" },
     { name = "hkdfguard-options" },
     { name = "hkdfguard-options-certificate" },
@@ -663,6 +665,7 @@ requires-dist = [
     { name = "hkdfguard-diagnostics", editable = "packages/hkdfguard-diagnostics" },
     { name = "hkdfguard-integration-configurationresolver", editable = "packages/hkdfguard-integration-configurationresolver" },
     { name = "hkdfguard-integration-hashicorpvault", editable = "packages/hkdfguard-integration-hashicorpvault" },
+    { name = "hkdfguard-native", editable = "packages/hkdfguard-native" },
     { name = "hkdfguard-native-interop", editable = "packages/hkdfguard-native-interop" },
     { name = "hkdfguard-options", editable = "packages/hkdfguard-options" },
     { name = "hkdfguard-options-certificate", editable = "packages/hkdfguard-options-certificate" },
@@ -872,6 +875,25 @@ dependencies = [
 requires-dist = [
     { name = "cryptography", specifier = ">=50" },
     { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
+]
+
+[[package]]
+name = "hkdfguard-native"
+version = "0.9.2"
+source = { editable = "packages/hkdfguard-native" }
+dependencies = [
+    { name = "hkdfguard-abstractions" },
+    { name = "hkdfguard-cryptoprovider-managed" },
+    { name = "hkdfguard-diagnostics" },
+    { name = "hkdfguard-native-interop" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
+    { name = "hkdfguard-cryptoprovider-managed", editable = "packages/hkdfguard-cryptoprovider-managed" },
+    { name = "hkdfguard-diagnostics", editable = "packages/hkdfguard-diagnostics" },
+    { name = "hkdfguard-native-interop", editable = "packages/hkdfguard-native-interop" },
 ]
 
 [[package]]

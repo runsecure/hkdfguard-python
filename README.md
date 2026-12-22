@@ -17,7 +17,7 @@ Cloud Secret Manager) and the standard library's `http.client` (HashiCorp Vault)
 Install individual distributions to use only the components you need; their required dependencies
 are installed automatically. For example, `pip install hkdfguard-cache-awssecretsmanager` installs
 the AWS Secrets Manager cache and its dependencies. Alternatively, `pip install hkdfguard` installs all
-twenty-one distributions, including every cloud integration. The `hkdfguard` metapackage contains no code.
+twenty-two distributions, including every cloud integration. The `hkdfguard` metapackage contains no code.
 
 Each component distribution installs one subpackage of the `hkdfguard` namespace package.
 
@@ -26,7 +26,8 @@ Each component distribution installs one subpackage of the `hkdfguard` namespace
 | `hkdfguard-diagnostics`               | `hkdfguard.diagnostics`                 | HkdfGuard.Diagnostics                | `HkdfGuardTelemetry`, `CacheMetrics`, span/attribute/event/metric names, `HkdfGuardLog` |
 | `hkdfguard-abstractions`              | `hkdfguard.abstractions`                | HkdfGuard.Abstractions               | `CryptoProvider`, `CryptoProviderFactory`, `AeadAlgorithm`, `EphemeralKeyStorage`, `AeadValue`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `BinaryDestination`/`AsyncBinaryDestination`, the process stdin a pipeline writes to; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose`, the exception types; `JsonReader`, the strict JSON reader secrets are parsed with |
 | `hkdfguard-cryptoprovider-managed`  | `hkdfguard.cryptoprovider.managed`    | HkdfGuard.CryptoProvider.Managed   | `InMemoryCryptoProvider`, `ManagedCryptoProviderFactory` (managed ephemeral keys, AES-256-GCM or ChaCha20-Poly1305), `AesGcmPipelineDataProtector` |
-| `hkdfguard-native-interop`            | `hkdfguard.native.interop`              | HkdfGuard.Native.Interop             | The verified loaders of the native library, `NativeStatus` and `describe_status`, `NativeProcessHardening` |
+| `hkdfguard-native-interop`            | `hkdfguard.native.interop`              | HkdfGuard.Native.Interop             | `HkdfGuardNative` (the native library's functions and constants) and `NativeCapabilities`, the verified loaders of the native library, `NativeStatus` and `describe_status`, `NativeProcessHardening` |
+| `hkdfguard-native`                    | `hkdfguard.native`                      | HkdfGuard.Native                     | `NativeCryptoProviderFactory`, `NativeCryptoProvider`: key files and native ephemeral keys held in the native library's protected memory |
 | `hkdfguard-securefile`                | `hkdfguard.securefile`                  | HkdfGuard.SecureFile                 | `TrustedFile`, `KeyFileTrust`, `FileTooLargeError`: the native library's file location checks, in Python, for secrets files, certificates and any other file of a bounded size |
 | `hkdfguard-integration-hashicorpvault` | `hkdfguard.integration.hashicorpvault` | HkdfGuard.Integration.HashiCorpVault | The Vault client library, and what every Vault integration shares: `VaultTlsOptions` (PEM or PKCS#12 trust and client keys, store passwords protected by the key ring), the token sources, the address, path and token checks, the retries, and `VaultRequestError` |
 | `hkdfguard-dataencryptionkey`         | `hkdfguard.dataencryptionkey`           | HkdfGuard.DataEncryptionKey          | `KeyRing`, `KeyRingBuilder`, `DataEncryptionKey`, `DefaultFormatProvider` |
@@ -69,10 +70,34 @@ with (KeyRingBuilder()
 ```
 
 Every key has one algorithm: the ring's default (`with_algorithm`, AES-256-GCM unless set) or the
-one given to `with_key_file` or `with_ephemeral_key`. Key files (`with_key_file(3, path)`, with
-`with_service_name`) are opened only by the native library, through its crypto provider factory;
-Python never reads a key file. `ManagedCryptoProviderFactory` makes managed ephemeral keys only, and
-refuses a key file or a native ephemeral key with `PlatformNotSupportedError`.
+one given to `with_key_file` or `with_ephemeral_key`. `ManagedCryptoProviderFactory` makes managed
+ephemeral keys only, and refuses a key file or a native ephemeral key with `PlatformNotSupportedError`.
+
+On a host with the native library (0.9.4 or later), `hkdfguard-native`'s `NativeCryptoProviderFactory`
+opens key files and native ephemeral keys in the library's protected memory, and makes managed
+ephemeral keys too:
+
+```python
+from hkdfguard.abstractions import AeadAlgorithm, EphemeralKeyStorage
+from hkdfguard.dataencryptionkey import KeyRingBuilder
+from hkdfguard.native import NativeCryptoProviderFactory
+
+with (KeyRingBuilder()
+        .with_service_name("com.example.orders")
+        .with_crypto_provider_factory(NativeCryptoProviderFactory())
+        .with_key_file(3, "/var/lib/hkdfguard/keys/orders/v3.key", AeadAlgorithm.CHACHA20_POLY1305)
+        .with_ephemeral_key_storage(EphemeralKeyStorage.NATIVE)
+        .with_ephemeral_key(100)
+        .build()) as ring:
+    ...
+```
+
+Python never reads a key file: it hands the native library the path, and the library opens it,
+checks its owner, permissions and location (beneath one of its policy's key file roots), and
+unwraps it under the service's KEK. Each key is opened with a probe that runs every one of those
+checks, so a bad key fails `build`, not the first encrypt. A native ephemeral key's DEK is generated
+and wrapped by the library; the process keeps only the wrapped payload, and closing the ring ends
+its native session.
 
 ## Encryption budget
 
@@ -173,6 +198,11 @@ silently fall back to a default.
   - `PlatformNotSupportedException` -> `PlatformNotSupportedError` (a `RuntimeError`), as
     `ManagedCryptoProviderFactory` reports a key file or a native ephemeral key; a platform with no
     native library at all is a `NotImplementedError`.
+  - A key file the native library refuses as it opens it: `FileNotFoundError`; `PermissionError`
+    (.NET's `UnauthorizedAccessException`) when it is unreadable, untrusted or outside the key file
+    roots; `InvalidKeyFileError` (an `OSError`; .NET's `InvalidDataException`) when it holds no valid
+    wrapped key. Opening one key file under both algorithms in one process is a `RuntimeError`
+    (.NET's `InvalidOperationException`).
   - `CryptographicException` and `AuthenticationTagMismatchException` become `CryptographicError`
     and `AuthenticationTagMismatchError`.
 - **Memory hygiene:** CPython has no pinned or stack allocation, so zeroing erases the live copy of
@@ -574,7 +604,7 @@ uv build --all-packages --build-constraints build-constraints.txt --require-hash
 `.github/workflows/ci.yml` tests every push and pull request on Linux, Windows and macOS with Python
 3.12 to 3.14, lints, and builds and checks the packages. `.github/workflows/release.yml` creates a
 GitHub Release with Sigstore-signed build provenance, then publishes the metapackage and all
-twenty-five component distributions to PyPI using trusted publishing, without a stored PyPI token.
+twenty-two component distributions to PyPI using trusted publishing, without a stored PyPI token.
 
 To release: set the same version in the root and every `packages/*/pyproject.toml`, merge to `main`, then push a tag
 `v<version>` (for example `v1.0.0`). The workflow refuses a tag that is not on `main` or that differs
@@ -595,7 +625,7 @@ In the GitHub repository settings, create the environment `github-release`. Add 
 a pushed tag still waits for a person before the release is created.
 
 Create a GitHub environment named `pypi` and configure its protection rules as needed. For each of the
-twenty-six projects (including `hkdfguard`), configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
+twenty-three projects (including `hkdfguard`), configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
 (or a pending publisher for a new project) with owner `runsecure`, repository `hkdfguard-python`,
 workflow `release.yml`, and environment `pypi`. Every project must authorize this publisher.
 

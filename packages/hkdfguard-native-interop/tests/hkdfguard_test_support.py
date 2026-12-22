@@ -5,6 +5,8 @@ the import path."""
 
 from __future__ import annotations
 
+import atexit
+import base64
 import contextlib
 import ctypes
 import functools
@@ -41,6 +43,15 @@ OTHER_SERVICE_VARIABLE = "HKDFGUARD_TEST_SERVICE_OTHER"
 """An optional second provisioned service, for the cross-service isolation tests."""
 
 MACOS_PROVISIONING_TOOL = "hkdfguard"
+
+
+UNPROVISIONED_SERVICE = "hkdfguard.integrationtest.unprovisioned"
+"""A service no test host provisions: a call under it fails for want of a KEK."""
+
+
+def other_service() -> str:
+    """OTHER_SERVICE_VARIABLE's service, or UNPROVISIONED_SERVICE: either way not the test service's KEK."""
+    return os.environ.get(OTHER_SERVICE_VARIABLE) or UNPROVISIONED_SERVICE
 
 
 def kek_exists(service: str) -> tuple[int, bool]:
@@ -338,6 +349,80 @@ def _protect_windows_key_file(path: Path) -> None:
                    capture_output=True, check=True)
 
 
+# --- Key files from the installed library and its hkdfguard command ---------------------------------
+
+HKDFGUARD_TOOL_TIMEOUT = 60.0
+"""Seconds the hkdfguard command may take."""
+
+
+def hkdfguard_tool() -> str | None:
+    """The hkdfguard command installed with the native library, or ``None`` where it can't be found."""
+    if sys.platform == "darwin":
+        return macos_provisioning_tool()
+    if sys.platform == "win32":
+        from hkdfguard.native.interop._win32 import program_files_directory
+
+        tool = os.path.join(program_files_directory(), "HkdfGuard", "v1", "hkdfguard.exe")
+        return tool if os.path.isfile(tool) else None
+    return "/usr/bin/hkdfguard" if os.path.isfile("/usr/bin/hkdfguard") else None
+
+
+def require_wrapped_keys() -> None:
+    """Skips the test unless the installed library exports the wrapped-key functions (0.9.4 or later)."""
+    from hkdfguard.native.interop import HkdfGuardNative, NativeCapabilities
+
+    if NativeCapabilities.WRAPPED not in HkdfGuardNative.capabilities():
+        pytest.skip(f"{HkdfGuardNative.library_path()} doesn't export the wrapped-key functions (ADR-0005).")
+
+
+def new_payload(service: str) -> bytes:
+    """A fresh DEK the library generates, wrapped under ``service``'s KEK."""
+    from hkdfguard.native.interop import HkdfGuardNative, NativeStatus
+
+    buffer = bytearray(HkdfGuardNative.WRAPPED_MAX_LENGTH)
+    status, written = HkdfGuardNative.generate_and_wrap_dek(service, buffer)
+    assert status == NativeStatus.OK, f"generate_and_wrap_dek: {status!r} ({HkdfGuardNative.describe(status)})"
+    return bytes(buffer[:written])
+
+
+def new_key_file(directory: Path, service: str) -> str:
+    """A key file holding a DEK the library generates, written as hkdfguard wrap writes one."""
+    return str(write_key_file(directory / f"{uuid.uuid4().hex}.key", new_payload(service)))
+
+
+def run_hkdfguard(arguments: list[str], stdin: bytes) -> None:
+    """Runs the hkdfguard command with ``stdin`` as its standard input; a missing command or a
+    non-zero exit fails the test: the native suite must run in full."""
+    tool = hkdfguard_tool()
+    if tool is None:
+        pytest.fail("The hkdfguard command was not found beside the installed native library; it is installed with the library's package.")
+    completed = subprocess.run([tool, *arguments], input=stdin, capture_output=True, timeout=HKDFGUARD_TOOL_TIMEOUT, check=False)
+    assert completed.returncode == 0, (f"hkdfguard {arguments[0]} exited {completed.returncode}: "
+                                       f"{completed.stdout.decode(errors='replace')}{completed.stderr.decode(errors='replace')}")
+
+
+def wrap_dek(directory: Path, service: str, dek: bytes) -> str:
+    """Delivers ``dek`` into a new key file with ``hkdfguard wrap --dek-stdin``, as a pipeline does."""
+    path = str(directory / f"{uuid.uuid4().hex}.key")
+    run_hkdfguard(["wrap", "--key-file-path", path, "--service-name", service, "--dek-stdin"], base64.b64encode(dek))
+    return path
+
+
+def new_pre_094_key_file(directory: Path, service: str) -> str:
+    """A key file in the layout hkdfguard wrote before 0.9.4 added dek_created_at: the same payload
+    with those 8 bytes taken out. They sit at offset 77 on macOS (after the 32-byte fingerprint,
+    suite byte, 32-byte salt and 12-byte nonce), at 40 on Windows (after the version, provider type,
+    reserved, key id and 32-byte salt), and at 48 + key_id_len on Linux."""
+    payload = new_payload(service)
+    if sys.platform == "darwin":
+        created_at = 32 + 1 + 32 + 12
+    elif sys.platform == "win32":
+        created_at = 1 + 1 + 2 + 4 + 32
+    else:
+        created_at = 48 + int.from_bytes(payload[2:4], "little")  # key_id_len
+    return str(write_key_file(directory / f"{uuid.uuid4().hex}.key", payload[:created_at] + payload[created_at + 8:]))
+
+
 # --- Key file roots (native-integration-v1 §14.4) ---------------------------------------------------
 #
 # Every library reads key files only beneath its policy's key file roots (FILE_OUTSIDE_ROOTS, -40,
@@ -468,6 +553,39 @@ def outside_key_roots_directory(tmp_path: Path) -> Iterator[Path]:
         if inside is not None:
             pytest.skip(f"The temporary folder '{directory}' is beneath the key file root '{inside}'.")
     yield directory
+
+
+# --- Key files the native tests share ---------------------------------------------------------------
+#
+# The library keeps a key file's session until its idle timeout, and a process may hold only the
+# policy's [session] max_sessions (by default 8) at once. Every package's native tests run in one
+# pytest process, so every test that opens a key file successfully opens one of these few, made on
+# first use (a skipped test creates nothing) in one folder beneath the key file root, removed at exit.
+
+_shared_lock = threading.Lock()
+_shared_directory: Path | None = None
+_shared_files: dict[str, str] = {}
+
+
+def shared_key_file(name: str, create: Callable[[Path], str]) -> str:
+    """The process's key file called ``name``, made by ``create(directory)`` the first time it is
+    asked for. Skips the test when there is no key file root (key_file_root)."""
+    global _shared_directory  # noqa: PLW0603 - one folder per process, shared by every package's tests
+    with _shared_lock:
+        if name not in _shared_files:
+            if _shared_directory is None:
+                root, reason = key_file_root()
+                if root is None:
+                    pytest.skip(reason)
+                _shared_directory = Path(tempfile.mkdtemp(prefix="hkdfguard-shared-", dir=root))  # mode 0700
+                atexit.register(shutil.rmtree, _shared_directory, True)
+            _shared_files[name] = create(_shared_directory)
+        return _shared_files[name]
+
+
+def shared_fresh_key_file(service: str, algorithm: object) -> str:
+    """The process's key file holding a fresh DEK, for use under ``algorithm`` (an AeadAlgorithm) only."""
+    return shared_key_file(f"fresh-{service}-{getattr(algorithm, 'name', algorithm)}", lambda directory: new_key_file(directory, service))
 
 
 # --- Folders TrustedFile accepts ------------------------------------------------------------------

@@ -1,6 +1,6 @@
 name: Release
 
-# Publishes hkdfguard and the twenty-five hkdfguard-* distributions together.
+# Publishes hkdfguard and the twenty-two hkdfguard-* distributions together.
 #
 #   * Push a tag "vX.Y.Z" that is on main: tests, builds, checks, creates a GitHub Release with
 #     signed provenance, and publishes the wheels and sdists to PyPI using trusted publishing.
