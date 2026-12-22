@@ -230,7 +230,7 @@ handler is for there.
 An ephemeral key is generated at startup and never written anywhere:
 
 ```python
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
 from hkdfguard.dataencryptionkey import KeyRingBuilder
 
 with (KeyRingBuilder()

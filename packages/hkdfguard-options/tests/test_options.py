@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from hkdfguard.abstractions import KeyWrapper, WritableBuffer
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
 from hkdfguard.dataencryptionkey import KeyRingBuilder
 from hkdfguard.options import HkdfGuardOptions, KeyFileOptions, OptionsValidationError
 

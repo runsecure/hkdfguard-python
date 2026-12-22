@@ -36,7 +36,7 @@ EXPECTED = {
     "hkdfguard-cache-googlesecretmanager",
     "hkdfguard-cache-hashicorpvault",
     "hkdfguard-cache-jsonsecretsfile",
-    "hkdfguard-cryptoprovider-aesgcm256",
+    "hkdfguard-cryptoprovider-managed",
     "hkdfguard-dataencryptionkey",
     "hkdfguard-diagnostics",
     "hkdfguard-integration-configurationresolver",

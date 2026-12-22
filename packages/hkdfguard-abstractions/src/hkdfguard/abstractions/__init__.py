@@ -3,6 +3,7 @@
 JSON reader the remote caches and key wrappers parse secrets with, and the destinations a pipeline
 writes a process's standard input through."""
 
+from hkdfguard.abstractions._algorithms import AeadAlgorithm
 from hkdfguard.abstractions._buffers import ArrayUtility, Utf8, WritableBuffer
 from hkdfguard.abstractions._errors import (
     AuthenticationTagMismatchError,
@@ -41,6 +42,7 @@ from hkdfguard.abstractions._rules import (
 from hkdfguard.abstractions._streams import AsyncBinaryDestination, BinaryDestination
 
 __all__ = [
+    "AeadAlgorithm",
     "ArrayUtility",
     "AsyncBinaryDestination",
     "AuthenticationTagMismatchError",

@@ -9,7 +9,7 @@ requires-python = ">=3.12"
 dependencies = [
     "hkdfguard-diagnostics",
     "hkdfguard-abstractions",
-    "hkdfguard-cryptoprovider-aesgcm256",
+    "hkdfguard-cryptoprovider-managed",
     "hkdfguard-keywrapping-v1",
     "hkdfguard-securefile",
     "hkdfguard-keywrapping-awskms",
@@ -66,7 +66,7 @@ members = ["packages/*"]
 [tool.uv.sources]
 hkdfguard-diagnostics = { workspace = true }
 hkdfguard-abstractions = { workspace = true }
-hkdfguard-cryptoprovider-aesgcm256 = { workspace = true }
+hkdfguard-cryptoprovider-managed = { workspace = true }
 hkdfguard-keywrapping-v1 = { workspace = true }
 hkdfguard-securefile = { workspace = true }
 hkdfguard-keywrapping-awskms = { workspace = true }
@@ -129,7 +129,7 @@ python_version = "3.12"
 mypy_path = [
     "packages/hkdfguard-diagnostics/src",
     "packages/hkdfguard-abstractions/src",
-    "packages/hkdfguard-cryptoprovider-aesgcm256/src",
+    "packages/hkdfguard-cryptoprovider-managed/src",
     "packages/hkdfguard-keywrapping-v1/src",
     "packages/hkdfguard-securefile/src",
     "packages/hkdfguard-keywrapping-awskms/src",

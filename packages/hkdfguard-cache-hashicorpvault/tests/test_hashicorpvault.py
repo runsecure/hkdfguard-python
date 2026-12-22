@@ -22,7 +22,7 @@ import pytest
 from hkdfguard.abstractions import DataProtector, KeyWrapper, ObjectClosedError, ProtectedReadOnlyCache, WritableBuffer
 from hkdfguard.cache import InvalidSecretDataError, ProtectedCache, ProtectedCacheCollection
 from hkdfguard.cache.hashicorpvault import HashiCorpVaultSecretCache, HashiCorpVaultSecretCacheOptions, VaultKvVersion
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, MetricNames, SpanNames

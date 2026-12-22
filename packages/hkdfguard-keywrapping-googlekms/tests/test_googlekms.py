@@ -24,7 +24,7 @@ from google.auth.exceptions import DefaultCredentialsError, RefreshError
 from google.cloud.kms_v1 import DecryptRequest, DecryptResponse, EncryptRequest, EncryptResponse, KeyManagementServiceClient, ProtectionLevel
 from google.cloud.kms_v1.services.key_management_service.transports import KeyManagementServiceGrpcTransport
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, KeyWrapper, WrappedKeyLimits
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
 from hkdfguard.keywrapping.googlekms import CloudKmsClient, GoogleKmsKeyWrapper, KeyFileTrust
 from hkdfguard.keywrapping.googlekms._wrapper import crc32c
 from hkdfguard_test_support import long_path

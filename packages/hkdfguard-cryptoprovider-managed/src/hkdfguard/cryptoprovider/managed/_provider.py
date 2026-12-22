@@ -19,13 +19,13 @@ from hkdfguard.abstractions import (
     WrappedKeyLimits,
     WritableBuffer,
 )
-from hkdfguard.cryptoprovider.aesgcm256._session import KEY_LENGTH, NONCE_SIZE, TAG_SIZE, AesGcmCryptoSession, EncryptionBudget
+from hkdfguard.cryptoprovider.managed._session import KEY_LENGTH, NONCE_SIZE, TAG_SIZE, AesGcmCryptoSession, EncryptionBudget
 from hkdfguard.diagnostics import AttributeNames, EventNames, HkdfGuardLog, HkdfGuardTelemetry, SpanNames, record_exception
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
 
-_DEFAULT_LOGGER: Final = logging.getLogger("hkdfguard.cryptoprovider.aesgcm256")
+_DEFAULT_LOGGER: Final = logging.getLogger("hkdfguard.cryptoprovider.managed")
 
 
 def _validate(expiry_seconds: int, max_refresh_failures: int | None) -> None:
@@ -176,7 +176,7 @@ class AesGcmCryptoProvider(CryptoProvider):
             1 to :attr:`RefreshFailurePolicy.MAX_ALLOWED_REFRESH_FAILURES` (100); ``None`` to fail open
         :param logger: receives an error per failed refresh, a critical entry when key access is
             suspended, an info entry when it resumes, and a warning near the encryption limit;
-            ``None`` for the ``hkdfguard.cryptoprovider.aesgcm256`` logger
+            ``None`` for the ``hkdfguard.cryptoprovider.managed`` logger
         :param _budget: for this package's tests only, not public API - the encryption count to draw on
         :param _refresh_timeout: for this package's tests only, not public API - how long a refresh waits for the key wrapper, in
             seconds; one refresh interval otherwise
@@ -295,8 +295,8 @@ class AesGcmCryptoProvider(CryptoProvider):
         its deadline is abandoned, not cancelled - a native call can't be - and until it returns no
         new one starts, so a stuck wrapper never accumulates calls; each tick in the meantime is a
         failed refresh."""
-        telemetry = HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256
-        with telemetry.tracer.start_as_current_span(SpanNames.CryptoProviderAesGcm256.BACKGROUND_REFRESH, record_exception=False,
+        telemetry = HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED
+        with telemetry.tracer.start_as_current_span(SpanNames.CryptoProviderManaged.BACKGROUND_REFRESH, record_exception=False,
                                                     set_status_on_exception=False) as span:
             if self._abandoned is not None:
                 if not self._abandoned.finished.is_set():

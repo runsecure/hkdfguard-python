@@ -32,7 +32,7 @@ import pytest
 from azure.identity import DefaultAzureCredential
 from hkdfguard.abstractions import KeyWrapper, ProtectedReadOnlyCache, WritableBuffer
 from hkdfguard.cache.azurekeyvault import AzureKeyVaultSecretCache
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 

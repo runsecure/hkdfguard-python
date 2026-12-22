@@ -29,10 +29,10 @@ class SpanNames:
         FORMAT_PROVIDER_PARSE: Final = "hkdfguard.data_protection.format.parse"
         FORMAT_PROVIDER_GET_MAX_DECRYPTED_LENGTH: Final = "hkdfguard.data_protection.format.get_max_decrypted_length"
 
-    class CryptoProviderAesGcm256:
-        ENCRYPT: Final = "hkdfguard.crypto_provider_aes_gcm256.encrypt"
-        DECRYPT: Final = "hkdfguard.crypto_provider_aes_gcm256.decrypt"
-        BACKGROUND_REFRESH: Final = "hkdfguard.crypto_provider_aes_gcm256.background_refresh"
+    class CryptoProviderManaged:
+        ENCRYPT: Final = "hkdfguard.crypto_provider_managed.encrypt"
+        DECRYPT: Final = "hkdfguard.crypto_provider_managed.decrypt"
+        BACKGROUND_REFRESH: Final = "hkdfguard.crypto_provider_managed.background_refresh"
 
     class EncryptedConfiguration:
         DECRYPT: Final = "hkdfguard.encrypted_configuration.decrypt"

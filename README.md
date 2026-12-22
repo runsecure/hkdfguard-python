@@ -25,7 +25,7 @@ Each component distribution installs one subpackage of the `hkdfguard` namespace
 |---------------------------------------|-----------------------------------------|--------------------------------------|----------|
 | `hkdfguard-diagnostics`               | `hkdfguard.diagnostics`                 | HkdfGuard.Diagnostics                | `HkdfGuardTelemetry`, `CacheMetrics`, span/attribute/event/metric names, `HkdfGuardLog` |
 | `hkdfguard-abstractions`              | `hkdfguard.abstractions`                | HkdfGuard.Abstractions               | `CryptoProvider`, `KeyWrapper`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `BinaryDestination`/`AsyncBinaryDestination`, the process stdin a pipeline writes to; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose`, the exception types; `JsonReader`, the strict JSON reader secrets are parsed with |
-| `hkdfguard-cryptoprovider-aesgcm256`  | `hkdfguard.cryptoprovider.aesgcm256`    | HkdfGuard.CryptoProvider.AesGcm256   | `AesGcmCryptoProvider`, `AesGcmCryptoProviderFactory`, `AesGcmPipelineDataProtector` |
+| `hkdfguard-cryptoprovider-managed`  | `hkdfguard.cryptoprovider.managed`    | HkdfGuard.CryptoProvider.Managed   | `AesGcmCryptoProvider`, `AesGcmCryptoProviderFactory`, `AesGcmPipelineDataProtector` |
 | `hkdfguard-keywrapping-v1`            | `hkdfguard.keywrapping.v1`              | HkdfGuard.KeyWrapping.V1             | `NativeHkdfKeyWrapperV1` over the native KMS library |
 | `hkdfguard-securefile`                | `hkdfguard.securefile`                  | HkdfGuard.SecureFile                 | `TrustedKeyFile`, `KeyFileTrust`: the native library's key-file location and content checks, in Python; `TrustedFile`, `FileTooLargeError`: the same location checks for any file of a bounded size |
 | `hkdfguard-keywrapping-awskms`        | `hkdfguard.keywrapping.awskms`          | HkdfGuard.KeyWrapping.AwsKms         | `AwsKmsKeyWrapper` over one symmetric AWS KMS key, through a botocore client |
@@ -59,7 +59,7 @@ implementation. Methods and properties are snake_case.
 
 ```python
 from hkdfguard.abstractions import ProtectedConfigurationPurpose
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
 from hkdfguard.dataencryptionkey import KeyRingBuilder
 from hkdfguard.keywrapping.v1 import NativeHkdfKeyWrapperV1
 
@@ -777,7 +777,7 @@ platform's wrap process and registered on the application's key ring at the prot
 ```python
 import subprocess
 
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 from hkdfguard.pipeline.awssecretsmanager import AwsSecretsManagerSecretPipelineWriter
 

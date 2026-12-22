@@ -30,14 +30,14 @@ from hkdfguard.abstractions import (
     RefreshFailurePolicy,
     WritableBuffer,
 )
-from hkdfguard.cryptoprovider.aesgcm256 import (
+from hkdfguard.cryptoprovider.managed import (
     AesGcmCryptoProvider,
     AesGcmCryptoProviderFactory,
     AesGcmCryptoSession,
     AesGcmPipelineDataProtector,
     EncryptionBudget,
 )
-from hkdfguard.cryptoprovider.aesgcm256 import _provider as provider_module
+from hkdfguard.cryptoprovider.managed import _provider as provider_module
 from hkdfguard.diagnostics import AttributeNames, EventNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, SpanNames
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -455,7 +455,7 @@ def test_a_failing_or_short_refresh_is_recorded_and_the_current_session_stays(sp
         wrapper.throw_on_unwrap = CryptographicError("unwrap failed")
         time.sleep(1.0)
 
-        refreshes = finished(spans, SpanNames.CryptoProviderAesGcm256.BACKGROUND_REFRESH)
+        refreshes = finished(spans, SpanNames.CryptoProviderManaged.BACKGROUND_REFRESH)
         assert any(s.status.status_code == StatusCode.ERROR and "revealed 16 bytes" in (s.status.description or "") for s in refreshes)
         assert any(s.status.description == "unwrap failed" for s in refreshes)
         result = bytearray(12)
@@ -526,7 +526,7 @@ def test_crossing_the_warning_threshold_raises_one_event_and_one_log_entry(spans
         for _ in range(4):
             provider.encrypt(bytearray(b"value"), bytearray(64))
 
-    warnings = [e for s in finished(spans, SpanNames.CryptoProviderAesGcm256.ENCRYPT) for e in s.events
+    warnings = [e for s in finished(spans, SpanNames.CryptoProviderManaged.ENCRYPT) for e in s.events
                 if e.name == EventNames.ENCRYPTION_BUDGET_WARNING]
     assert len(warnings) == 1
     assert warnings[0].attributes[AttributeNames.ENCRYPTION_COUNT] == 2
@@ -567,7 +567,7 @@ def test_fail_closed_suspends_after_consecutive_failures_and_resumes_on_success(
         with pytest.raises(CryptographicError):
             provider.decrypt(ciphertext, bytearray(8))
 
-        suspended = [e for s in finished(spans, SpanNames.CryptoProviderAesGcm256.BACKGROUND_REFRESH) for e in s.events
+        suspended = [e for s in finished(spans, SpanNames.CryptoProviderManaged.BACKGROUND_REFRESH) for e in s.events
                      if e.name == EventNames.KEY_ACCESS_SUSPENDED]
         assert len(suspended) == 1
         assert suspended[0].attributes[AttributeNames.CONSECUTIVE_FAILURES] == 2
@@ -1090,7 +1090,7 @@ def test_pipeline_write_dek_refuses_no_stream_and_a_closed_protector() -> None:
 
 @pytest.mark.parametrize("length", range(1, 7))
 def test_pipeline_base64_encoding_matches_the_standard_codec_for_every_padding(length: int) -> None:
-    from hkdfguard.cryptoprovider.aesgcm256._pipeline import _base64_into
+    from hkdfguard.cryptoprovider.managed._pipeline import _base64_into
 
     data = os.urandom(length)
     assert _base64_into(bytearray(data)) == base64.b64encode(data)
@@ -1132,7 +1132,7 @@ def test_pipeline_requires_a_format_provider() -> None:
 
 
 def test_base64_into_matches_the_standard_encoding_for_every_padding_case() -> None:
-    from hkdfguard.cryptoprovider.aesgcm256._pipeline import _base64_into
+    from hkdfguard.cryptoprovider.managed._pipeline import _base64_into
 
     for length in range(0, 70):
         data = os.urandom(length)

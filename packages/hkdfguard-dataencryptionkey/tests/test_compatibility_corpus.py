@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 from hkdfguard.abstractions import CryptoProvider, ProtectedConfigurationPurpose, WritableBuffer
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoSession
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoSession
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider, KeyRing
 
 CORPORA = ("corpus-python-0.9.2.json", "corpus-dotnet-0.9.2.json")

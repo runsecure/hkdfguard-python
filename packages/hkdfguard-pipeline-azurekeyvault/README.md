@@ -7,12 +7,12 @@ Python port of hkdfguard-dotnet and hkdfguard-java: values encrypted by any of t
 the others. Every distribution installs one subpackage of the shared `hkdfguard` namespace package.
 
 ```
-pip install hkdfguard-pipeline-azurekeyvault hkdfguard-cryptoprovider-aesgcm256 hkdfguard-dataencryptionkey azure-identity
+pip install hkdfguard-pipeline-azurekeyvault hkdfguard-cryptoprovider-managed hkdfguard-dataencryptionkey azure-identity
 ```
 
 ```python
 from azure.identity import DefaultAzureCredential
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 from hkdfguard.pipeline.azurekeyvault import AzureKeyVaultSecretPipelineWriter
 

@@ -28,7 +28,7 @@ from hkdfguard.abstractions import (
 )
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError, ProtectedCacheCollection
 from hkdfguard.cache.jsonsecretsfile import JsonSecretsFileReadOnlyCache
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider, AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider, AesGcmPipelineDataProtector
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames

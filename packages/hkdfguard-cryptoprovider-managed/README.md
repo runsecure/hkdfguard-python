@@ -1,4 +1,4 @@
-# hkdfguard-cryptoprovider-aesgcm256
+# hkdfguard-cryptoprovider-managed
 
 AES-256-GCM crypto provider with background key refresh and a fail-closed refresh-failure policy.
 
@@ -7,11 +7,11 @@ Python port of hkdfguard-dotnet and hkdfguard-java: values encrypted by any of t
 the others. Every distribution installs one subpackage of the shared `hkdfguard` namespace package.
 
 ```
-pip install hkdfguard-cryptoprovider-aesgcm256
+pip install hkdfguard-cryptoprovider-managed
 ```
 
 ```python
-import hkdfguard.cryptoprovider.aesgcm256
+import hkdfguard.cryptoprovider.managed
 ```
 
 Requires Python 3.12 or later. See the

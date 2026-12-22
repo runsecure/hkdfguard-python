@@ -20,7 +20,7 @@ import pytest
 from hkdfguard import abstractions
 from hkdfguard.abstractions import KeyNotFoundError, KeyWrapper, PipelineDataProtector, WritableBuffer
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError, SecretJsonBody, SecretValueReceiver
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider, AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider, AesGcmPipelineDataProtector
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 
 from hkdfguard.abstractions import KeyWrapper, ProtectedReadOnlyCache, WritableBuffer
 from hkdfguard.cache import ProtectedCache, RemoteSecretCache, SecretNameMatching, SecretValueSink
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider, KeyRing
 from hkdfguard.integration.configurationresolver import ValueProviderBase, ValueStatus
 

@@ -31,7 +31,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import Prehashed, decode_dss_signature, encode_dss_signature
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, KeyWrapper, WrappedKeyLimits
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
 from hkdfguard.keywrapping.azurekeyvault import AzureKeyVaultKeyWrapper, KeyFileTrust, KeyVaultCryptoClient, _envelope
 from hkdfguard_test_support import long_path
 from requests.adapters import BaseAdapter

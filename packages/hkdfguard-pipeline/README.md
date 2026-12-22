@@ -118,7 +118,7 @@ the body instead, as the store writers do. Override `_read_secret_async` too if 
 asyncio-based; without it, `pull_secrets_async` runs `_read_secret` in a worker thread.
 
 ```python
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 
 store = InMemoryStore({"db-login": b'{"username":"app","password":"s3cret"}', "api-key": b"k3y"})

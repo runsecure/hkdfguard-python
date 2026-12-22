@@ -18,7 +18,7 @@ import pytest
 from hkdfguard import abstractions
 from hkdfguard.abstractions import AuthenticationTagMismatchError, KeyNotFoundError, PipelineDataProtector
 from hkdfguard.cache import InvalidSecretDataError
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 
 KEY_VERSION = 3

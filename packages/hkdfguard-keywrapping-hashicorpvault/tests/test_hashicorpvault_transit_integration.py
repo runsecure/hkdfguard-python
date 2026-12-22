@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, WrappedKeyLimits
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
 from hkdfguard.integration.hashicorpvault import StaticVaultTokenSource
 from hkdfguard.keywrapping.hashicorpvault import HashiCorpVaultTransitKeyWrapper, HashiCorpVaultTransitKeyWrapperOptions
 

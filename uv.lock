@@ -17,7 +17,7 @@ members = [
     "hkdfguard-cache-googlesecretmanager",
     "hkdfguard-cache-hashicorpvault",
     "hkdfguard-cache-jsonsecretsfile",
-    "hkdfguard-cryptoprovider-aesgcm256",
+    "hkdfguard-cryptoprovider-managed",
     "hkdfguard-dataencryptionkey",
     "hkdfguard-diagnostics",
     "hkdfguard-integration-configurationresolver",
@@ -657,7 +657,7 @@ dependencies = [
     { name = "hkdfguard-cache-googlesecretmanager" },
     { name = "hkdfguard-cache-hashicorpvault" },
     { name = "hkdfguard-cache-jsonsecretsfile" },
-    { name = "hkdfguard-cryptoprovider-aesgcm256" },
+    { name = "hkdfguard-cryptoprovider-managed" },
     { name = "hkdfguard-dataencryptionkey" },
     { name = "hkdfguard-diagnostics" },
     { name = "hkdfguard-integration-configurationresolver" },
@@ -698,7 +698,7 @@ requires-dist = [
     { name = "hkdfguard-cache-googlesecretmanager", editable = "packages/hkdfguard-cache-googlesecretmanager" },
     { name = "hkdfguard-cache-hashicorpvault", editable = "packages/hkdfguard-cache-hashicorpvault" },
     { name = "hkdfguard-cache-jsonsecretsfile", editable = "packages/hkdfguard-cache-jsonsecretsfile" },
-    { name = "hkdfguard-cryptoprovider-aesgcm256", editable = "packages/hkdfguard-cryptoprovider-aesgcm256" },
+    { name = "hkdfguard-cryptoprovider-managed", editable = "packages/hkdfguard-cryptoprovider-managed" },
     { name = "hkdfguard-dataencryptionkey", editable = "packages/hkdfguard-dataencryptionkey" },
     { name = "hkdfguard-diagnostics", editable = "packages/hkdfguard-diagnostics" },
     { name = "hkdfguard-integration-configurationresolver", editable = "packages/hkdfguard-integration-configurationresolver" },
@@ -852,9 +852,9 @@ requires-dist = [
 ]
 
 [[package]]
-name = "hkdfguard-cryptoprovider-aesgcm256"
+name = "hkdfguard-cryptoprovider-managed"
 version = "0.9.2"
-source = { editable = "packages/hkdfguard-cryptoprovider-aesgcm256" }
+source = { editable = "packages/hkdfguard-cryptoprovider-managed" }
 dependencies = [
     { name = "cryptography" },
     { name = "hkdfguard-abstractions" },

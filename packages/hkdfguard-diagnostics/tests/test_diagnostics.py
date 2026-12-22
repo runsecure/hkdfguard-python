@@ -29,7 +29,7 @@ ALL_COMPONENTS = [
     HkdfGuardTelemetry.CACHE,
     HkdfGuardTelemetry.DATA_PROTECTION,
     HkdfGuardTelemetry.ENCRYPTED_CONFIGURATION,
-    HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256,
+    HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED,
     HkdfGuardTelemetry.KEY_WRAPPING,
 ]
 
@@ -138,14 +138,14 @@ def test_root_shares_its_flag_with_cache_data_protection_and_encrypted_configura
 
 
 def test_crypto_provider_and_key_wrapping_flags_are_independent(sensitive: None) -> None:
-    HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.sensitive_logging_enabled = False
+    HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.sensitive_logging_enabled = False
     HkdfGuardTelemetry.KEY_WRAPPING.sensitive_logging_enabled = False
 
     HkdfGuardTelemetry.ROOT.sensitive_logging_enabled = True
-    assert not HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.sensitive_logging_enabled
+    assert not HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.sensitive_logging_enabled
     assert not HkdfGuardTelemetry.KEY_WRAPPING.sensitive_logging_enabled
 
-    HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.sensitive_logging_enabled = True
+    HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.sensitive_logging_enabled = True
     assert not HkdfGuardTelemetry.KEY_WRAPPING.sensitive_logging_enabled
 
 

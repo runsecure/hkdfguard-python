@@ -29,7 +29,7 @@ from hkdfguard.abstractions import (
     WrappedKeyLimits,
     WritableBuffer,
 )
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider, AesGcmCryptoProviderFactory, AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProvider, AesGcmCryptoProviderFactory, AesGcmPipelineDataProtector
 from hkdfguard.dataencryptionkey import Base64ConversionUtility, DataEncryptionKey, DefaultFormatProvider, EncryptionDeadline, KeyRing, KeyRingBuilder
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, SpanNames
 from hkdfguard_test_support import key_directory, native_test_service

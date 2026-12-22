@@ -19,7 +19,7 @@ from hkdfguard.abstractions import (
     Utf8,
     WritableBuffer,
 )
-from hkdfguard.cryptoprovider.aesgcm256._session import KEY_LENGTH, NONCE_SIZE, TAG_SIZE, AesGcmCryptoSession, EncryptionBudget
+from hkdfguard.cryptoprovider.managed._session import KEY_LENGTH, NONCE_SIZE, TAG_SIZE, AesGcmCryptoSession, EncryptionBudget
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
 
 _BASE64_ALPHABET = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

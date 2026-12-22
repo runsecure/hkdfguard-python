@@ -29,7 +29,7 @@ import pytest
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hkdfguard.abstractions import CryptographicError, KeyWrapper, ObjectClosedError, WrappedKeyLimits
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
 from hkdfguard.integration.hashicorpvault import StaticVaultTokenSource, VaultRequestError, VaultTlsOptions, VaultTokenSource
 from hkdfguard.keywrapping.hashicorpvault import HashiCorpVaultTransitKeyWrapper, HashiCorpVaultTransitKeyWrapperOptions, KeyFileTrust
 from hkdfguard.keywrapping.hashicorpvault._wrapper import _decode_base64, _encode_base64, is_vault_ciphertext

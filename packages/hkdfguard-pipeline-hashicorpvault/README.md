@@ -7,13 +7,13 @@ Python port of hkdfguard-dotnet and hkdfguard-java: values encrypted by any of t
 the others. Every distribution installs one subpackage of the shared `hkdfguard` namespace package.
 
 ```
-pip install hkdfguard-pipeline-hashicorpvault hkdfguard-cryptoprovider-aesgcm256 hkdfguard-dataencryptionkey
+pip install hkdfguard-pipeline-hashicorpvault hkdfguard-cryptoprovider-managed hkdfguard-dataencryptionkey
 ```
 
 ```python
 import os
 
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 from hkdfguard.integration.hashicorpvault import StaticVaultTokenSource
 from hkdfguard.pipeline.hashicorpvault import HashiCorpVaultPipelineOptions, HashiCorpVaultSecretPipelineWriter

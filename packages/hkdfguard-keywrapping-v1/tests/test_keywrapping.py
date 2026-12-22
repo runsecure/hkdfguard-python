@@ -1466,7 +1466,7 @@ def test_native_a_key_file_reached_through_a_junction_is_untrusted(key_dir: Path
 
 @installed_windows_library
 def test_native_a_key_ring_refuses_to_build_from_a_plaintext_key_file(key_dir: Path) -> None:
-    from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+    from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
     from hkdfguard.dataencryptionkey import KeyRingBuilder
 
     path = write(key_dir, "plaintext.bin", os.urandom(32))
@@ -1489,7 +1489,7 @@ def test_native_a_key_file_the_wrapper_wrote_reads_back_still_wrapped_and_unwrap
 
 
 def test_native_a_key_ring_built_from_a_key_file_reads_it_through_the_native_library(service: str, key_dir: Path) -> None:
-    from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+    from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
     from hkdfguard.dataencryptionkey import KeyRingBuilder
 
     path, _, _ = wrap_to_file(service, key_dir)

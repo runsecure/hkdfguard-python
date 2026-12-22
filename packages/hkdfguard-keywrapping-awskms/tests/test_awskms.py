@@ -18,7 +18,7 @@ from botocore.stub import Stubber
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, KeyWrapper, WrappedKeyLimits
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
 from hkdfguard.keywrapping.awskms import AwsKmsKeyWrapper, KeyFileTrust, KmsClient
 from hkdfguard_test_support import long_path
 

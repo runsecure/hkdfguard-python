@@ -119,7 +119,7 @@ Install the distribution. It brings `hkdfguard-securefile` and `botocore`; add `
 create clients with it:
 
 ```
-pip install hkdfguard-keywrapping-awskms hkdfguard-cryptoprovider-aesgcm256 hkdfguard-dataencryptionkey boto3
+pip install hkdfguard-keywrapping-awskms hkdfguard-cryptoprovider-managed hkdfguard-dataencryptionkey boto3
 ```
 
 > **TODO (maintainer):** confirm the install command once the distributions are published.
@@ -156,7 +156,7 @@ An ephemeral key is generated at startup and never written anywhere. KMS generat
 `GenerateDataKeyWithoutPlaintext`, so the plaintext DEK isn't returned on that call:
 
 ```python
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+from hkdfguard.cryptoprovider.managed import AesGcmCryptoProviderFactory
 from hkdfguard.dataencryptionkey import KeyRingBuilder
 
 with (KeyRingBuilder()
@@ -197,7 +197,7 @@ If the pipeline also encrypts configuration secrets under the new key with
 import base64
 from pathlib import Path
 from hkdfguard.abstractions import ArrayUtility, WrappedKeyLimits
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import AesGcmPipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 
 with AesGcmPipelineDataProtector(DefaultFormatProvider(), 1) as protector:
