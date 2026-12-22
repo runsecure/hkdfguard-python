@@ -21,10 +21,11 @@ from hkdfguard.integration.hashicorpvault import (
     VaultConnectionOptions,
     VaultTlsOptions,
     VaultTokenProvider,
+    _connection,
     check_connection_options,
 )
-from hkdfguard.integration.hashicorpvault._connection import is_loopback, parse_address
-from hkdfguard.integration.hashicorpvault._errors import MAX_ERROR_BODY_LENGTH, describe_status, read_errors, reason_phrase
+from hkdfguard.integration.hashicorpvault._connection import is_loopback, parse_address, redacted
+from hkdfguard.integration.hashicorpvault._errors import MAX_ERROR_BODY_LENGTH, describe_status, read_errors, reason_phrase, without_query
 from hkdfguard.integration.hashicorpvault._http import Abandon, VaultConnector, exchange, read_body
 from hkdfguard.integration.hashicorpvault._token_provider import get_token_within, get_token_within_async
 
@@ -294,10 +295,69 @@ def test_parse_address_refuses_what_it_cant_connect_to(address: str, message: st
         parse_address(address)
 
 
-@pytest.mark.parametrize(("host", "expected"), [("localhost", True), ("LOCALHOST", True), ("127.0.0.1", True), ("127.255.0.9", True), ("::1", True),
-                                                ("10.0.0.1", False), ("127.0.0.1.example.com", False), ("::ffff:10.0.0.1", False), ("vault", False)])
-def test_is_loopback_parses_only_literals(host: str, expected: bool) -> None:
-    assert is_loopback(host) is expected
+@pytest.mark.parametrize(("host", "expected"), [("127.0.0.1", True), ("127.255.0.9", True), ("::1", True), ("10.0.0.1", False),
+                                                ("127.0.0.1.example.com", False), ("::ffff:10.0.0.1", False), ("vault", False), ("loopback", False)])
+def test_is_loopback_parses_literals_and_resolves_no_other_name(host: str, expected: bool) -> None:
+    def resolve(name: str) -> list[str]:
+        raise AssertionError(f"{name} was resolved")
+
+    assert is_loopback(host, resolve) is expected
+
+
+def _fails(name: str) -> list[str]:
+    raise OSError(f"{name} not found")
+
+
+@pytest.mark.parametrize(("resolve", "expected"), [
+    (lambda _: ["127.0.0.1", "::1"], True),
+    (lambda _: ["127.0.0.1"], True),
+    (lambda _: ["::1%lo0"], True),
+    (lambda _: ["10.0.0.1"], False),
+    (lambda _: ["127.0.0.1", "10.0.0.1"], False),
+    (lambda _: [], False),
+    (_fails, False),
+])
+def test_localhost_is_loopback_only_when_it_resolves_only_to_loopback(resolve: Callable[[str], list[str]], expected: bool) -> None:
+    # A hosts file entry, or DNS where the name isn't in it, could send localhost anywhere.
+    assert is_loopback("localhost", resolve) is expected
+    assert is_loopback("LOCALHOST", resolve) is expected
+
+
+def test_http_to_a_localhost_that_resolves_elsewhere_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_connection, "_resolve", lambda _: ["10.0.0.1"])
+    with pytest.raises(ValueError, match="must be https"):
+        parse_address("http://localhost:8200")
+    assert parse_address("http://127.0.0.1:8200") == (False, "127.0.0.1", 8200, "")
+    monkeypatch.setattr(_connection, "_resolve", lambda _: ["127.0.0.1"])
+    assert parse_address("http://localhost:8200") == (False, "localhost", 8200, "")
+
+
+@pytest.mark.parametrize(("address", "shown"), [
+    ("https://admin:s3cret@vault.example.com:8200/p?token=s3cret#s3cret", "'https://vault.example.com:8200/p'"),
+    ("http://admin:s3cret@10.0.0.1", "'http://10.0.0.1'"),
+    ("https://admin:s3cret@[::1]:8200", "'https://[::1]:8200'"),
+    ("admin:s3cret@vault.example.com", "(not shown beyond its scheme, 'admin')"),
+    ("https://admin:s3cret@vault.example.com:notaport", "(not shown: it can't be read as scheme://host)"),
+    ("s3cret", "(not shown: it can't be read as scheme://host)"),
+])
+def test_an_address_refused_is_named_without_its_credentials_query_or_fragment(address: str, shown: str) -> None:
+    assert redacted(address) == shown
+    with pytest.raises(ValueError) as raised:
+        parse_address(address)
+    assert shown in str(raised.value)
+    assert "s3cret" not in str(raised.value)
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("https://vault.example.com/v1/a", "https://vault.example.com/v1/a"),
+    ("https://vault.example.com/v1/a?list=true&token=s3cret", "https://vault.example.com/v1/a"),
+    ("https://vault.example.com/v1/a#s3cret", "https://vault.example.com/v1/a"),
+    ("https://admin:s3cret@vault.example.com:8200/v1/a", "https://vault.example.com:8200/v1/a"),
+    ("https://admin:s3cret@vault.example.com", "https://vault.example.com"),
+    ("/v1/a?token=s3cret", "/v1/a"),
+])
+def test_without_query_drops_user_info_query_and_fragment(url: str, expected: str) -> None:
+    assert without_query(url) == expected
 
 
 # --- VaultConnectionOptions ------------------------------------------------------------------------

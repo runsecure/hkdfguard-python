@@ -59,8 +59,8 @@ decrypted into a bytearray for each request and zeroed once its headers are sent
 becomes a `str` in the cache; `http.client` copies each header line into `bytes` of its own, which
 Python can't zero, and drops it once the request is sent.
 
-**The address** must be https, except on a loopback address (`localhost`, `127.0.0.0/8`, `[::1]`:
-a local Vault Agent or dev server), and must not hold credentials, a query or a fragment; a path is
+**The address** must be https, except on a loopback address (`127.0.0.0/8`, `[::1]`, or
+`localhost` when it resolves only to those: a local Vault Agent or dev server), and must not hold credentials, a query or a fragment; a path is
 kept as a prefix (Vault behind a reverse proxy). Set `tls` to trust a private CA or present a client
 certificate: a `VaultTlsOptions`, from PEM files or PKCS#12 stores whose passwords are held protected
 by the key ring (`VaultTlsOptions.protect_password`, with

@@ -14,6 +14,17 @@ MAX_ERROR_BODY_LENGTH: Final = 64 * 1024
 Vault's JSON."""
 
 
+def without_query(url: str) -> str:
+    """``url`` without its user info, query or fragment, any of which can hold a secret: for the
+    URLs exceptions keep and messages quote. Taken apart as text, so any string will do."""
+    url = url.split("#", 1)[0].split("?", 1)[0]
+    scheme, separator, rest = url.partition("://")
+    if not separator:
+        return url
+    authority, slash, path = rest.partition("/")
+    return f"{scheme}://{authority.rpartition('@')[2]}{slash}{path}"
+
+
 class VaultRequestError(Exception):
     """Vault answered a request with a status it doesn't treat as success: 400 for a malformed
     request, 403 for a token that is invalid
@@ -50,7 +61,7 @@ class VaultResponseError(VaultRequestError):
         self._errors = tuple(errors)
         self._raw_response_bytes = raw_response_bytes
         self._request_method = request_method
-        self._request_url = request_url
+        self._request_url = without_query(request_url)
 
     @property
     def errors(self) -> list[str]:
@@ -59,7 +70,9 @@ class VaultResponseError(VaultRequestError):
 
     @property
     def raw_response_bytes(self) -> bytes | None:
-        """The response body, when it held no errors to list; ``None`` otherwise."""
+        """The response body, when it held no errors to list, up to :data:`MAX_ERROR_BODY_LENGTH`
+        bytes; ``None`` otherwise. Never quoted in the message, which gets logged: a body that isn't
+        Vault's (a proxy's page, say) may echo the request."""
         return self._raw_response_bytes
 
     @property
@@ -69,7 +82,8 @@ class VaultResponseError(VaultRequestError):
 
     @property
     def request_url(self) -> str:
-        """The URL of the request Vault refused, without its token (which is never in a URL)."""
+        """The URL of the request Vault refused, without its query or fragment, which can hold
+        secrets (its token is never in a URL)."""
         return self._request_url
 
 
@@ -83,9 +97,9 @@ class VaultRedirectError(VaultRequestError):
     def __init__(self, status_code: int, reason: str, redirect_location: str | None, request_method: str, request_url: str) -> None:
         super().__init__(f"{status_code}: redirect error: {reason}", status_code)
         self._reason = reason
-        self._redirect_location = redirect_location
+        self._redirect_location = None if redirect_location is None else without_query(redirect_location)
         self._request_method = request_method
-        self._request_url = request_url
+        self._request_url = without_query(request_url)
 
     @property
     def reason(self) -> str:
@@ -94,7 +108,8 @@ class VaultRedirectError(VaultRequestError):
 
     @property
     def redirect_location(self) -> str | None:
-        """Where the redirect pointed, if that could be read; ``None`` otherwise."""
+        """Where the redirect pointed, if that could be read, without its user info, query or
+        fragment; ``None`` otherwise."""
         return self._redirect_location
 
     @property
@@ -104,7 +119,7 @@ class VaultRedirectError(VaultRequestError):
 
     @property
     def request_url(self) -> str:
-        """The URL of the redirected request."""
+        """The URL of the redirected request, without its query or fragment, which can hold secrets."""
         return self._request_url
 
 

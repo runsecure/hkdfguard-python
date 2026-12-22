@@ -24,7 +24,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 from hkdfguard.abstractions import ArrayUtility, DataProtector
 from hkdfguard.integration.hashicorpvault._connection import is_loopback, parse_address
 from hkdfguard.integration.hashicorpvault._duration import format_go_duration
-from hkdfguard.integration.hashicorpvault._errors import VaultJsonError, VaultRedirectError, VaultRequestError, reason_phrase
+from hkdfguard.integration.hashicorpvault._errors import VaultJsonError, VaultRedirectError, VaultRequestError, reason_phrase, without_query
 from hkdfguard.integration.hashicorpvault._generated import VaultApis
 from hkdfguard.integration.hashicorpvault._http import (
     NAMESPACE_HEADER,
@@ -602,7 +602,7 @@ class VaultClient(VaultApis):
         try:
             sent = self._send_core(method, path, body, query, modifiers, deadline, abandon)
             try:
-                lost = f"The connection was lost during Vault's response to {sent.request.method} {_without_query(sent.request.url)}."
+                lost = f"The connection was lost during Vault's response to {sent.request.method} {without_query(sent.request.url)}."
                 body_stream = DeadlineBody(sent.response, sent.sock, deadline, _DeadlineExceededError, lost_message=lost, abandon=abandon)
                 length = sent.response.length
                 if length is not None and length > self.MAX_RESPONSE_LENGTH:
@@ -665,7 +665,7 @@ class VaultClient(VaultApis):
                 return sent
 
             redirects -= 1
-            self._logger.info("Vault redirected %s %s to %s; following it.", method, _without_query(path), _without_query(location.url), extra={"event_id": 2})
+            self._logger.info("Vault redirected %s %s to %s; following it.", method, without_query(path), without_query(location.url), extra={"event_id": 2})
             sent.response.close()
             sent.connection.close()
             target = location
@@ -751,7 +751,7 @@ class VaultClient(VaultApis):
             if delay.total_seconds() >= _remaining(deadline):
                 raise _DeadlineExceededError
 
-            self._logger.warning("Vault request %s %s failed (%s); retry %d of %d in %s.", method, _without_query(path),
+            self._logger.warning("Vault request %s %s failed (%s); retry %d of %d in %s.", method, without_query(path),
                                  repr(failure) if failure is not None else f"{status}{reason_phrase(status)}", attempt + 1, retry.retry_max, delay,
                                  extra={"event_id": 1})
             if abandon.wait(delay.total_seconds()):
@@ -1021,10 +1021,6 @@ def _abandon() -> Abandon:
 
 def _abandoned() -> ConnectionAbortedError:
     return ConnectionAbortedError(_ABANDONED)
-
-
-def _without_query(url: str) -> str:
-    return url.split("?", 1)[0]
 
 
 def _default_context() -> ssl.SSLContext:

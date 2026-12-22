@@ -82,7 +82,15 @@ option.
 
 > **Security:** The address must be `https`. Plain `http` is allowed only on a loopback address (a
 > local Vault Agent or dev server), or when you set `allow_unencrypted_http`, because every request
-> carries a token.
+> carries a token. Loopback means a loopback IP address (`127.0.0.1`, `[::1]`), or `localhost`
+> only if it resolves to loopback addresses alone, checked when the client is created and before a
+> redirect is followed. Prefer the IP address: a name is resolved again when the client connects.
+
+Errors keep secrets out of what gets logged. A response that isn't Vault's error list (a proxy's
+page, say) is never quoted in the exception's message; it is in `raw_response_bytes`. An
+exception's `request_url` and `redirect_location` hold no user info, query or fragment, an address
+that is refused is quoted without them, and an environment variable that can't be read is named
+but never quoted, since `VAULT_ADDR` can hold credentials.
 
 ## 3. Authenticate
 

@@ -229,8 +229,15 @@ def response_error(status: int, body: memoryview, method: str, url: str) -> Vaul
     if errors:
         return VaultResponseError(describe_status(status, errors, ", "), status, errors, None, method, url)
     # Only as much of a body that isn't Vault's errors as any refusal could need: a proxy's page, say.
+    # Never quoted in the message, which gets logged: such a page may echo the request.
     raw = bytes(body[:MAX_ERROR_BODY_LENGTH]) if len(body) else None
-    message = describe_status(status, None) if raw is None else f"{describe_status(status, None)}: {raw.decode('utf-8', 'replace')}"
+    if raw is None:
+        message = describe_status(status, None)
+    elif len(raw) == len(body):
+        message = f"{describe_status(status, None)}: the response isn't Vault's error list ({len(raw)} bytes, in raw_response_bytes)"
+    else:
+        message = (f"{describe_status(status, None)}: the response isn't Vault's error list ({len(body)} bytes, the first {len(raw)} "
+                   "in raw_response_bytes)")
     return VaultResponseError(message, status, [], raw, method, url)
 
 

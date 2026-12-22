@@ -63,8 +63,10 @@ the token. Add the account or group that deploys the files to `file_trust`, neve
 application runs as, except on a developer machine. `VaultClientOptions.from_environment` takes it
 as `tls_file_trust`. The client key and the key stores are read into a buffer zeroed once parsed.
 
-An address must be https, except on loopback (a local Vault Agent or dev server), and must not hold
-credentials, a query or a fragment. A path is `/`-separated segments of letters, digits, `.`, `_` and
+An address must be https, except on loopback (a local Vault Agent or dev server: a loopback IP
+address, or `localhost` when it resolves only to loopback addresses), and must not hold
+credentials, a query or a fragment. Errors never quote a response body that isn't Vault's, a URL's
+user info, query or fragment, or an environment variable's value. A path is `/`-separated segments of letters, digits, `.`, `_` and
 `-`, none `.` or `..`. A request that fails transiently is retried 3-10 times, waiting from the
 configured delay and doubling up to 10 seconds, plus a random 0-100 ms.
 

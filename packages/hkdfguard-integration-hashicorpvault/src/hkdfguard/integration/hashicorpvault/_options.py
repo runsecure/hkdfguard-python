@@ -219,7 +219,7 @@ class VaultClientOptions:
                 retry[option] = _parse(variable, wait, parse_go_duration)
         max_retries = value("VAULT_MAX_RETRIES")
         if max_retries is not None:
-            retry["retry_max"] = _parse("VAULT_MAX_RETRIES", max_retries, int)
+            retry["retry_max"] = _parse("VAULT_MAX_RETRIES", max_retries, _parse_count)
         if retry:
             settings["retry"] = VaultRetryOptions(**retry)
 
@@ -321,7 +321,9 @@ def _parse[T](name: str, value: str, parse: Callable[[str], T]) -> T:
     try:
         return parse(value)
     except ValueError as error:
-        raise ValueError(f"Configuration error: could not convert the {name} environment variable's value '{value}': {error}") from error
+        # The value isn't quoted: VAULT_ADDR, for one, can hold credentials, and this message is
+        # logged. The parser's own message says what is wrong with it.
+        raise ValueError(f"Configuration error: could not convert the {name} environment variable's value: {error}") from error
 
 
 def _parse_address(address: str) -> str:
@@ -339,10 +341,23 @@ def parse_go_bool(value: str) -> bool:
     raise ValueError("Expected a boolean: 1, t, T, TRUE, true, True, 0, f, F, FALSE, false or False.")
 
 
+def _parse_count(value: str) -> int:
+    # int()'s own message quotes the value, which _parse leaves out.
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError("Expected a whole number.") from None
+
+
 def _parse_rate_limit(value: str) -> VaultRateLimiter:
-    # "rate:burst", or "rate" with a burst of the rate rounded down (at least 1).
+    # "rate:burst", or "rate" with a burst of the rate rounded down (at least 1). float()'s and int()'s
+    # own messages quote the value, which _parse leaves out.
     rate_text, colon, burst_text = value.partition(":")
-    if colon:
-        return VaultRateLimiter(float(rate_text), int(burst_text))
-    rate = float(value)
+    try:
+        rate = float(rate_text)
+        burst = int(burst_text) if colon else None
+    except ValueError:
+        raise ValueError("Expected a rate, or rate:burst, e.g. 10 or 10:20.") from None
+    if burst is not None:
+        return VaultRateLimiter(rate, burst)
     return VaultRateLimiter(rate, max(1, int(min(rate, 2**31 - 1))) if math.isfinite(rate) else 1)

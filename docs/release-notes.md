@@ -127,6 +127,18 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 
 ### Fixes
 
+- **Vault errors keep secrets out of logs.** An environment variable that can't be read
+  (`VAULT_ADDR`, say, which can hold credentials) is named but not quoted, by the message or by
+  the error it was raised from. An address refused for holding credentials, a query or a fragment
+  was quoted whole, with them; it's now quoted without them. A response body that isn't Vault's
+  error list is no longer quoted in `VaultResponseError`'s message; it's in `raw_response_bytes`.
+  `request_url` and `redirect_location` on Vault's errors hold no user info, query or fragment.
+
+- **Plain http to `localhost` requires it to resolve to loopback.** An `http` Vault address, or
+  redirect, was allowed by the name `localhost` alone. It's now allowed for a loopback IP address,
+  or for `localhost` only when every address it resolves to is loopback. This applies to the
+  client, the secret cache and the pipeline writer.
+
 - **Vault TLS files are read through `TrustedFile`.** `VaultTlsOptions`' CA certificate file and
   directory, client certificate and key, and trust and client key stores (`VAULT_CACERT`,
   `VAULT_CAPATH`, `VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY`) were read with no check on who could
