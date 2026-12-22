@@ -127,6 +127,32 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 
 ### Fixes
 
+- **System libraries are never searched for.** The trust checks call into libc on Linux, libSystem
+  on macOS and kernel32 on Windows. libc and libSystem are now taken only as the copies the process
+  already runs on (`RTLD_NOLOAD`), and kernel32 only from System32, never from python.exe's folder
+  first, so a planted copy can't answer the checks. (Python's `TrustedFile` uses `os` on Linux and
+  macOS and never loaded a libc of its own.)
+
+- **macOS extended ACLs are enforced.** `TrustedFile` and the macOS native library loader read
+  only the mode bits, so `chmod +a "user:someone allow write"` gave write access they didn't see.
+  Each now reads the path's own ACL: `TrustedFile` refuses an allow entry giving a write right to
+  anyone but root, a trusted user or a trusted group; the loader, to anyone but the install's
+  owners (and the admin groups on the shared system folders above an install). Deny entries,
+  read-only grants and inherit-only entries are ignored. **A key file, TLS file or install folder
+  with such an entry is now refused**; remove it with `chmod -a`.
+
+- **macOS checks the native library's revocation.** After the signature check, the loader runs it
+  again with `kSecCSEnforceRevocationChecks`. A signing certificate or notarization macOS reports
+  revoked is refused; any other result, such as no network, lets the library load, as on Windows.
+
+- **Linux refuses a dynamic-linker variable that isn't UTF-8.** `LD_LIBRARY_PATH`, `LD_PRELOAD` or
+  `LD_AUDIT` holding other bytes now refuses the load, rather than being checked through a
+  stand-in. Only those variables are decoded.
+
+- **arm64 Linux listings are read strictly.** glibc 2.39's `ld-linux-aarch64.so.1 --list` prints
+  the listed object first with no name (`(0x…)`), which was already skipped; an address that isn't
+  hex is now refused, on any line.
+
 - **Vault errors keep secrets out of logs.** An environment variable that can't be read
   (`VAULT_ADDR`, say, which can hold credentials) is named but not quoted, by the message or by
   the error it was raised from. An address refused for holding credentials, a query or a fragment

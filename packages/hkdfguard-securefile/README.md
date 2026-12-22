@@ -19,8 +19,10 @@ permission checks the native library makes for a key file, with the principals `
 to the operating system's administrators - but none of a key file's rules about its contents, for
 secret files, certificates and anything else that must not have been planted. It runs on Windows,
 Linux and Apple silicon Macs, with no native HkdfGuard library installed: the checks are system calls
-made through `ctypes` (Windows) and `os.lstat` (Linux and macOS). HkdfGuard for Python never reads a
-key file itself; the native library does.
+made through `ctypes` (Windows) and `os.lstat` (Linux and macOS), plus, on macOS, each path's
+extended ACL (`acl_get_link_np`), which the mode bits don't show: an allow entry letting anyone but
+root, a trusted user or a trusted group write to the file or a folder above it is refused, as group
+write would be. HkdfGuard for Python never reads a key file itself; the native library does.
 
 The caller bounds its size: `TrustedFile.read(path, trust, max_bytes)` reads at most one byte past
 `max_bytes`, refusing a longer file with `FileTooLargeError` (an `OSError`), and returns the

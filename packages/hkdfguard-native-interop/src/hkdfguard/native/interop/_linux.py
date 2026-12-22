@@ -15,6 +15,9 @@ from hkdfguard.native.interop._elf import ElfDependencies
 from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, LoadedLibrary, NativeLibraryNotFoundError, loaded_library
 from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType, probe
 
+# A list-mode line's address: "(0x" and hex digits, at the end, after a space or alone on the line.
+_LISTING_ADDRESS: Final = re.compile(r"(?:^| )\(0x[0-9a-fA-F]+\)$")
+
 
 class LinuxNativeLibraryLoader:
     """Loads the Linux native library from its package's install location and nowhere else. The
@@ -272,22 +275,44 @@ class LinuxNativeLibraryLoader:
     def read_environment(cls, current: Callable[[str], str | None], initial_environment: bytes | None) -> dict[str, list[str]]:
         """Every value each dynamic-linker variable has had: in the environment the process started
         with (``initial_environment``, /proc/self/environ's NUL-separated block, if it could be read)
-        and in the current one."""
+        and in the current one.
+
+        Each entry of the block is taken apart on its own, and only these variables' values are
+        decoded, strictly: the dynamic linker reads a value as bytes, so one that isn't UTF-8 names
+        paths this loader would otherwise have to check through a stand-in, and would quote in its
+        messages as lone surrogates. Other variables' bytes are never decoded.
+
+        :raises PermissionError: a dynamic-linker variable's value isn't UTF-8
+        """
         values: dict[str, list[str]] = {name: [] for name in (cls.LIBRARY_PATH_VARIABLE, cls.PRELOAD_VARIABLE, cls.AUDIT_VARIABLE)}
+        names = {name.encode("ascii"): name for name in values}
 
         if initial_environment is not None:
             for entry in initial_environment.split(b"\0"):
-                # As os.environ decodes it, so the same value read both ways compares equal.
-                text = os.fsdecode(entry)
-                equals = text.find("=")
-                if equals > 0 and text[:equals] in values:
-                    values[text[:equals]].append(text[equals + 1:])
+                key, equals, raw = entry.partition(b"=")
+                if equals and key in names:
+                    try:
+                        values[names[key]].append(raw.decode("utf-8"))
+                    except UnicodeDecodeError:
+                        raise cls._not_utf8(names[key]) from None
 
         for name, found in values.items():
             value = current(name)
-            if value is not None and value not in found:
+            if value is None:
+                continue
+            # os.environ holds bytes that aren't UTF-8 as lone surrogates, which strict encoding finds.
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise cls._not_utf8(name) from None
+            if value not in found:
                 found.append(value)
         return values
+
+    @staticmethod
+    def _not_utf8(name: str) -> PermissionError:
+        return PermissionError(f"{name} holds bytes that aren't UTF-8, so the paths the dynamic linker would read from it can't be checked; "
+                               "refusing to load the HkdfGuard native library. Unset it, or give it UTF-8 paths.")
 
     @classmethod
     def verify_environment(cls, environment: Mapping[str, Sequence[str]],
@@ -405,12 +430,13 @@ class LinuxNativeLibraryLoader:
                 name = line.removesuffix(" => not found")
                 raise PermissionError(f"The dynamic linker can't find '{name}', which '{library}' needs; refusing to load it.")
             # The address alone, with no name before it, is an object with no file and no soname:
-            # the vDSO, on kernels whose vDSO doesn't name itself (as GitHub's Ubuntu runners' do).
-            address = line.rfind("(0x")
-            if address < 0 or not line.endswith(")") or (address > 0 and line[address - 1] != " "):
+            # the vDSO, on kernels whose vDSO doesn't name itself (as GitHub's Ubuntu runners' do),
+            # or, on arm64 (glibc 2.39's ld-linux-aarch64.so.1 --list), the listed object itself.
+            address = _LISTING_ADDRESS.search(line)
+            if address is None:
                 raise PermissionError(f"The dynamic linker's list of what '{library}' would load has a line this loader doesn't understand "
                                       f"('{line}'); refusing to load it.")
-            entry = line[:max(address - 1, 0)]
+            entry = line[:address.start()]
             _, arrow, path = entry.partition(" => ")
             if arrow:
                 entry = path
@@ -556,7 +582,9 @@ def list_dependencies(interpreter: str, library: str, environment: Mapping[str, 
 
 
 def _libc() -> Any:
-    return ctypes.CDLL("libc.so.6")
+    # The libc this process already runs on, by soname, never one loaded now: RTLD_NOLOAD fails rather
+    # than search, so no libc.so.6 planted on the search path can answer dladdr or the path checks (L1).
+    return ctypes.CDLL("libc.so.6", mode=os.RTLD_NOLOAD | os.RTLD_NOW)  # type: ignore[attr-defined,unused-ignore]
 
 
 class _DlInfo(ctypes.Structure):

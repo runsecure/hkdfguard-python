@@ -249,6 +249,9 @@ On **macOS** the per-user location is used only when there is no system install.
 comes from the account database (`pwd.getpwuid`), never `$HOME`, so setting the environment can't
 move it. Either install must be version 0.9.4 or later - the library's `LC_ID_DYLIB` current
 version, which its signature covers - so an older signed release can't be planted in its place.
+No folder above it, nor the file, may carry an extended ACL entry letting anyone else write to it
+(`chmod +a`, which the mode bits don't show); only the install's owners, and the admin groups on
+the shared system folders above an install, may hold one.
 The library and its install folders must also be unchanged from those checks to the moment it is
 loaded, or it is unloaded and refused; a per-user install is still only as safe as the user's own
 account, which can write to it.
@@ -260,9 +263,12 @@ WinVerifyTrust once more, now checking revocation across the signing chain and a
 revocation data over the network. It refuses the library only when a certificate is definitely
 revoked; if revocation can't be determined (offline, no data), it loads. A host whose network
 silently drops traffic, rather than refusing it, may stall once, on the first load, until that
-lookup times out. On macOS revocation isn't checked: the defences are the Developer ID and Team ID
-pins, the admin-only system install, and the minimum library version. A compromised signing
-identity is answered by a new release and a raised minimum version.
+lookup times out. On macOS the loader does the same: after the signature check, it runs
+`SecStaticCodeCheckValidity` again with `kSecCSEnforceRevocationChecks`, and refuses the library only
+when macOS reports its signing certificate or its notarization revoked; anything else (offline,
+say) lets it load. The Developer ID and Team ID pins, the admin-only system install and the minimum
+library version still apply, and a compromised signing identity is also answered by a new release
+and a raised minimum version.
 
 On **Linux**, `LinuxNativeLibraryLoader` uses the package's file in the Debian multiarch directory
 (`/usr/lib/x86_64-linux-gnu` or `/usr/lib/aarch64-linux-gnu`, by the interpreter's architecture) if
@@ -278,7 +284,9 @@ name. Before loading, it requires all of the following:
   receives every ECDH shared secret. So every `LD_LIBRARY_PATH` directory, and every path-named
   `LD_PRELOAD` or `LD_AUDIT` object, must pass the same path checks, and none may be relative,
   empty (the working directory) or use `$ORIGIN`-style tokens. Both the environment the process
-  started with (`/proc/self/environ`) and the current one (`os.environ`) are checked.
+  started with (`/proc/self/environ`) and the current one (`os.environ`) are checked. A value of
+  one of these variables that isn't UTF-8 is refused: the dynamic linker reads its bytes, and no
+  other variable is decoded.
   This check catches a misconfigured environment. It can't stop someone who controls the
   service's environment: whatever `LD_PRELOAD` or `LD_AUDIT` loads runs when the process starts,
   before the check, and can hide from it. Protect the service's environment (its unit file,

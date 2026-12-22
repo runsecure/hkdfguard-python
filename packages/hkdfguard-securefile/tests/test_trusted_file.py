@@ -4,6 +4,7 @@ import io
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -253,3 +254,34 @@ def test_read_on_unix_a_file_under_the_shared_temp_directory_is_refused() -> Non
             TrustedFile.read(path, current_user_trust(), 64)
     finally:
         shutil.rmtree(directory)
+
+
+# --- macOS extended ACLs ----------------------------------------------------------------------------
+
+
+def _chmod_acl(path: Path, entry: str) -> None:
+    subprocess.run(["/bin/chmod", "+a", entry, str(path)], check=True, capture_output=True)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only: extended ACLs")
+@pytest.mark.parametrize("on_folder", [False, True])
+def test_an_acl_entry_letting_another_account_write_is_refused(on_folder: bool) -> None:
+    # The mode bits don't show it: chmod +a leaves the file 0644 and its folder 0755.
+    with trusted_directory() as directory:
+        file = directory / "v1.key"
+        file.write_bytes(b"key")
+        _chmod_acl(directory if on_folder else file, "user:nobody allow write,add_file")
+        with pytest.raises(PermissionError, match="access control list entry"):
+            TrustedFile.read(file, current_user_trust(), 1024)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only: extended ACLs")
+def test_an_acl_entry_that_denies_or_only_reads_is_accepted() -> None:
+    with trusted_directory() as directory:
+        file = directory / "v1.key"
+        file.write_bytes(b"key")
+        _chmod_acl(file, "user:nobody deny write")
+        _chmod_acl(file, "user:nobody allow read")
+        _chmod_acl(directory, "user:nobody allow list")
+        _chmod_acl(directory, "user:nobody allow add_file,only_inherit,file_inherit")
+        assert bytes(TrustedFile.read(file, current_user_trust(), 1024)) == b"key"

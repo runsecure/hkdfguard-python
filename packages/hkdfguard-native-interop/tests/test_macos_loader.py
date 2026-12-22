@@ -9,6 +9,7 @@ from dataclasses import replace
 import pytest
 from hkdfguard.native.interop import NativeLibraryNotFoundError
 from hkdfguard.native.interop._macos import MacOsNativeLibraryLoader
+from hkdfguard.native.interop._macos_acl import AclWriteGrant
 from hkdfguard.native.interop._native import CpuArchitecture
 from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType
 
@@ -159,6 +160,36 @@ def test_only_the_shared_system_directories_may_be_admin_writable() -> None:
         verify_user(fs)
 
 
+def test_an_acl_entry_letting_anyone_but_the_installs_owners_write_is_refused() -> None:
+    # The mode bits don't show an extended ACL: chmod +a "user:someone allow write" leaves 0755 as it was.
+    for path in (MacOsNativeLibraryLoader.system_path(), "/Library/Application Support/HkdfGuard/v1", "/Library"):
+        for grant in (AclWriteGrant(False, OTHER_USER), AclWriteGrant(True, STAFF), AclWriteGrant.UNKNOWN):
+            fs = system_install()
+            fs[path] = replace(fs[path], acl_write_grants=(grant,))
+            with pytest.raises(PermissionError, match=f"'{path}' has an access control list entry that lets {grant} change it"):
+                verify_system(fs)
+    # The user install's owner, but nobody else, may hold one.
+    fs = user_install()
+    fs[f"{HOME}/.hkdfguard/v1"] = replace(fs[f"{HOME}/.hkdfguard/v1"], acl_write_grants=(AclWriteGrant(False, USER),))
+    verify_user(fs)
+    fs = system_install()
+    fs["/Library/Application Support/HkdfGuard/v1"] = replace(fs["/Library/Application Support/HkdfGuard/v1"],
+                                                               acl_write_grants=(AclWriteGrant(False, USER),))
+    with pytest.raises(PermissionError, match="uid 501"):
+        verify_system(fs)
+
+
+def test_an_admin_groups_acl_entry_is_accepted_only_where_its_group_write_is() -> None:
+    for directory in ("/", "/Library", "/Library/Application Support"):
+        fs = system_install()
+        fs[directory] = replace(fs[directory], acl_write_grants=(AclWriteGrant(True, ADMIN), AclWriteGrant(False, ROOT)))
+        verify_system(fs)
+    fs = system_install()
+    fs["/Library/Application Support/HkdfGuard"] = replace(fs["/Library/Application Support/HkdfGuard"], acl_write_grants=(AclWriteGrant(True, ADMIN),))
+    with pytest.raises(PermissionError, match="group 80"):
+        verify_system(fs)
+
+
 @pytest.mark.parametrize("kind", [UnixFileType.SYMBOLIC_LINK, UnixFileType.DIRECTORY, UnixFileType.OTHER])
 def test_the_library_must_be_a_regular_file_and_its_parents_real_directories(kind: UnixFileType) -> None:
     fs = system_install()
@@ -224,6 +255,26 @@ def test_the_code_requirement_pins_the_hkdfguard_team_and_any_failure_is_refused
     for status in (-67050, -67062):
         with pytest.raises(PermissionError, match=rf"MFW3T8R8J3.*OSStatus {status}"):
             MacOsNativeLibraryLoader.verify_signature("/x.dylib", lambda p, r, s=status: s)  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("status", [MacOsNativeLibraryLoader.CERTIFICATE_REVOKED, MacOsNativeLibraryLoader.NOTARIZATION_REVOKED,
+                                    MacOsNativeLibraryLoader.TRUST_POLICY_CERTIFICATE_REVOKED])
+def test_a_definite_revocation_refuses_the_load(status: int) -> None:
+    requirements: list[str] = []
+
+    def check(path: str, requirement: str) -> int:
+        requirements.append(requirement)
+        return status
+
+    with pytest.raises(PermissionError, match=f"revoked \\(OSStatus {status}\\)"):
+        MacOsNativeLibraryLoader.verify_not_revoked("/lib.dylib", check)
+    assert requirements == [MacOsNativeLibraryLoader.CODE_REQUIREMENT]
+
+
+@pytest.mark.parametrize("status", [0, -67808, -67062, -2147409622, -1])  # success, offline-style failures, anything else
+def test_any_other_revocation_result_lets_the_load_continue(status: int) -> None:
+    # An offline host must still start; the first pass already validated the signature.
+    MacOsNativeLibraryLoader.verify_not_revoked("/lib.dylib", lambda _path, _requirement: status)
 
 
 def test_dyld_library_path_shadowing_is_refused_and_only_that_variable_is_read() -> None:

@@ -5,11 +5,13 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import ClassVar, Final
 
+from hkdfguard.securefile._macos_acl import AclWriteGrant, write_grants
 from hkdfguard.securefile._trust import KeyFileTrust
 
 
@@ -22,7 +24,8 @@ class UnixFileType(Enum):
 
 @dataclass(frozen=True)
 class UnixFileStatus:
-    """What lstat reports about one path: who owns it, its permissions, and its type."""
+    """What lstat reports about one path: who owns it, its permissions, and its type - and, on
+    macOS, whom its extended ACL lets change it, which the mode bits don't show."""
 
     GROUP_WRITE: ClassVar[int] = stat.S_IWGRP
     """S_IWGRP: writable by the file's group."""
@@ -37,6 +40,9 @@ class UnixFileStatus:
     execute for owner, group and others)."""
     type: UnixFileType
     """What kind of file it is - a symbolic link is reported as such, never followed."""
+    acl_write_grants: tuple[AclWriteGrant, ...] = ()
+    """Whom an allow entry of its macOS extended ACL gives a write right; empty when nobody, and
+    always on Linux."""
 
 
 class UnixKeyFileChecks:
@@ -139,6 +145,14 @@ class UnixKeyFileChecks:
         if status.mode & UnixFileStatus.GROUP_WRITE and status.group_id not in trust.unix_group_ids:
             raise UnixKeyFileChecks._untrusted(path, f"'{candidate}' is writable by group {status.group_id}, which is not a trusted group")
 
+        # An extended ACL entry grants what the mode bits don't show; the same rule applies to it.
+        for grant in status.acl_write_grants:
+            trusted = (grant.id in trust.unix_group_ids if grant.is_group
+                       else grant != AclWriteGrant.UNKNOWN and UnixKeyFileChecks._is_trusted_user(grant.id, trust))
+            if not trusted:
+                raise UnixKeyFileChecks._untrusted(path, f"'{candidate}' has an access control list entry that lets {grant} change it (remove it "
+                                                         "with chmod -a)")
+
     @staticmethod
     def _is_trusted_user(uid: int, trust: KeyFileTrust) -> bool:
         return uid == 0 or uid in trust.unix_user_ids
@@ -187,7 +201,9 @@ def status_or_none(path: str) -> UnixFileStatus | None:
     mode = info.st_mode
     kind = (UnixFileType.REGULAR_FILE if stat.S_ISREG(mode) else UnixFileType.DIRECTORY if stat.S_ISDIR(mode)
             else UnixFileType.SYMBOLIC_LINK if stat.S_ISLNK(mode) else UnixFileType.OTHER)
-    return UnixFileStatus(info.st_uid, info.st_gid, stat.S_IMODE(mode), kind)
+    # A symbolic link's own ACL decides nothing: only its owner is checked, then its target.
+    grants = write_grants(path) if sys.platform == "darwin" and kind is not UnixFileType.SYMBOLIC_LINK else ()
+    return UnixFileStatus(info.st_uid, info.st_gid, stat.S_IMODE(mode), kind, grants)
 
 
 def read_link(path: str) -> str | None:

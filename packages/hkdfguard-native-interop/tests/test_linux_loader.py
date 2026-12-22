@@ -303,6 +303,23 @@ def test_read_environment_collects_the_initial_and_current_values_of_the_linkers
     assert len(values) == 3
 
 
+@pytest.mark.parametrize("variable", ["LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"])
+def test_a_linker_variable_that_isnt_utf8_is_refused(variable: str) -> None:
+    # Decoded leniently, the path checked would not be the one the dynamic linker reads.
+    block = b"PATH=/usr/bin\0" + variable.encode() + b"=/tmp/\xff\xfe/evil.so\0"
+    with pytest.raises(PermissionError, match=f"{variable} holds bytes that aren't UTF-8") as raised:
+        Loader.read_environment(lambda n: None, block)
+    assert "\udcff" not in str(raised.value)
+    # As os.environ holds it: the bytes as lone surrogates.
+    with pytest.raises(PermissionError, match=f"{variable} holds bytes that aren't UTF-8"):
+        Loader.read_environment(lambda n: os.fsdecode(b"/tmp/\xff.so") if n == variable else None, None)
+
+
+def test_other_variables_bytes_are_never_decoded() -> None:
+    block = b"LANG=\xff\xfe\0LD_\xffPRELOAD=/x.so\0LD_PRELOAD=/ok.so\0"
+    assert Loader.read_environment(lambda n: None, block)["LD_PRELOAD"] == ["/ok.so"]
+
+
 def test_read_environment_without_proc_environ_uses_the_current_environment() -> None:
     values = Loader.read_environment(lambda n: "x.so" if n == "LD_PRELOAD" else None, None)
 
@@ -713,10 +730,25 @@ def test_parse_listing_skips_a_nameless_vdso() -> None:
     assert Loader.parse_listing("lib", "\t(0x00007d9da9d6c000)\n\tlibc.so.6 => /lib/libc.so.6 (0x1000)\n") == ["/lib/libc.so.6"]
 
 
+def test_parse_listing_reads_arm64s_listing_whose_first_line_has_no_name() -> None:
+    # glibc 2.39's ld-linux-aarch64.so.1 --list (Ubuntu 24.04) prints the listed object first, as a
+    # space and its address alone, even for a shared library; amd64 doesn't.
+    output = ("\t (0x0000ffff8a3c0000)\n"
+              "\tlinux-vdso.so.1 (0x0000ffff8a5f0000)\n"
+              "\tlibtss2-esys.so.0 => /lib/aarch64-linux-gnu/libtss2-esys.so.0 (0x0000ffff8a200000)\n"
+              "\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffff8a000000)\n"
+              "\t/lib/ld-linux-aarch64.so.1 (0x0000ffff8a5b0000)\n")
+    assert Loader.parse_listing("lib", output) == [
+        "/lib/aarch64-linux-gnu/libtss2-esys.so.0", "/lib/aarch64-linux-gnu/libc.so.6", "/lib/ld-linux-aarch64.so.1"]
+
+
 @pytest.mark.parametrize(("output", "reason"), [
     ("\tlibmissing.so.1 => not found\n", "can't find 'libmissing.so.1'"),
     ("\tlibx.so(0x1000)\n", "doesn't understand"),
     ("\t(0x1000\n", "doesn't understand"),
+    ("\t(0x)\n", "doesn't understand"),
+    ("\t (0xzz)\n", "doesn't understand"),
+    ("\tlibx.so => /lib/libx.so (0x10g0)\n", "doesn't understand"),
     ("\tstatically linked\n", "doesn't understand"),
     ("\tlibx.so => relative/libx.so (0x1000)\n", "not an absolute path"),
     ("\tlibx.so => lib x.so (0x1000)\n", "not an absolute path"),

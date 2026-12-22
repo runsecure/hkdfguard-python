@@ -137,7 +137,10 @@ configuration; a `pin-value` in `KeyUri` is refused, as configuration is no plac
 - **What a load returns.** A `LoadedCertificate`, not an `X509Certificate2`: the certificate as a
   `cryptography` object, the rest of a PKCS#12 or PEM file's certificates as `chain` (.NET drops
   them), and the key's operations as methods. A file's key is held encrypted under a throwaway
-  password, where .NET imports it as a non-exportable, non-persisted key.
+  password, in memory; where .NET imports it into a temporary key container (Windows) or keychain
+  file (macOS) that stays until the certificate is disposed, Python creates neither. `ssl` gets it
+  only encrypted, from a file in a private temporary folder deleted once the context is made. A
+  store's key is used where it is, never imported or exported.
 - **Legacy files.** RC2/RC4 PKCS#12 files, PBMAC1 and public-key-protected PKCS#12 contents, and
   legacy OpenSSL-encrypted PEM keys (`Proc-Type`) are refused; .NET on Windows reads RC2/RC4.
   Iteration counts are capped (1,000,000 per derivation, 4,000,000 per file).

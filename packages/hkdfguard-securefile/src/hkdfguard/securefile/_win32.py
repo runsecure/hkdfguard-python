@@ -61,7 +61,9 @@ def _last_error() -> int:
 
 @functools.cache
 def _kernel32() -> Any:
-    kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    # Only System32's: the default search starts in python.exe's folder, where a planted kernel32.dll
+    # would answer every check made through it (L1). It's a KnownDLL, so this only makes that explicit.
+    kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)  # type: ignore[attr-defined,unused-ignore]
     kernel32.GetSystemDirectoryW.argtypes = [c_wchar_p, c_uint32]
     kernel32.GetSystemDirectoryW.restype = c_uint32
     kernel32.GetFullPathNameW.argtypes = [c_wchar_p, c_uint32, c_wchar_p, c_void_p]

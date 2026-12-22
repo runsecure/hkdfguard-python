@@ -13,6 +13,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final
 
+from hkdfguard.native.interop._macos_acl import AclWriteGrant
 from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, LoadedLibrary, NativeLibraryNotFoundError, loaded_library
 from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType, probe
 
@@ -60,8 +61,12 @@ class MacOsNativeLibraryLoader:
     2. **Path integrity.** No component from the file up to / may be a symbolic link, or writable by
        anyone but its owner - except the system directories above an install, which may also be
        writable by wheel or admin when root owns them. A system install is root-owned throughout; a
-       user install root- or user-owned.
+       user install root- or user-owned. An extended ACL entry letting anyone else write is refused
+       too: the mode bits don't show one.
     3. **Code signature.** Valid, and satisfying :attr:`CODE_REQUIREMENT` - signed by the HkdfGuard team.
+       Then checked again with revocation enforced: a signing certificate or notarization macOS
+       reports revoked is refused, while any other result (offline, say) lets the load continue
+       (:meth:`verify_not_revoked`).
        Its version - ``LC_ID_DYLIB``'s current_version, which the signature covers - must be at least
        :attr:`MINIMUM_LIBRARY_VERSION`, so an older genuine release can't be planted in its place.
     4. **What dyld loaded.** Refuses if a DYLD_LIBRARY_PATH directory holds a :attr:`FILE_NAME`, and
@@ -129,6 +134,8 @@ class MacOsNativeLibraryLoader:
             owners = [0] if choice.is_system else [0, os.geteuid()]  # type: ignore[attr-defined,unused-ignore]
             verified = cls.verify_location(choice.path, UnixFileStatus.of, owners)
             cls.verify_signature(choice.path, _check_code_signature)
+            # Refused only for a definite revocation; offline, the load continues (as on Windows).
+            cls.verify_not_revoked(choice.path, _check_code_signature_revocation)
             cls.require_minimum_version(choice.path, _read_start(choice.path, cls.VERSION_READ_LIMIT))
             cls.refuse_shadowing(os.environ.get, os.path.exists)
 
@@ -384,6 +391,34 @@ class MacOsNativeLibraryLoader:
                                   "only its owner can modify (administrators may also write only to the system directories above an install: "
                                   f"{', '.join(sorted(cls._SHARED_SYSTEM_DIRECTORIES))}).")
 
+        # An extended ACL entry grants what the mode bits don't show; the same rule applies to it.
+        for grant in status.acl_write_grants:
+            allowed = (grant.id in cls._ADMINISTRATIVE_GROUPS and path in cls._SHARED_SYSTEM_DIRECTORIES if grant.is_group
+                       else grant != AclWriteGrant.UNKNOWN and grant.id in trusted_owners)
+            if not allowed:
+                raise PermissionError(f"'{path}' has an access control list entry that lets {grant} change it; the HkdfGuard native library is "
+                                      "only loaded from a location only its owner can modify. Remove the entry (chmod -a).")
+
+    CERTIFICATE_REVOKED: Final = -67820
+    """errSecCertificateRevoked: a certificate in the signer's chain was revoked."""
+    NOTARIZATION_REVOKED: Final = -66992
+    """errSecCSRevokedNotarization: Apple's notarization service reports the code revoked."""
+    TRUST_POLICY_CERTIFICATE_REVOKED: Final = -2147409652
+    """CSSMERR_TP_CERT_REVOKED: the same verdict as the older trust policy reports it."""
+
+    @classmethod
+    def verify_not_revoked(cls, path: str, check_with_revocation: Callable[[str, str], int]) -> None:
+        """Refuses the library if macOS definitively reports its signing certificate, or its
+        notarization, revoked: ``check_with_revocation`` is the signature check again with
+        kSecCSEnforceRevocationChecks, returning its OSStatus. Run after :meth:`verify_signature`, so
+        any other failure here - the revocation servers unreachable, most often - only means
+        revocation couldn't be checked, and the load continues, as on Windows, so a host with no
+        network still starts."""
+        status = check_with_revocation(path, cls.CODE_REQUIREMENT)
+        if status in {cls.CERTIFICATE_REVOKED, cls.NOTARIZATION_REVOKED, cls.TRUST_POLICY_CERTIFICATE_REVOKED}:
+            raise PermissionError(f"'{path}' is signed with a certificate, or notarized under a ticket, that has been revoked (OSStatus "
+                                  f"{status}); refusing to load it. Install a current release.")
+
     @classmethod
     def verify_signature(cls, path: str, check_signature: Callable[[str, str], int]) -> None:
         """``check_signature`` returns 0 (errSecSuccess) when the signature is valid and satisfies the
@@ -405,7 +440,9 @@ class MacOsNativeLibraryLoader:
 # --- macOS system calls (bound on first use) ------------------------------------------------------
 
 def _lib_system() -> Any:
-    return ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    # The libSystem this process already runs on, never one loaded now: RTLD_NOLOAD fails rather than
+    # load, so DYLD_LIBRARY_PATH can't put another libSystem.B.dylib in its place (L1).
+    return ctypes.CDLL("/usr/lib/libSystem.B.dylib", mode=os.RTLD_NOLOAD | os.RTLD_NOW)
 
 
 def _dlclose(handle: int) -> None:
@@ -430,7 +467,19 @@ def _image_path(address: int | None) -> str | None:
     return file_name.decode("utf-8")
 
 
-def _check_code_signature(path: str, requirement_text: str) -> int:
+_CHECK_ALL_ARCHITECTURES: Final = 1
+_STRICT_VALIDATE: Final = 1 << 4
+_ENFORCE_REVOCATION_CHECKS: Final = 1 << 30
+
+
+def _check_code_signature_revocation(path: str, requirement_text: str) -> int:
+    """:func:`_check_code_signature` with kSecCSEnforceRevocationChecks: the signing certificate's
+    revocation is checked over the network, whatever the system preference. Which results refuse the
+    load is :meth:`MacOsNativeLibraryLoader.verify_not_revoked`'s to say."""
+    return _check_code_signature(path, requirement_text, _CHECK_ALL_ARCHITECTURES | _STRICT_VALIDATE | _ENFORCE_REVOCATION_CHECKS)
+
+
+def _check_code_signature(path: str, requirement_text: str, flags: int = _CHECK_ALL_ARCHITECTURES | _STRICT_VALIDATE) -> int:
     """SecStaticCodeCheckValidity against ``requirement_text``, for every architecture, strictly."""
     core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
@@ -471,7 +520,7 @@ def _check_code_signature(path: str, requirement_text: str) -> int:
         if status != 0:
             return status
 
-        return int(security.SecStaticCodeCheckValidity(code, 1 | (1 << 4), requirement))  # all architectures | strict
+        return int(security.SecStaticCodeCheckValidity(code, flags, requirement))
     finally:
         for reference in reversed(references):
             core.CFRelease(reference)

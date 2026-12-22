@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pytest
 from hkdfguard.securefile import KeyFileTrust
+from hkdfguard.securefile._macos_acl import AclWriteGrant
 from hkdfguard.securefile._unix import UnixFileStatus, UnixFileType, UnixKeyFileChecks
 
 ROOT = 0
@@ -24,12 +25,12 @@ class FileSystem:
         self.entries: dict[str, UnixFileStatus] = {}
         self.links: dict[str, str] = {}
 
-    def dir(self, path: str, owner: int = ROOT, mode: int = 0o755, group: int = ROOT) -> FileSystem:
-        self.entries[path] = UnixFileStatus(owner, group, mode, UnixFileType.DIRECTORY)
+    def dir(self, path: str, owner: int = ROOT, mode: int = 0o755, group: int = ROOT, acl: tuple[AclWriteGrant, ...] = ()) -> FileSystem:
+        self.entries[path] = UnixFileStatus(owner, group, mode, UnixFileType.DIRECTORY, acl)
         return self
 
-    def file(self, path: str, owner: int = ROOT, mode: int = 0o640, group: int = ROOT) -> FileSystem:
-        self.entries[path] = UnixFileStatus(owner, group, mode, UnixFileType.REGULAR_FILE)
+    def file(self, path: str, owner: int = ROOT, mode: int = 0o640, group: int = ROOT, acl: tuple[AclWriteGrant, ...] = ()) -> FileSystem:
+        self.entries[path] = UnixFileStatus(owner, group, mode, UnixFileType.REGULAR_FILE, acl)
         return self
 
     def link(self, path: str, target: str, owner: int = ROOT) -> FileSystem:
@@ -110,6 +111,23 @@ def test_group_writable_is_refused_unless_the_group_is_trusted() -> None:
 def test_group_writable_by_another_group_is_refused_even_with_a_trusted_group() -> None:
     with pytest.raises(PermissionError):
         standard().file(KEY_FILE, mode=0o660, group=APP).resolve(KEY_FILE, DEPLOYER_TRUST)
+
+
+@pytest.mark.parametrize("grant", [AclWriteGrant(False, APP), AclWriteGrant(True, APP), AclWriteGrant.UNKNOWN])
+def test_an_acl_entry_letting_an_untrusted_principal_write_is_refused(grant: AclWriteGrant) -> None:
+    # chmod +a "user:app allow write" leaves the mode bits as they were.
+    with pytest.raises(PermissionError, match=f"access control list entry that lets {grant} change it"):
+        standard().file(KEY_FILE, acl=(grant,)).resolve(KEY_FILE, DEPLOYER_TRUST)
+    with pytest.raises(PermissionError, match="access control list"):
+        standard().dir("/etc/hkdfguard", acl=(grant,)).file(KEY_FILE).resolve(KEY_FILE, DEPLOYER_TRUST)
+
+
+def test_an_acl_entry_for_root_or_a_trusted_principal_is_accepted() -> None:
+    grants = (AclWriteGrant(False, ROOT), AclWriteGrant(False, DEPLOYER), AclWriteGrant(True, DEPLOYERS_GROUP))
+    assert standard().dir("/etc/hkdfguard/keys", acl=grants).file(KEY_FILE, acl=grants).resolve(KEY_FILE, DEPLOYER_TRUST) == KEY_FILE
+    # The group must be trusted as a group: a uid of the same number isn't it.
+    with pytest.raises(PermissionError, match="group 1001"):
+        standard().file(KEY_FILE, acl=(AclWriteGrant(True, DEPLOYER),)).resolve(KEY_FILE, DEPLOYER_TRUST)
 
 
 def test_a_root_owned_symbolic_link_is_followed_and_its_target_checked() -> None:
