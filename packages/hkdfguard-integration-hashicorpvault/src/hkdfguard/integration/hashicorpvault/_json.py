@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 from abc import ABC, abstractmethod
@@ -125,6 +126,11 @@ class JsonValue:
 
     Strings are ordinary ``str``, as in any API client. To read a secret into memory an application
     uses, prefer hkdfguard-cache-hashicorpvault, which never makes one a ``str``.
+
+    ``repr()`` and ``str()`` give only the kind and size - ``JsonValue(object, 2 members)`` - never the
+    contents, which may be a secret's: a ``logger.debug("%r", response)``, a test's assertion diff or
+    an error reporter capturing locals would otherwise write it out. :meth:`to_json_text` gives the
+    JSON text, when it is wanted.
     """
 
     __slots__ = ("_bool", "_elements", "_kind", "_members", "_text")
@@ -276,7 +282,7 @@ class JsonValue:
             case JsonKind.BOOLEAN:
                 return "true" if self._bool else "false"
             case _:
-                return str(self)
+                return self.to_json_text()
 
     def read_int(self) -> int | None:
         """A number, or a string holding one, that is an integer ("4.0" and "1e3" are); ``None`` for null."""
@@ -433,14 +439,24 @@ class JsonValue:
                     e.write_to(writer)
                 writer.end_array()
 
-    def __str__(self) -> str:
-        """This value as compact JSON text."""
+    def to_json_text(self) -> str:
+        """This value as compact JSON text - a secret's included, as an ordinary ``str``."""
         with SecureBuffer() as buffer:
             self.write_to(JsonWriter(buffer))
             return buffer.view().tobytes().decode("utf-8")
 
     def __repr__(self) -> str:
-        return f"JsonValue({self})"
+        # The kind and size only: the contents may be a secret's (see the class docstring).
+        match self._kind:
+            case JsonKind.OBJECT:
+                size = f", {len(self._members or {})} members"
+            case JsonKind.ARRAY:
+                size = f", {len(self._elements or ())} elements"
+            case JsonKind.STRING | JsonKind.NUMBER:
+                size = f", {len(self._text or '')} characters"
+            case _:
+                size = ""
+        return f"JsonValue({self._kind.value}{size})"
 
     def __eq__(self, other: object) -> bool:
         return (isinstance(other, JsonValue) and self._kind is other._kind and self._bool == other._bool and self._text == other._text
@@ -512,6 +528,15 @@ class VaultModel(ABC):
     @abstractmethod
     def write_json(self, writer: JsonWriter) -> None:
         """Writes this model as one JSON object."""
+
+    def __repr__(self) -> str:
+        """The model's name and which of its fields are set - never their values, which may be a
+        credential (``AppRoleLoginRequest.secret_id``) or a secret's data (``KvV2ReadResponse.data``).
+        The generated models are dataclasses made with ``repr=False``, so this is theirs."""
+        fields: tuple[dataclasses.Field[Any], ...] = dataclasses.fields(self) if dataclasses.is_dataclass(self) else ()
+        set_fields = [f.name for f in fields if getattr(self, f.name) is not None]
+        name = type(self).__name__
+        return f"{name}(set: {', '.join(set_fields)})" if set_fields else f"{name}()"
 
 
 class JsonWriter:

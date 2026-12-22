@@ -13,7 +13,13 @@ from hkdfguard.integration.hashicorpvault import JsonKind, JsonValue, JsonWriter
 from hkdfguard.integration.hashicorpvault._duration import format_go_duration, parse_go_duration
 from hkdfguard.integration.hashicorpvault._json import SecureBuffer
 from hkdfguard.integration.hashicorpvault._response import read_response
-from hkdfguard.integration.hashicorpvault.schema import KvV2ReadResponse, TransitEncryptRequest, TransitSetCertificateForKeyRequest
+from hkdfguard.integration.hashicorpvault.schema import (
+    AppRoleLoginRequest,
+    KvV2ReadResponse,
+    TransitEncryptRequest,
+    TransitSetCertificateForKeyRequest,
+    UserpassLoginRequest,
+)
 from vault_client_test_support import decrypt
 
 # --- Go durations ---------------------------------------------------------------------------------
@@ -110,10 +116,10 @@ def test_members_keep_their_order_the_last_of_a_repeated_name_winning() -> None:
     assert value.member("b").as_int() == 3
 
 
-def test_str_is_compact_json_and_equality_is_structural() -> None:
+def test_to_json_text_is_compact_json_and_equality_is_structural() -> None:
     text = '{"a":[1,"x\\n\\"y",{"b":null}],"c":false}'
     value = JsonValue.parse(' { "a" : [ 1 , "x\\n\\"y" , { "b" : null } ] , "c" : false } ')
-    assert str(value) == text
+    assert value.to_json_text() == text
     assert value == JsonValue.parse(text)
     assert hash(value) == hash(JsonValue.parse(text))
     assert value != JsonValue.parse('{"c":false}')
@@ -222,6 +228,44 @@ def test_a_secure_buffer_grows_and_is_zeroed_when_it_grows_and_when_closed() -> 
     grown = buffer.buffer
     buffer.close()
     assert not any(grown) and buffer.length == 0
+
+
+@pytest.mark.parametrize(("text", "shown"), [
+    ('{"db-password":"hunter2","user":"u"}', "JsonValue(object, 2 members)"),
+    ('["hunter2"]', "JsonValue(array, 1 elements)"),
+    ('"hunter2"', "JsonValue(string, 7 characters)"),
+    ("12345678", "JsonValue(number, 8 characters)"),
+    ("true", "JsonValue(boolean)"),
+    ("null", "JsonValue(null)"),
+])
+def test_a_json_value_shows_only_its_kind_and_size(text: str, shown: str) -> None:
+    # A logger's %r, an assertion diff or an error reporter capturing locals must never write a secret.
+    value = JsonValue.parse(text)
+    assert repr(value) == str(value) == f"{value}" == shown
+    assert "hunter2" not in repr([value]) and "12345678" not in repr({"v": value})
+
+
+def test_a_model_shows_which_fields_are_set_never_their_values() -> None:
+    login = AppRoleLoginRequest(role_id="role", secret_id="S3CR3T-ID")
+    assert repr(login) == str(login) == "AppRoleLoginRequest(set: role_id, secret_id)"
+    assert repr(UserpassLoginRequest(password="hunter2")) == "UserpassLoginRequest(set: password)"
+    assert repr(AppRoleLoginRequest()) == "AppRoleLoginRequest()"
+    read = KvV2ReadResponse(data={"db-password": JsonValue.of("hunter2")}, metadata={})
+    assert "hunter2" not in repr(read) and repr(read).startswith("KvV2ReadResponse(set: data")
+    # Equality is still the dataclass's, by value.
+    assert login == AppRoleLoginRequest(role_id="role", secret_id="S3CR3T-ID") != AppRoleLoginRequest(role_id="role")
+
+
+def test_a_response_shows_neither_its_data_nor_its_auth_nor_its_wrap_info(protector: DataProtector) -> None:
+    body = memoryview(b'{"request_id":"r-1","lease_duration":7,"data":{"db-password":"hunter2"},'
+                      b'"auth":{"client_token":"hvs.login","accessor":"acc-1","metadata":{"role":"secret-role"}},'
+                      b'"wrap_info":{"token":"hvs.wrap","ttl":5,"accessor":"wrap-acc"}}')
+    response = read_response(body, protector, JsonValue.read_json_dict)
+    assert response is not None
+    shown = repr(response)
+    assert "r-1" in shown and "lease_duration=7" in shown
+    for secret in ("hunter2", "hvs.", "acc-1", "secret-role", "wrap-acc", "data=", "auth=", "wrap_info="):
+        assert secret not in shown
 
 
 # --- The response envelope ------------------------------------------------------------------------

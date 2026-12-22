@@ -107,6 +107,14 @@ distribution's subpackage. The previous build fails it on 171 counts; the new on
 **Cross-port.** .NET's generated models are plain classes, so their default `ToString` is the type
 name. Check Java's.
 
+**Status (2026-12-22): done, uncommitted.** The repr is one `VaultModel.__repr__` (the fields set,
+never their values) that the generator's `repr=False` leaves in place; regenerating changed only the
+77 dataclass decorators. `JsonValue`'s JSON text moved to `to_json_text()`: `str()` and `repr()` give
+its kind and size. The generator test builds a spec with hostile text in every field it accepts and
+checks the generated syntax trees match a benign spec's once strings and names are set aside; that
+passes on the old generator too, since those fields were already escaped, and guards them now. The
+version and path refusals, `repr=False` and the repr tests fail on the old code.
+
 ## Group 4. Certificates
 
 **Findings:** M1, L1, L2, L24, and these informational items: keyless server contexts leave

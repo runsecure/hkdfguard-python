@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import http.client
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from email.message import Message
 from types import TracebackType
@@ -114,7 +114,10 @@ class VaultResponseWrapInfo:
 @dataclass(frozen=True, slots=True)
 class VaultResponse[T]:
     """What Vault answers most requests with. A response without a "data", "auth" or "wrap_info"
-    member - sys/health, sys/leader and sys/seal-status, for instance - is read whole into :attr:`data`."""
+    member - sys/health, sys/leader and sys/seal-status, for instance - is read whole into :attr:`data`.
+
+    Its ``repr()`` leaves out :attr:`data`, :attr:`auth` and :attr:`wrap_info`, which may hold a
+    secret's data or a credential, so logging a response never writes them out."""
 
     request_id: str | None = None
     """The id of the request this answers."""
@@ -124,14 +127,14 @@ class VaultResponse[T]:
     """How long the lease lasts, in seconds."""
     renewable: bool = False
     """Whether the lease can be renewed."""
-    data: T | None = None
+    data: T | None = field(default=None, repr=False)
     """The response's contents, whose shape depends on the endpoint: a generated model, or a dict
     of JSON values."""
     warnings: list[str] | None = None
     """Things Vault wants noticed that didn't fail the request."""
-    auth: VaultResponseAuth | None = None
+    auth: VaultResponseAuth | None = field(default=None, repr=False)
     """The token a login issued, and about it; ``None`` for anything but a login."""
-    wrap_info: VaultResponseWrapInfo | None = None
+    wrap_info: VaultResponseWrapInfo | None = field(default=None, repr=False)
     """The wrapping token, when the response was wrapped (:attr:`VaultRequestOptions.response_wrapping_ttl`)."""
 
 

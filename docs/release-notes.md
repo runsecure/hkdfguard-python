@@ -162,6 +162,20 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   revocation pass now refuses `CRYPT_E_REVOKED` and `TRUST_E_EXPLICIT_DISTRUST`, which it treated as
   "couldn't check". An ACE granting write attributes on the library's path is refused too.
 
+- **Vault models, `JsonValue` and `VaultResponse` no longer print secrets.** A generated model's
+  `repr()` showed every field (`AppRoleLoginRequest(role_id='role', secret_id='...')`), a
+  `JsonValue`'s its whole JSON text, and a `VaultResponse`'s its data, so logging one, an assertion
+  diff or an error reporter capturing locals wrote credentials or KV plaintext out. A model now shows
+  only which fields are set, a `JsonValue` only its kind and size, and a response leaves out `data`,
+  `auth` and `wrap_info`. **`str(json_value)` no longer gives JSON text: call
+  `json_value.to_json_text()`.**
+
+- **The Vault client generator refuses a spec that could inject code.** `info.version` went raw into
+  a comment heading every generated file, and each path raw into method docstrings, so a newline or
+  triple quote in a tampered `openapi.json` became code in the published client. The version must
+  now be a plain version, and a path only the characters Vault's paths use; paths in docstrings are
+  escaped as all other prose is.
+
 - **Smaller hardening.** An `algorithm` outside a C `int` is refused before the native call, where
   ctypes kept only its low 32 bits. Managed decryption zeroes the result whatever stops it, not only
   a failed tag. Managed keys (`InMemoryCryptoProvider.create`, `PipelineDataProtector`) are generated

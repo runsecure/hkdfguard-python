@@ -140,6 +140,13 @@ It returns a `VaultResponse` whose `data` is a typed model from `schema`. Where 
 doesn't type the response, `data` is a `dict[str, JsonValue]`. Every method has an `_async`
 counterpart (`kv_v2_read_async`) for asyncio.
 
+None of these prints what it holds. A model's `repr()` names only the fields that are set
+(`AppRoleLoginRequest(set: role_id, secret_id)`), a `JsonValue`'s only its kind and size
+(`JsonValue(object, 2 members)`), and a `VaultResponse`'s leaves out `data`, `auth` and `wrap_info`.
+So logging a request or response, an assertion diff, or an error reporter that captures locals
+never writes a credential or a secret's data. `JsonValue.to_json_text()` gives the JSON text when
+you want it.
+
 ```python
 from hkdfguard.integration.hashicorpvault import VaultRequestOptions
 from hkdfguard.integration.hashicorpvault.schema import KvV2WriteRequest
@@ -289,6 +296,11 @@ To update:
    It reads `generator.json` beside the spec, or the file `--settings` names. It rewrites only the
    files that changed, and deletes `.py` files it no longer produces. `--spec` and `--output`
    choose other files.
+
+   The spec's text becomes code, so the generator escapes all of it. It refuses an `info.version`
+   that isn't a plain version (letters, digits, `.`, `+` and `-`, at most 32), and a path holding
+   anything but letters, digits and `/_{}.-^*$+`. Even so, review the regenerated diff, and take the
+   spec only from a source you trust.
 3. Run the tests. `test_the_generated_code_is_what_the_spec_generates` fails whenever the
    checked-in code isn't what the spec and `generator.json` generate, so a hand edit to
    `_generated` doesn't survive. `test_the_generated_api_is_the_subset_generator_json_names` pins
