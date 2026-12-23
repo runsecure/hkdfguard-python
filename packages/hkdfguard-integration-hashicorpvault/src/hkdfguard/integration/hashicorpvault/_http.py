@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import itertools
+import logging
 import secrets
 import socket
 import ssl
@@ -28,17 +29,25 @@ than redirecting it to the UI."""
 NAMESPACE_HEADER: Final = "X-Vault-Namespace"
 """The header a request's Vault Enterprise namespace is sent in."""
 
+DEFAULT_LOGGER: Final = logging.getLogger("hkdfguard.integration.hashicorpvault")
+"""Where the Vault integrations log when given no logger of their own."""
+
 
 class VaultConnector:
     """Opens a connection of its own to Vault for each request - no proxy, no redirect followed -
     over TLS for an https address: with ``ssl_context`` if given, else ``tls``'s context (its files
-    read here, once), else ``ssl.create_default_context()``."""
+    read here, once), else ``ssl.create_default_context()``.
+
+    An https connector whose context doesn't verify Vault's certificate - one that doesn't require a
+    certificate, or doesn't check the host name - logs a warning (event 3) as it is made."""
 
     __slots__ = ("_context", "_host", "_https", "_port", "_server_name", "_timeout_seconds")
 
     def __init__(self, https: bool, host: str, port: int | None, timeout: timedelta, ssl_context: ssl.SSLContext | None = None,  # noqa: PLR0917 - api_base's tuple, as it comes
-                 tls: VaultTlsOptions | None = None) -> None:
-        """:raises TypeError: see :func:`check_tls_options`
+                 tls: VaultTlsOptions | None = None, *, logger: logging.Logger | None = None, warn_unverified: bool = True) -> None:
+        """:param logger: where an unverified certificate is warned of; ``None`` for :data:`DEFAULT_LOGGER`
+        :param warn_unverified: ``False`` not to warn again: for a connector that reuses one that has
+        :raises TypeError: see :func:`check_tls_options`
         :raises ValueError: see :func:`check_tls_options` and :meth:`VaultTlsOptions.create_ssl_context`
         """
         check_tls_options(ssl_context, tls)
@@ -57,6 +66,14 @@ class VaultConnector:
             self._context = tls.create_ssl_context()
         else:
             self._context = ssl.create_default_context()
+        # Set by VAULT_SKIP_VERIFY as readily as in code, so it is said every time one is made: a
+        # stray variable in production would otherwise send every token to whoever answers.
+        context = self._context
+        if warn_unverified and context is not None and (context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname):
+            (logger if logger is not None else DEFAULT_LOGGER).warning(
+                "Vault's certificate isn't verified (insecure_skip_verify, VAULT_SKIP_VERIFY, or a context that doesn't require a certificate "
+                "or check the host name): anyone between this process and %s can read every token and secret. Use this only in development.",
+                f"https://{f'[{host}]' if ':' in host else host}:{self._port}", extra={"event_id": 3})
 
     @property
     def ssl_context(self) -> ssl.SSLContext | None:
@@ -231,15 +248,22 @@ def set_remaining(sock: socket.socket, deadline: float, timed_out: Callable[[], 
 class Abandon:
     """Abandons a request whose asynchronous call was cancelled: shuts down the socket of the request
     in flight, so a read blocked on it ends, and stops the waits between retries. Shared by the
-    threads of one call: the one making the request, and the one cancelling it."""
+    threads of one call: the one making the request, and the one cancelling it.
 
-    __slots__ = ("_event", "_lock", "_message", "_sock")
+    It also keeps the request to its deadline (:meth:`expire_at`). A socket timeout bounds each read,
+    not the request: a server answering a byte at a time could hold one far past its timeout. At the
+    deadline the socket in flight is shut down the same way, and the caller, finding the deadline
+    passed, reports a timeout."""
 
-    def __init__(self, message: str) -> None:
+    __slots__ = ("_event", "_expired", "_lock", "_message", "_sock", "_watch")
+
+    def __init__(self, message: str = "The request to Vault was abandoned.") -> None:
         """:param message: what :meth:`error` says, naming what was cancelled"""
         self._event = threading.Event()
         self._lock = threading.Lock()
-        self._sock: socket.socket | None = None
+        self._sock: socket.socket | http.client.HTTPConnection | None = None
+        self._expired = False
+        self._watch = 0
         self._message = message
 
     @property
@@ -255,11 +279,15 @@ class Abandon:
         """Waits ``seconds``, or until the request is abandoned; ``True`` if it was."""
         return self._event.wait(seconds)
 
-    def track(self, sock: socket.socket | None) -> None:
-        """The socket of the request in flight, if any. Raises :meth:`error` if the request was
-        abandoned meanwhile."""
+    def track(self, sock: socket.socket | http.client.HTTPConnection | None) -> None:
+        """The socket of the request in flight, if any - or its connection, before it has connected,
+        whose socket (the TCP one, during the TLS handshake) is the one shut down. Raises
+        :meth:`error` if the request was abandoned meanwhile; one tracked after the deadline passed
+        is shut down at once."""
         with self._lock:
             self._sock = sock
+            if self._expired:
+                self._shut_down()
         if sock is not None and self.abandoned:
             raise self.error()
 
@@ -267,11 +295,53 @@ class Abandon:
         """Abandons the request: no retry follows, and the socket in flight is shut down."""
         self._event.set()
         with self._lock:
-            sock = self._sock
-            if sock is not None:
-                # Already closed, the read it would end fails anyway.
-                with contextlib.suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
+            self._shut_down()
+
+    @contextlib.contextmanager
+    def expire_at(self, deadline: float) -> Iterator[None]:
+        """Within the block, shuts down the socket in flight once ``deadline`` (``time.monotonic``;
+        infinity for none) passes, ending a read or write - or a TLS handshake - blocked on it. The
+        caller reports the failure that follows as a timeout: see :func:`deadline_passed`."""
+        if deadline == float("inf"):
+            yield
+            return
+        with self._lock:
+            self._watch += 1
+            watch = self._watch
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._expire, (deadline, watch))
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+        finally:
+            timer.cancel()
+            with self._lock:
+                # A timer already running finds its block over, and leaves the next attempt alone.
+                self._watch += 1
+                self._expired = False
+
+    def _expire(self, deadline: float, watch: int) -> None:
+        # Never early, so whoever sees the socket fail finds the deadline passed.
+        while (left := deadline - time.monotonic()) > 0:
+            time.sleep(left)
+        with self._lock:
+            if watch == self._watch:
+                self._expired = True
+                self._shut_down()
+
+    def _shut_down(self) -> None:
+        # Called holding the lock.
+        sock = self._sock.sock if isinstance(self._sock, http.client.HTTPConnection) else self._sock
+        if sock is not None:
+            # Already closed, the read it would end fails anyway.
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+
+def deadline_passed(deadline: float) -> bool:
+    """Whether ``deadline`` (``time.monotonic``) has passed: a request that is still running then -
+    or that completed only then - has timed out, whatever else it failed with."""
+    return time.monotonic() >= deadline
 
 
 class Readable(Protocol):
@@ -281,8 +351,9 @@ class Readable(Protocol):
 
 
 class DeadlineBody:
-    """A response body read within the attempt's deadline: each read waits at most the time left,
-    and a body shorter than its Content-Length is a lost connection, not the end. Its bytes go only
+    """A response body read within the attempt's deadline: each read waits at most the time left, a
+    read that ends after the deadline times out even if it succeeded, and a body shorter than its
+    Content-Length is a lost connection, not the end. Its bytes go only
     into the buffers it is given - never kept, nor quoted in an error - so it can be read straight
     into a bytearray that is zeroed."""
 
@@ -311,30 +382,29 @@ class DeadlineBody:
 
         :raises ConnectionError: the connection was lost before the body's end
         :raises ConnectionAbortedError: the call was abandoned
-        :raises OSError: reading failed otherwise
+        :raises OSError: reading failed otherwise; ``timed_out()`` once the deadline has passed
         """
         if self._response.isclosed():
             # Read to its end: http.client has closed the socket.
             return 0
         set_remaining(self._sock, self._deadline, self._timed_out)
         lost = False
-        timed_out = False
+        failure: OSError | None = None
         read = 0
         try:
             read = self._response.readinto(buffer)
         except http.client.IncompleteRead:
             # Its partial bytes may hold a secret: neither kept nor chained.
             lost = True
-        except TimeoutError:
-            timed_out = True
-        except OSError:
-            if self._abandon is not None and self._abandon.abandoned:
-                raise self._abandon.error() from None
-            raise
+        except OSError as error:
+            failure = error
         if self._abandon is not None and self._abandon.abandoned:
-            raise self._abandon.error()
-        if timed_out:
-            raise self._timed_out()
+            raise self._abandon.error() from None
+        # A read the watchdog ended, or one that finished late, counts as the timeout it is.
+        if isinstance(failure, TimeoutError) or deadline_passed(self._deadline):
+            raise self._timed_out() from None
+        if failure is not None:
+            raise failure
         if lost or (read == 0 and len(buffer) > 0 and self._expected is not None and self._read < self._expected):
             raise ConnectionError(self._lost_message)
         self._read += read
@@ -364,10 +434,14 @@ def exchange(connector: VaultConnector, method: str, path: str, namespace: str |
     Vault request carries (:func:`put_request`), those ``headers`` adds (the token, a body's), and
     ``body`` - and Vault's status and body (a :class:`DeadlineBody`), both closed as the block exits.
 
+    The deadline is the whole attempt's, from connecting to the body's last byte: at it, the socket
+    is shut down, and an attempt that finishes after it times out all the same.
+
     :param abandon: the call's :class:`Abandon`, given the socket in flight
     :param description: what the request is, e.g. ``"the read of 'myapp/db'"``, for the errors of
         one that times out or loses its connection
     :raises TimeoutError: the attempt took longer than ``timeout``
+    :raises ConnectionAbortedError: ``abandon`` was abandoned
     :raises ConnectionError: the connection was lost
     :raises OSError: or ``http.client.HTTPException``: Vault couldn't be reached, or answered with
         something that isn't HTTP
@@ -378,26 +452,39 @@ def exchange(connector: VaultConnector, method: str, path: str, namespace: str |
     def timed_out() -> TimeoutError:
         return TimeoutError(f"Vault's response{to} took longer than {timeout}.")
 
+    watch = abandon if abandon is not None else Abandon()
     connection = connector.connect()
-    try:
-        put_request(connection, method, path, namespace)
-        if headers is not None:
-            headers(connection)
-        # Sent from body itself, not a copy: http.client hands a buffer straight to the socket.
-        connection.endheaders(body)
-        sock = connection.sock
-        if sock is None:
-            raise ConnectionError("The connection to Vault was closed before its answer.")
-        if abandon is not None:
-            abandon.track(sock)
-        set_remaining(sock, deadline, timed_out)
-        response = connection.getresponse()
+    with watch.expire_at(deadline):
         try:
-            yield response.status, DeadlineBody(response, sock, deadline, timed_out, lost_message=f"The connection was lost during Vault's response{to}.",
-                                                abandon=abandon)
+            try:
+                watch.track(connection)
+                # http.client connects as the headers are sent: within the deadline too.
+                connection.timeout = max(deadline - time.monotonic(), 0.001)
+                put_request(connection, method, path, namespace)
+                if headers is not None:
+                    headers(connection)
+                # Sent from body itself, not a copy: http.client hands a buffer straight to the socket.
+                connection.endheaders(body)
+                sock = connection.sock
+                if sock is None:
+                    raise ConnectionError("The connection to Vault was closed before its answer.")
+                watch.track(sock)
+                set_remaining(sock, deadline, timed_out)
+                response = connection.getresponse()
+            except (OSError, http.client.HTTPException):
+                if watch.abandoned:
+                    raise watch.error() from None
+                if deadline_passed(deadline):
+                    raise timed_out() from None
+                raise
+            try:
+                # Headers that arrived only after the deadline are as late as no headers.
+                if deadline_passed(deadline):
+                    raise timed_out()
+                yield response.status, DeadlineBody(response, sock, deadline, timed_out,
+                                                    lost_message=f"The connection was lost during Vault's response{to}.", abandon=abandon)
+            finally:
+                response.close()
         finally:
-            response.close()
-    finally:
-        if abandon is not None:
-            abandon.track(None)
-        connection.close()
+            watch.track(None)
+            connection.close()

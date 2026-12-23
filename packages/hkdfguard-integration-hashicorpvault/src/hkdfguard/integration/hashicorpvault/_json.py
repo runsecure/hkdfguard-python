@@ -17,6 +17,29 @@ from hkdfguard.integration.hashicorpvault._errors import VaultJsonError
 from hkdfguard.integration.hashicorpvault._token_provider import StaticVaultToken
 
 _MAX_DEPTH: Final = 64
+
+MAX_JSON_VALUES: Final = 1_000_000
+"""The most values - each object, array, string, number and literal - one response is read into: a
+32 MiB body of ``[0,0,0,...]`` would otherwise become 16 million :class:`JsonValue` objects, several
+GiB. A list of a million keys still fits."""
+
+
+class JsonBudget:
+    """How many more values may be read: shared by every :meth:`JsonValue.read_from` of one response."""
+
+    __slots__ = ("left",)
+
+    def __init__(self, values: int = MAX_JSON_VALUES) -> None:
+        self.left = values
+
+    def spend(self) -> None:
+        """Counts one value.
+
+        :raises VaultJsonError: the response holds more than the budget allows
+        """
+        self.left -= 1
+        if self.left < 0:
+            raise VaultJsonError(f"Vault's response holds more than {MAX_JSON_VALUES} JSON values, more than this client reads.")
 _HEX: Final = b"0123456789abcdef"
 _SHORT_ESCAPES: Final = {0x22: b'\\"', 0x5C: b"\\\\", 0x0A: b"\\n", 0x0D: b"\\r", 0x09: b"\\t", 0x08: b"\\b", 0x0C: b"\\f"}
 # Go writes up to nine fractional digits; datetime holds six.
@@ -165,7 +188,7 @@ class JsonValue:
             reader = JsonReader(data, length)
             if not reader.read():
                 raise VaultJsonError("Expected JSON, found nothing.")
-            value = JsonValue.read_from(reader)
+            value = JsonValue.read_from(reader, JsonBudget())
             if reader.read():
                 raise VaultJsonError("Expected one JSON value; more follows it.")
             return value
@@ -173,8 +196,16 @@ class JsonValue:
             raise VaultJsonError(str(error)) from None
 
     @staticmethod
-    def read_from(reader: JsonReader) -> JsonValue:  # noqa: PLR0911 - one per token
-        """The value ``reader`` has just read the first token of, leaving the reader at its last token."""
+    def read_from(reader: JsonReader, budget: JsonBudget | None = None) -> JsonValue:  # noqa: PLR0911 - one per token
+        """The value ``reader`` has just read the first token of, leaving the reader at its last token.
+
+        :param budget: counts the values read, shared by every read of one response; ``None`` for
+            one of :data:`MAX_JSON_VALUES` of its own
+        :raises VaultJsonError: the value holds more than ``budget`` allows
+        """
+        if budget is None:
+            budget = JsonBudget()
+        budget.spend()
         token = reader.token()
         if token is JsonToken.NULL:
             return JsonValue.NULL
@@ -194,12 +225,12 @@ class JsonValue:
                 name = reader.get_string()
                 reader.read()
                 # The last of a repeated name wins, in the place the first held.
-                members[name] = JsonValue.read_from(reader)
+                members[name] = JsonValue.read_from(reader, budget)
             return JsonValue(JsonKind.OBJECT, members=members)
         if token is JsonToken.START_ARRAY:
             elements: list[JsonValue] = []
             while reader.read() and reader.token() is not JsonToken.END_ARRAY:
-                elements.append(JsonValue.read_from(reader))
+                elements.append(JsonValue.read_from(reader, budget))
             return JsonValue(JsonKind.ARRAY, elements=tuple(elements))
         raise VaultJsonError(f"Expected a JSON value, not {token}.")
 
@@ -248,7 +279,7 @@ class JsonValue:
     def as_decimal(self) -> Decimal:
         """A number's value, exactly."""
         self._expect(JsonKind.NUMBER)
-        return Decimal(self._text or "")
+        return _decimal(self._text)
 
     def as_bool(self) -> bool:
         """A boolean's value."""
@@ -409,7 +440,7 @@ class JsonValue:
             case JsonKind.BOOLEAN:
                 return self._bool
             case JsonKind.NUMBER:
-                decimal = Decimal(self._text or "")
+                decimal = _decimal(self._text)
                 integer = _integral(decimal)
                 return decimal if integer is None else integer
             case JsonKind.OBJECT:
@@ -508,6 +539,14 @@ _MAX_INTEGER_DIGITS: Final = 4300
 """The most digits a number read as an integer may have: CPython's own limit on ``int(str)``, which
 reads the plain form. A number's exponent is checked before it is expanded, so "1E+10000000" - 12 bytes
 - can't make ``int`` build ten million digits."""
+
+
+def _decimal(number: str | None) -> Decimal:
+    # A JSON number's value, exactly. Its exponent may be past what Decimal holds ("1e9999999999999999999").
+    try:
+        return Decimal(number or "")
+    except InvalidOperation:
+        raise VaultJsonError("A number's exponent is out of range.") from None
 
 
 def _integral(decimal: Decimal) -> int | None:

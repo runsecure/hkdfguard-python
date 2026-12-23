@@ -39,14 +39,15 @@ segment, at most 512 characters - such as `ConnectionStrings:Admin`, returns 0 w
 the cache can go last in a `ProtectedCacheCollection`. The token's policy needs only `read` on the
 paths it reads; the cache never lists.
 
-**Answers.** A secret that doesn't exist (404 with no errors), or whose latest version is deleted,
+**Answers.** A secret that doesn't exist (404 with Vault's empty error list), or whose latest version is deleted,
 returns 0 and is looked up again next time. Any other failure raises `VaultRequestError` with
-Vault's status and errors, never the token: 403, a 404 naming an error (no such mount), a redirect,
+Vault's status and errors, never the token: 403, a 404 naming an error (no such mount) or without Vault's shape (a gateway's `{"message": ...}`), a redirect,
 which is never followed. Transient failures (no answer, a connection lost mid-response, a timed-out
 attempt, 429, a 5xx other than 501) are retried `retry_count` times (3-10), backing off from
 `retry_delay` up to 10 seconds plus a random 0-100 ms; once the retries are spent, a failure without
 an answer raises its `OSError` (`TimeoutError` for a timed-out attempt). `timeout` (30 seconds)
-bounds each attempt: the connection, the response's headers and its whole body.
+bounds each attempt as a deadline: the connection, the response's headers and its whole body, however
+slowly they arrive.
 
 **The token.** Authentication is left to a `VaultTokenProvider`, asked on every fetch - `get_token`
 for `decrypt`, `get_token_async` for `decrypt_async` - so a provider can log in (AppRole,

@@ -43,9 +43,9 @@ only reads.
   it reads, never `list`. A path that isn't one - segments of ASCII letters, digits, `-`, `_` and
   `.`, no segment `.` or `..`, at most 512 characters, such as `ConnectionStrings:Admin` - is refused
   with `ValueError` when the writer is made.
-- **Answers.** A secret that doesn't exist (404 with no errors), whose latest version is deleted, or
+- **Answers.** A secret that doesn't exist (404 with Vault's empty error list), whose latest version is deleted, or
   that has no such key, is reported missing. Any other answer raises `VaultRequestError` with Vault's
-  status and errors, never the token: 403, a 404 naming an error (no such mount), a redirect, which
+  status and errors, never the token: 403, a 404 naming an error (no such mount) or without Vault's shape (a gateway's `{"message": ...}`), a redirect, which
   is never followed. Transient failures (no answer, a connection lost mid-response, a timed-out
   attempt, 429, a 5xx other than 501) are retried `retry_count` times (3-10), backing off from
   `retry_delay` up to 10 seconds plus a random 0-100 ms; once the retries are spent, a failure

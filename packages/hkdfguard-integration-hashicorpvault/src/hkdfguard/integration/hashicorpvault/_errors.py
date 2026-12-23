@@ -4,6 +4,7 @@ how every Vault integration reads and describes a refusal."""
 from __future__ import annotations
 
 import http
+import unicodedata
 from collections.abc import Sequence
 from typing import Final
 
@@ -12,6 +13,12 @@ from hkdfguard.abstractions import JsonReader, JsonToken, MalformedJsonError
 MAX_ERROR_BODY_LENGTH: Final = 64 * 1024
 """The largest refusal body an integration reads the errors out of; one cut off there reads as not
 Vault's JSON."""
+
+MAX_DESCRIBED_ERRORS: Final = 8
+"""The most of a refusal's errors a message quotes; :attr:`VaultResponseError.errors` keeps them all."""
+
+MAX_DESCRIBED_ERROR_LENGTH: Final = 512
+"""The most characters of one error a message quotes."""
 
 
 def without_query(url: str) -> str:
@@ -169,6 +176,55 @@ def read_errors(body: memoryview) -> list[str] | None:
     return errors
 
 
+def is_not_found(body: memoryview, *, kv_version_2: bool = False) -> bool:
+    """Whether a 404's body is Vault saying there is nothing at the path: a JSON object whose
+    ``errors`` is an empty array - or, with ``kv_version_2``, one listing no errors whose ``data``
+    object holds ``metadata`` (a secret whose latest version is deleted). Anything else isn't: an
+    object listing an error (no such mount), one with no ``errors`` at all (a gateway's
+    ``{"message":"no Route matched"}``), or not JSON (a proxy's page). Read as missing, a gateway's
+    404 for a broken route would make every secret silently absent."""
+    reader = JsonReader(body)
+    empty_errors = listed = metadata = False
+    try:
+        if not reader.read() or reader.token() is not JsonToken.START_OBJECT:
+            return False
+        while reader.read() and reader.token() is JsonToken.PROPERTY_NAME:
+            if reader.value_text_equals("errors") or reader.value_text_equals("error"):
+                is_errors = reader.value_text_equals("errors")
+                reader.read()
+                start = reader.bytes_consumed
+                is_array = reader.token() is JsonToken.START_ARRAY
+                reader.skip()
+                empty = is_errors and is_array and not bytes(body[start:reader.token_start]).strip()
+                empty_errors |= empty
+                listed |= not empty and reader.token() is not JsonToken.NULL
+            elif reader.value_text_equals("data"):
+                reader.read()
+                metadata |= _has_member(reader, "metadata")
+            else:
+                reader.read()
+                reader.skip()
+        # Anything after the object makes it not JSON.
+        if reader.read():
+            return False
+    except MalformedJsonError:
+        return False
+    return not listed and (empty_errors or (kv_version_2 and metadata))
+
+
+def _has_member(reader: JsonReader, name: str) -> bool:
+    # Whether the value the reader is on is an object with a member name; leaves it at the value's end.
+    if reader.token() is not JsonToken.START_OBJECT:
+        reader.skip()
+        return False
+    found = False
+    while reader.read() and reader.token() is JsonToken.PROPERTY_NAME:
+        found |= reader.value_text_equals(name)
+        reader.read()
+        reader.skip()
+    return found
+
+
 def _read_elements(reader: JsonReader, body: memoryview) -> list[str]:
     # The array the reader is on: a string as its text, anything else as its JSON text.
     elements: list[str] = []
@@ -193,6 +249,21 @@ def reason_phrase(status: int) -> str:
 
 def describe_status(status: int, errors: Sequence[str] | None, separator: str = "; ") -> str:
     """``"403 Forbidden: permission denied"``: the status, its reason and the errors Vault listed,
-    joined by ``separator``; just the status and reason if it listed none."""
-    detail = ": " + separator.join(errors) if errors else ""
-    return f"{status}{reason_phrase(status)}{detail}"
+    joined by ``separator``; just the status and reason if it listed none. The server's text is
+    bounded and made safe to log: at most :data:`MAX_DESCRIBED_ERRORS` errors of
+    :data:`MAX_DESCRIBED_ERROR_LENGTH` characters each, control and formatting characters (CR, LF,
+    ESC, bidirectional overrides) escaped as ``\\n``, ``\\x1b``, ``\\u202e``."""
+    if not errors:
+        return f"{status}{reason_phrase(status)}"
+    quoted = [_loggable(error) for error in errors[:MAX_DESCRIBED_ERRORS]]
+    more = len(errors) - len(quoted)
+    detail = separator.join(quoted) + (f"{separator}and {more} more" if more else "")
+    return f"{status}{reason_phrase(status)}: {detail}"
+
+
+def _loggable(text: str) -> str:
+    # text, cut to MAX_DESCRIBED_ERROR_LENGTH characters and its control and formatting characters escaped.
+    cut = len(text) > MAX_DESCRIBED_ERROR_LENGTH
+    escaped = "".join(ch.encode("unicode_escape").decode("ascii") if unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} else ch
+                      for ch in text[:MAX_DESCRIBED_ERROR_LENGTH])
+    return escaped[:MAX_DESCRIBED_ERROR_LENGTH] + ("..." if cut or len(escaped) > MAX_DESCRIBED_ERROR_LENGTH else "")

@@ -14,7 +14,7 @@ from typing import Self
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, DataProtector, JsonReader, JsonToken, MalformedJsonError
 from hkdfguard.integration.hashicorpvault._connection import is_valid_token
 from hkdfguard.integration.hashicorpvault._errors import MAX_ERROR_BODY_LENGTH, VaultJsonError, VaultResponseError, describe_status, read_errors
-from hkdfguard.integration.hashicorpvault._json import JsonValue
+from hkdfguard.integration.hashicorpvault._json import JsonBudget, JsonValue
 from hkdfguard.integration.hashicorpvault._token_provider import StaticVaultToken
 
 
@@ -192,6 +192,7 @@ def read_response[T](body: memoryview, token_protector: DataProtector, reader: C
     if not _is_envelope(body):
         return VaultResponse(data=JsonValue.parse(body).read_model(reader))
 
+    budget = JsonBudget()
     try:
         json = JsonReader(body)
         json.read()
@@ -204,7 +205,7 @@ def read_response[T](body: memoryview, token_protector: DataProtector, reader: C
             elif name == "wrap_info":
                 fields["wrap_info"] = _read_wrap_info(json, token_protector)
             else:
-                value = JsonValue.read_from(json)
+                value = JsonValue.read_from(json, budget)
                 match name:
                     case "request_id" | "lease_id":
                         fields[name] = value.read_str()

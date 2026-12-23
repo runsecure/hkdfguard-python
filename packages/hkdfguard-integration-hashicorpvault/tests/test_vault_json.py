@@ -11,7 +11,7 @@ import pytest
 from hkdfguard.abstractions import DataProtector
 from hkdfguard.integration.hashicorpvault import JsonKind, JsonValue, JsonWriter, StaticVaultToken, VaultJsonError
 from hkdfguard.integration.hashicorpvault._duration import format_go_duration, parse_go_duration
-from hkdfguard.integration.hashicorpvault._json import SecureBuffer
+from hkdfguard.integration.hashicorpvault._json import MAX_JSON_VALUES, JsonBudget, SecureBuffer
 from hkdfguard.integration.hashicorpvault._response import read_response
 from hkdfguard.integration.hashicorpvault.schema import (
     AppRoleLoginRequest,
@@ -298,3 +298,34 @@ def test_an_empty_body_is_none_and_a_response_reads_only_the_view_given(protecto
 def test_an_envelope_of_the_wrong_shape_fails_the_response(protector: DataProtector, body: str) -> None:
     with pytest.raises(VaultJsonError):
         read_response(memoryview(body.encode()), protector, JsonValue.read_json_dict)
+
+
+@pytest.mark.parametrize("number", ["1e9999999999999999999", "-1e9999999999999999999", "1e-9999999999999999999"])
+def test_a_number_whose_exponent_decimal_cant_hold_is_a_json_error(number: str) -> None:
+    value = JsonValue.parse(number)
+    with pytest.raises(VaultJsonError, match="exponent is out of range"):
+        value.as_decimal()
+    with pytest.raises(VaultJsonError, match="exponent is out of range"):
+        value.read_object()
+    with pytest.raises(VaultJsonError):
+        value.as_int()
+
+
+def test_a_response_is_read_into_no_more_values_than_its_budget() -> None:
+    from hkdfguard.abstractions import JsonReader
+
+    assert MAX_JSON_VALUES == 1_000_000
+    reader = JsonReader(b"[0,[1,2],{}]")
+    reader.read()
+    # The array, its three elements, and the inner array's two.
+    JsonValue.read_from(reader, JsonBudget(6))
+    reader = JsonReader(b"[0,[1,2],{}]")
+    reader.read()
+    with pytest.raises(VaultJsonError, match="more than 1000000 JSON values"):
+        JsonValue.read_from(reader, JsonBudget(5))
+
+
+def test_a_response_is_refused_once_it_holds_more_values_than_the_client_reads(protector: DataProtector) -> None:
+    body = b'{"data":{"keys":[' + b",".join([b"0"] * MAX_JSON_VALUES) + b"]}}"
+    with pytest.raises(VaultJsonError, match="more than 1000000 JSON values"):
+        read_response(memoryview(body), protector, JsonValue.read_json_dict)

@@ -269,6 +269,28 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **`NativeSessionMemory.reserve` keeps a hard working-set limit hard.** It always set both limits
   soft, clearing a hard limit the process or its job had set. Each limit now stays the kind it was.
 
+- **Vault timeouts are deadlines.** A socket timeout bounds each read, so a Vault or proxy answering a
+  byte at a time held a request far past its timeout (a 1-second timeout returned after 8 seconds).
+  The client, the secret cache and the pipeline writer now shut the connection down at the deadline
+  - during the TLS handshake too - and refuse an answer that completes after it.
+- **A 404 is "missing" only in Vault's shape.** The secret cache and pipeline writer read a 404 as no
+  secret only when its body lists an empty `errors` array, or for KV version 2 a `data` object with
+  `metadata`. A gateway's `{}` or `{"message":"no Route matched"}` raises `VaultRequestError` rather
+  than making every secret silently missing.
+- **Every Vault integration warns of an unverified certificate.** The warning (event 3) moved from
+  `VaultClient` into the connector the cache and writer share, and now also covers a context that
+  requires a certificate but doesn't check the host name (`check_hostname=False`).
+- **Vault's error text is bounded in messages.** An exception message quotes at most 8 errors of 512
+  characters, with control and formatting characters (CR, LF, ESC, bidirectional overrides)
+  escaped. `VaultResponseError.errors` keeps the full list.
+- **`VaultClient` retries less where a retry could repeat an action.** `sys/wrapping/unwrap` and
+  `rewrap` are recognised under a namespace prefix, with a trailing slash, or percent-encoded. A
+  `POST` is no longer replayed after a 5xx or a connection lost once sent, since a write may be
+  made twice; `VaultRetryOptions(replay_writes=True)` restores vault-client-go's behaviour.
+- **`VaultClient` redirects to Vault's own host only on its own port.** Another port may be another
+  service. List the host in `redirect_hosts` to follow it to any port.
+- **`VaultClient` JSON limits.** A response is read into at most a million JSON values, and a
+  number whose exponent `Decimal` can't hold raises `VaultJsonError`, not `decimal.InvalidOperation`.
 - **macOS checks the native library's revocation.** After the signature check, the loader runs it
   again with `kSecCSEnforceRevocationChecks`. A signing certificate or notarization macOS reports
   revoked is refused; any other result, such as no network, lets the library load, as on Windows.

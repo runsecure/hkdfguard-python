@@ -272,6 +272,16 @@ from the image dyld mapped, with a fat file holding more than one arm64 slice re
 - **Retries.** Match the single-use paths after normalising them (trailing slash, namespace prefix),
   and don't replay a non-idempotent POST.
 
+**Status: done.** L4: `Abandon.expire_at` shuts the socket in flight down at the deadline (a
+`threading.Timer` per request, tracking the connection while it connects so a slow TLS handshake is
+cut off too); `exchange`, `DeadlineBody` and the client refuse headers or reads that finish late.
+L5: `is_not_found` in `_errors.py`. L13: the warning is in `VaultConnector.__init__` (cache passes
+its logger; the writer uses the integration logger). L14: `describe_status` caps 8 x 512 and escapes
+Cc/Cf/Zl/Zp. Retries: `is_single_use` normalises paths; POSTs are held to the single-use rule unless
+`VaultRetryOptions.replay_writes`. Redirects: own host only on own port. `JsonBudget` (1,000,000
+values) and `_decimal`. Cross-port: .NET and Java need the same deadline, 404-shape, warning, error
+cap, retry and redirect changes.
+
 ## Group 8. Remote stores and logging
 
 **Findings:** L8, L17, and these informational items: Azure's `verify_challenge_resource` and

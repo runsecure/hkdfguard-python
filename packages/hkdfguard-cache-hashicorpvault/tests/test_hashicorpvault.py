@@ -918,9 +918,25 @@ def test_a_response_that_cant_be_trusted_is_refused_and_not_retried(vault: FakeV
     assert len(vault.reads) == 1
 
 
+def test_a_cache_that_doesnt_verify_vaults_certificate_says_so(vault: FakeVault, create: Create, caplog: pytest.LogCaptureFixture) -> None:
+    logger = logging.getLogger("test.cache.unverified")
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        create(address=f"https://127.0.0.1:{vault.port}/", tls=VaultTlsOptions(insecure_skip_verify=True), logger=logger)
+        any_name = ssl.create_default_context()
+        any_name.check_hostname = False
+        create(address=f"https://127.0.0.1:{vault.port}/", ssl_context=any_name, logger=logger)
+        create(address=f"https://127.0.0.1:{vault.port}/", logger=logger)
+    warnings = [record for record in caplog.records if "isn't verified" in record.getMessage()]
+    assert len(warnings) == 2
+    assert all(record.name == logger.name and getattr(record, "event_id", None) == 3 for record in warnings)
+
+
 @pytest.mark.parametrize(("status", "body", "expected"), [
     (404, '{"errors":["no handler for route \\"nope/data/item\\". route entry not found."]}', "no handler for route"),
     (404, "<html>Not Found</html>", "Vault refused to read 'item': 404 Not Found"),
+    # A gateway's JSON 404 for a broken route: not Vault saying the secret isn't there.
+    (404, "{}", "Vault refused to read 'item': 404 Not Found"),
+    (404, '{"message":"no Route matched with those values"}', "Vault refused to read 'item': 404 Not Found"),
     (503, '{"errors":["Vault is sealed"]}', "Vault is sealed"),
     (500, '["internal"]', "Vault refused to read 'item': 500 Internal Server Error"),
     (500, '{"errors":"internal"}', "Vault refused to read 'item': 500 Internal Server Error"),

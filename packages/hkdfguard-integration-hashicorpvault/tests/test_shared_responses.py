@@ -25,9 +25,19 @@ from hkdfguard.integration.hashicorpvault import (
     check_connection_options,
 )
 from hkdfguard.integration.hashicorpvault._connection import is_loopback, parse_address, redacted
-from hkdfguard.integration.hashicorpvault._errors import MAX_ERROR_BODY_LENGTH, describe_status, read_errors, reason_phrase, without_query
-from hkdfguard.integration.hashicorpvault._http import Abandon, VaultConnector, exchange, read_body
+from hkdfguard.integration.hashicorpvault._errors import (
+    MAX_DESCRIBED_ERROR_LENGTH,
+    MAX_DESCRIBED_ERRORS,
+    MAX_ERROR_BODY_LENGTH,
+    describe_status,
+    is_not_found,
+    read_errors,
+    reason_phrase,
+    without_query,
+)
+from hkdfguard.integration.hashicorpvault._http import Abandon, DeadlineBody, VaultConnector, exchange, read_body
 from hkdfguard.integration.hashicorpvault._token_provider import get_token_within, get_token_within_async
+from vault_client_test_support import DripServer
 
 TIMEOUT = timedelta(seconds=5)
 
@@ -69,6 +79,42 @@ def test_describe_status_names_the_status_and_joins_the_errors() -> None:
     assert describe_status(404, []) == "404 Not Found"
     assert describe_status(404, None) == "404 Not Found"
     assert describe_status(472, ["dr secondary"]) == "472: dr secondary"
+
+
+def test_describe_status_escapes_control_characters_and_bounds_what_it_quotes() -> None:
+    # A server's text in a message gets logged: no forged lines, terminal escapes or reordered text.
+    assert describe_status(500, ["a\r\nINFO forged\x1b[31m\u202eb\u2028"]) == "500 Internal Server Error: a\\r\\nINFO forged\\x1b[31m\\u202eb\\u2028"
+    errors = ["x" * 5_000_000, *(f"e{i}" for i in range(20))]
+    message = describe_status(500, errors)
+    assert len(message) < MAX_DESCRIBED_ERRORS * (MAX_DESCRIBED_ERROR_LENGTH + 5) + 100
+    assert ("x" * MAX_DESCRIBED_ERROR_LENGTH + "...; e0") in message
+    assert message.endswith(f"e{MAX_DESCRIBED_ERRORS - 2}; and {len(errors) - MAX_DESCRIBED_ERRORS} more")
+
+
+@pytest.mark.parametrize(("body", "kv_version_2", "expected"), [
+    ('{"errors":[]}', False, True),
+    ('{"errors":[ ]}', False, True),
+    ('{"request_id":"r","errors":[],"data":null}', False, True),
+    ('{"data":{"data":null,"metadata":{"deletion_time":"2026-01-01T00:00:00Z"}}}', True, True),
+    # Only KV version 2 answers so.
+    ('{"data":{"data":null,"metadata":{}}}', False, False),
+    # A gateway's or proxy's 404, which says nothing of the secret.
+    ("{}", False, False),
+    ('{"message":"no Route matched with those values"}', True, False),
+    ('{"data":{"data":null}}', True, False),
+    ('{"data":"metadata"}', True, False),
+    ("<html>Not Found</html>", False, False),
+    ("", False, False),
+    # An error listed, under either name, or errors that aren't a list.
+    ('{"errors":["no handler for route"]}', False, False),
+    ('{"errors":[],"error":"x"}', False, False),
+    ('{"errors":[],"data":{"metadata":{}},"error":"x"}', True, False),
+    ('{"errors":null}', False, False),
+    ('{"errors":{}}', False, False),
+    ('{"errors":[]} trailing', False, False),
+])
+def test_a_404_is_missing_only_in_vaults_own_shape(body: str, kv_version_2: bool, expected: bool) -> None:
+    assert is_not_found(memoryview(body.encode()), kv_version_2=kv_version_2) is expected
 
 
 # --- exchange, DeadlineBody, read_body -------------------------------------------------------------
@@ -166,6 +212,72 @@ def test_a_body_that_takes_longer_than_the_timeout_times_out(server: VaultConnec
     with exchange(server, "GET", "/v1/a", None, timedelta(milliseconds=300)) as (_, body), \
             pytest.raises(TimeoutError, match=r"^Vault's response took longer than 0:00:00.300000\.$"):
         read_body(body, bytearray(16))
+
+
+@pytest.mark.parametrize("drip_head", [False, True])
+def test_a_response_dripped_a_byte_at_a_time_times_out_at_the_deadline(drip_head: bool) -> None:
+    # Each read gets a byte well within the socket timeout; the attempt as a whole mustn't outlive its own.
+    drip = DripServer(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n", b"x" * 40, drip_head=drip_head)
+    try:
+        connector = VaultConnector(False, "127.0.0.1", drip.port, TIMEOUT)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match=r"took longer than 0:00:00\.500000"), \
+                exchange(connector, "GET", "/v1/a", None, timedelta(milliseconds=500)) as (_, body):
+            read_body(body, bytearray(64))
+        assert time.monotonic() - started < 1.2
+    finally:
+        drip.close()
+
+
+class _LateResponse:
+    # A response whose read succeeds, but only after the deadline.
+    length = None
+
+    def isclosed(self) -> bool:
+        return False
+
+    def readinto(self, buffer: memoryview) -> int:
+        time.sleep(0.2)
+        buffer[0] = 1
+        return 1
+
+
+def test_a_read_that_succeeds_after_the_deadline_times_out_all_the_same() -> None:
+    with socket.socket() as sock:
+        body = DeadlineBody(_LateResponse(), sock, time.monotonic() + 0.1, lambda: TimeoutError("late"),  # type: ignore[arg-type]  # a response's shape
+                            lost_message="lost")
+        with pytest.raises(TimeoutError, match="late"):
+            body.readinto(memoryview(bytearray(4)))
+
+
+def test_the_deadline_shuts_down_the_socket_in_flight_and_only_within_its_block() -> None:
+    left, right = socket.socketpair()
+    try:
+        watch = Abandon()
+        watch.track(left)
+        started = time.monotonic()
+        with watch.expire_at(time.monotonic() + 0.2):
+            left.settimeout(5)
+            assert left.recv(1) == b""
+        assert 0.15 < time.monotonic() - started < 2
+        assert not watch.abandoned
+    finally:
+        left.close()
+        right.close()
+
+    # A block that ended before its deadline leaves the next socket alone.
+    left, right = socket.socketpair()
+    try:
+        with watch.expire_at(time.monotonic() + 0.05):
+            pass
+        time.sleep(0.15)
+        watch.track(left)
+        right.sendall(b"x")
+        left.settimeout(5)
+        assert left.recv(1) == b"x"
+    finally:
+        left.close()
+        right.close()
 
 
 def test_an_abandoned_read_fails_with_the_abandons_error(server: VaultConnector) -> None:
