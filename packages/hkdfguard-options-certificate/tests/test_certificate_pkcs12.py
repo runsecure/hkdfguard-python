@@ -266,3 +266,85 @@ def test_the_der_reader_refuses_what_isnt_der() -> None:
             _der.read(data)
     assert _der.oid(_der.read(_der.encode_oid("1.2.840.113549.1.12.10.1.2"))) == "1.2.840.113549.1.12.10.1.2"
     assert _der.integer(_der.read(_der.encode_integer(600000)), "n") == 600000
+
+
+# --- What a crafted file can cost before anything authenticates it --------------------------------
+
+_DATA_OID = "1.2.840.113549.1.7.1"
+
+
+def _pfx_around(auth_content: bytes) -> bytes:
+    """A PKCS#12 file whose authenticated contents are ``auth_content``, as it is (any encoding)."""
+    content_info = _der.encode(_der.SEQUENCE, _der.encode_oid(_DATA_OID) + _der.encode(_der.CONTEXT_0, auth_content))
+    return _der.encode(_der.SEQUENCE, _der.encode_integer(3) + content_info)
+
+
+def _nested_octet_string(depth: int, segments: int) -> bytes:
+    # A constructed OCTET STRING, indefinite, nested ``depth`` deep around ``segments`` empty ones:
+    # read once per level by the old parser, which took minutes for a file under a mebibyte.
+    return b"\x24\x80" * depth + b"\x04\x00" * segments + b"\x00\x00" * depth
+
+
+def _flat_sequence(count: int) -> bytes:
+    # Two-byte elements, each an object of its own once read: hundreds of megabytes for a mebibyte.
+    return _der.encode(_der.SEQUENCE, _der.encode_integer(3) + b"\x05\x00" * count)
+
+
+@pytest.mark.parametrize(("data", "refusal"), [
+    # The review's file: 30 levels, with the PKCS#12 wrapping, is past the depth any file has.
+    pytest.param(_pfx_around(_nested_octet_string(30, 500_000)), "nested too deep", id="nested-octet-string-30"),
+    pytest.param(_pfx_around(_nested_octet_string(25, 500_000)), "more than 10000 elements", id="nested-octet-string-25"),
+    pytest.param(_flat_sequence(500_000), "more than 10000 elements", id="flat-sequence"),
+])
+def test_a_crafted_file_under_a_mebibyte_is_refused_quickly_and_in_little_memory(data: bytes, refusal: str) -> None:
+    import time
+    import tracemalloc
+
+    assert len(data) < 1024 * 1024
+    tracemalloc.start()
+    started = time.perf_counter()
+    try:
+        with pytest.raises(InvalidCertificateFileError, match=refusal):
+            _pkcs12.decode(data, None)
+        elapsed = time.perf_counter() - started
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert elapsed < 5, f"{elapsed:.1f} s"
+    assert peak < 32 * 1024 * 1024, f"{peak / 1024 / 1024:.0f} MiB"
+
+
+def test_every_byte_is_parsed_once_however_deep_the_indefinite_lengths() -> None:
+    # Within the budget: 20 levels around 2,000 segments reads 2,000 + 20 + 1 elements in all.
+    budget = _der.ElementBudget()
+    nested = _der.read(_nested_octet_string(2, 2_000), budget)
+    after_read = budget.remaining
+    assert _der.MAX_ELEMENTS - after_read == 2_000 + 2
+    nested.children()[0].children()
+    nested.children()
+    assert budget.remaining == after_read  # kept, not read again
+
+
+def test_one_budget_spans_every_read_of_a_file() -> None:
+    budget = _der.ElementBudget(3)
+    _der.read(b"\x30\x04\x05\x00\x05\x00", budget).children()  # three elements, the budget's all
+    with pytest.raises(_der.DerError, match="more than"):
+        _der.read(b"\x05\x00", budget)
+
+
+def test_a_constructed_string_nested_deeper_than_any_encoder_writes_is_refused() -> None:
+    for depth, refused in ((1, False), (3, False), (4, True)):
+        data = b"\x24\x80" * depth + b"\x04\x01x" + b"\x00\x00" * depth
+        if refused:
+            with pytest.raises(_der.DerError, match="nested too deep"):
+                _der.octets(_der.read(data), "s")
+        else:
+            assert _der.octets(_der.read(data), "s") == b"x"
+
+
+def test_an_object_identifier_with_an_arc_too_long_is_a_der_error_not_a_value_error_of_ints() -> None:
+    uuid_arc = _der.encode_oid("2.25." + str(2**128 - 1))
+    assert _der.oid(_der.read(uuid_arc)) == "2.25." + str(2**128 - 1)
+    huge = _der.encode(_der.OBJECT_IDENTIFIER, b"\x2a" + b"\xff" * 1_900 + b"\x7f")
+    with pytest.raises(_der.DerError, match="arc too long"):
+        _der.oid(_der.read(huge))

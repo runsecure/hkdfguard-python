@@ -90,7 +90,7 @@ __all__ = [
 ]
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class AliCloudLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.ali_cloud_login`."""
 
@@ -135,7 +135,7 @@ class AliCloudLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class AppRoleLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.app_role_login`."""
 
@@ -174,7 +174,7 @@ class AppRoleLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class AwsLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.aws_login`."""
 
@@ -260,7 +260,7 @@ class AwsLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class AzureLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.azure_login`."""
 
@@ -318,7 +318,7 @@ class AzureLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class CentrifyLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.centrify_login`."""
 
@@ -359,7 +359,7 @@ class CentrifyLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class CertLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.cert_login`."""
 
@@ -389,7 +389,7 @@ class CertLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class CloudFoundryLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.cloud_foundry_login`."""
 
@@ -451,7 +451,7 @@ class CloudFoundryLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class GithubLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.github_login`."""
 
@@ -481,7 +481,7 @@ class GithubLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class GoogleCloudLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.google_cloud_login`."""
 
@@ -517,7 +517,7 @@ class GoogleCloudLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class JwtLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.jwt_login`."""
 
@@ -551,7 +551,7 @@ class JwtLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class JwtOidcCallbackFormPostRequest(VaultModel):
     """The request body of :meth:`AuthApi.jwt_oidc_callback_form_post`."""
 
@@ -593,7 +593,7 @@ class JwtOidcCallbackFormPostRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class JwtOidcRequestAuthorizationUrlRequest(VaultModel):
     """The request body of :meth:`AuthApi.jwt_oidc_request_authorization_url`."""
 
@@ -631,7 +631,7 @@ class JwtOidcRequestAuthorizationUrlRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KerberosLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.kerberos_login`."""
 
@@ -661,7 +661,7 @@ class KerberosLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KubernetesLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.kubernetes_login`."""
 
@@ -695,7 +695,7 @@ class KubernetesLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2ConfigureRequest(VaultModel):
     """The request body of :meth:`SecretsApi.kv_v2_configure`."""
 
@@ -738,7 +738,7 @@ class KvV2ConfigureRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2DeleteVersionsRequest(VaultModel):
     """The request body of :meth:`SecretsApi.kv_v2_delete_versions`."""
 
@@ -770,7 +770,7 @@ class KvV2DeleteVersionsRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2DestroyVersionsRequest(VaultModel):
     """The request body of :meth:`SecretsApi.kv_v2_destroy_versions`."""
 
@@ -800,7 +800,7 @@ class KvV2DestroyVersionsRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2ReadConfigurationResponse(VaultModel):
     """The data :meth:`SecretsApi.kv_v2_read_configuration` returns."""
 
@@ -841,7 +841,7 @@ class KvV2ReadConfigurationResponse(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2ReadMetadataResponse(VaultModel):
     """The data :meth:`SecretsApi.kv_v2_read_metadata` returns."""
 
@@ -908,7 +908,7 @@ class KvV2ReadMetadataResponse(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2ReadResponse(VaultModel):
     """The data :meth:`SecretsApi.kv_v2_read` returns."""
 
@@ -942,7 +942,7 @@ class KvV2ReadResponse(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2ReadSubkeysResponse(VaultModel):
     """The data :meth:`SecretsApi.kv_v2_read_subkeys` returns."""
 
@@ -976,7 +976,7 @@ class KvV2ReadSubkeysResponse(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2UndeleteVersionsRequest(VaultModel):
     """The request body of :meth:`SecretsApi.kv_v2_undelete_versions`."""
 
@@ -1008,7 +1008,7 @@ class KvV2UndeleteVersionsRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2WriteMetadataRequest(VaultModel):
     """The request body of :meth:`SecretsApi.kv_v2_write_metadata`."""
 
@@ -1059,7 +1059,7 @@ class KvV2WriteMetadataRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2WriteRequest(VaultModel):
     """The request body of :meth:`SecretsApi.kv_v2_write`."""
 
@@ -1101,7 +1101,7 @@ class KvV2WriteRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class KvV2WriteResponse(VaultModel):
     """The data :meth:`SecretsApi.kv_v2_write` returns."""
 
@@ -1147,7 +1147,7 @@ class KvV2WriteResponse(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class LdapLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.ldap_login`."""
 
@@ -1177,7 +1177,7 @@ class LdapLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class LeaderStatusResponse(VaultModel):
     """The data :meth:`SystemApi.leader_status` returns."""
 
@@ -1243,7 +1243,7 @@ class LeaderStatusResponse(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class OciLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.oci_login`."""
 
@@ -1273,7 +1273,7 @@ class OciLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class OktaLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.okta_login`."""
 
@@ -1317,7 +1317,7 @@ class OktaLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class RadiusLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.radius_login`."""
 
@@ -1351,7 +1351,7 @@ class RadiusLoginRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class RadiusLoginWithUsernameRequest(VaultModel):
     """The request body of :meth:`AuthApi.radius_login_with_username`."""
 
@@ -1385,7 +1385,7 @@ class RadiusLoginWithUsernameRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class ReadWrappingPropertiesRequest(VaultModel):
     """The request body of :meth:`SystemApi.read_wrapping_properties`."""
 
@@ -1415,7 +1415,7 @@ class ReadWrappingPropertiesRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class ReadWrappingPropertiesResponse(VaultModel):
     """The data :meth:`SystemApi.read_wrapping_properties` returns."""
 
@@ -1456,7 +1456,7 @@ class ReadWrappingPropertiesResponse(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class RewrapRequest(VaultModel):
     """The request body of :meth:`SystemApi.rewrap`."""
 
@@ -1486,7 +1486,7 @@ class RewrapRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class SealStatusResponse(VaultModel):
     """The data :meth:`SystemApi.seal_status` returns."""
 
@@ -1576,7 +1576,7 @@ class SealStatusResponse(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class StandardListResponse(VaultModel):
     """The data :meth:`SecretsApi.cubbyhole_list`, :meth:`SecretsApi.kv_v1_list`,
     :meth:`SecretsApi.kv_v2_list`, :meth:`SecretsApi.transit_list_keys` return.
@@ -1608,7 +1608,7 @@ class StandardListResponse(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenCreateAgainstRoleRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_create_against_role`."""
 
@@ -1696,7 +1696,7 @@ class TokenCreateAgainstRoleRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenCreateOrphanRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_create_orphan`."""
 
@@ -1784,7 +1784,7 @@ class TokenCreateOrphanRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenCreateRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_create`."""
 
@@ -1872,7 +1872,7 @@ class TokenCreateRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenLookUpAccessorRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_look_up_accessor`."""
 
@@ -1902,7 +1902,7 @@ class TokenLookUpAccessorRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenLookUpRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_look_up`."""
 
@@ -1932,7 +1932,7 @@ class TokenLookUpRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenRenewAccessorRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_renew_accessor`."""
 
@@ -1969,7 +1969,7 @@ class TokenRenewAccessorRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenRenewRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_renew`."""
 
@@ -2006,7 +2006,7 @@ class TokenRenewRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenRenewSelfRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_renew_self`."""
 
@@ -2043,7 +2043,7 @@ class TokenRenewSelfRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenRevokeAccessorRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_revoke_accessor`."""
 
@@ -2073,7 +2073,7 @@ class TokenRevokeAccessorRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenRevokeOrphanRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_revoke_orphan`."""
 
@@ -2103,7 +2103,7 @@ class TokenRevokeOrphanRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TokenRevokeRequest(VaultModel):
     """The request body of :meth:`AuthApi.token_revoke`."""
 
@@ -2133,7 +2133,7 @@ class TokenRevokeRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitConfigureCacheRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_configure_cache`."""
 
@@ -2166,7 +2166,7 @@ class TransitConfigureCacheRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitConfigureKeyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_configure_key`."""
 
@@ -2224,7 +2224,7 @@ class TransitConfigureKeyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitConfigureKeysRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_configure_keys`."""
 
@@ -2254,7 +2254,7 @@ class TransitConfigureKeysRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitCreateKeyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_create_key`."""
 
@@ -2346,7 +2346,7 @@ class TransitCreateKeyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitDecryptRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_decrypt`."""
 
@@ -2410,7 +2410,7 @@ class TransitDecryptRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitEncryptRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_encrypt`."""
 
@@ -2501,7 +2501,7 @@ class TransitEncryptRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitGenerateCsrForKeyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_generate_csr_for_key`."""
 
@@ -2537,7 +2537,7 @@ class TransitGenerateCsrForKeyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitGenerateDataKeyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_generate_data_key`."""
 
@@ -2584,7 +2584,7 @@ class TransitGenerateDataKeyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitGenerateHmacRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_generate_hmac`."""
 
@@ -2635,7 +2635,7 @@ class TransitGenerateHmacRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitGenerateHmacWithAlgorithmRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_generate_hmac_with_algorithm`."""
 
@@ -2686,7 +2686,7 @@ class TransitGenerateHmacWithAlgorithmRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitGenerateRandomRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_generate_random`."""
 
@@ -2726,7 +2726,7 @@ class TransitGenerateRandomRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitGenerateRandomWithBytesRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_generate_random_with_bytes`."""
 
@@ -2766,7 +2766,7 @@ class TransitGenerateRandomWithBytesRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitGenerateRandomWithSourceAndBytesRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_generate_random_with_source_and_bytes`."""
 
@@ -2806,7 +2806,7 @@ class TransitGenerateRandomWithSourceAndBytesRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitGenerateRandomWithSourceRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_generate_random_with_source`."""
 
@@ -2846,7 +2846,7 @@ class TransitGenerateRandomWithSourceRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitHashRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_hash`."""
 
@@ -2891,7 +2891,7 @@ class TransitHashRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitHashWithAlgorithmRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_hash_with_algorithm`."""
 
@@ -2936,7 +2936,7 @@ class TransitHashWithAlgorithmRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitImportKeyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_import_key`."""
 
@@ -3024,7 +3024,7 @@ class TransitImportKeyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitImportKeyVersionRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_import_key_version`."""
 
@@ -3074,7 +3074,7 @@ class TransitImportKeyVersionRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitRestoreAndRenameKeyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_restore_and_rename_key`."""
 
@@ -3111,7 +3111,7 @@ class TransitRestoreAndRenameKeyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitRestoreKeyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_restore_key`."""
 
@@ -3148,7 +3148,7 @@ class TransitRestoreKeyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitRewrapRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_rewrap`."""
 
@@ -3199,7 +3199,7 @@ class TransitRewrapRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitRotateKeyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_rotate_key`."""
 
@@ -3233,7 +3233,7 @@ class TransitRotateKeyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitSetCertificateForKeyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_set_certificate_for_key`."""
 
@@ -3273,7 +3273,7 @@ class TransitSetCertificateForKeyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitSignRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_sign`."""
 
@@ -3375,7 +3375,7 @@ class TransitSignRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitSignWithAlgorithmRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_sign_with_algorithm`."""
 
@@ -3477,7 +3477,7 @@ class TransitSignWithAlgorithmRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitTrimKeyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_trim_key`."""
 
@@ -3511,7 +3511,7 @@ class TransitTrimKeyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitVerifyRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_verify`."""
 
@@ -3613,7 +3613,7 @@ class TransitVerifyRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class TransitVerifyWithAlgorithmRequest(VaultModel):
     """The request body of :meth:`SecretsApi.transit_verify_with_algorithm`."""
 
@@ -3715,7 +3715,7 @@ class TransitVerifyWithAlgorithmRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class UnwrapRequest(VaultModel):
     """The request body of :meth:`SystemApi.unwrap`."""
 
@@ -3745,7 +3745,7 @@ class UnwrapRequest(VaultModel):
         )
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class UserpassLoginRequest(VaultModel):
     """The request body of :meth:`AuthApi.userpass_login`."""
 

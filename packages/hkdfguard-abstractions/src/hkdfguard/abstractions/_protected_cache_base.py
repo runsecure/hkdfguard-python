@@ -6,6 +6,7 @@ import threading
 from collections.abc import Buffer, Iterator
 from contextlib import contextmanager
 
+from hkdfguard.abstractions._aead_value import AeadValue
 from hkdfguard.abstractions._buffers import ArrayUtility, Utf8, WritableBuffer
 from hkdfguard.abstractions._interfaces import KeyRing, KeyTrackingValue, ProtectedReadOnlyCache
 from hkdfguard.abstractions._rules import ascii_upper
@@ -24,6 +25,15 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
     **Keys come from the ring, so the cache follows rotation.** Every value is encrypted under the
     ring's current key when stored, and its entry records that version; decrypt uses exactly that
     version. The cache never owns or closes keys.
+
+    **An entry under a retired key.** Once the ring retires a version (a superseded ephemeral key
+    whose retention has run out), an entry encrypted under it can never be decrypted again. A lookup
+    that finds one calls :meth:`_try_evict_retired`. A cache that can get the value again - one that
+    fetches or derives it in :meth:`_try_populate` - overrides that to drop the entry, and the lookup
+    carries on as for a name not stored. By default the entry is kept and the lookup raises
+    :class:`KeyNotFoundError`. A cache with nowhere to get a value again can instead re-encrypt what
+    it holds when the ring rotates (:meth:`_re_encrypt_under_current_key`, from
+    :meth:`KeyRing.add_rotation_callback`), before the old key retires.
 
     **Every entry is bound to its name.** Each value is encrypted with AAD derived from its name
     (see :meth:`aad_for`) and decrypted with the AAD of the name it is looked up by, so a ciphertext
@@ -102,16 +112,93 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
         with self._lock:
             return self._data.pop(self._canonical_name(name), None) is not None
 
+    def _remove_entry_if(self, name: str, entry: KeyTrackingValue) -> bool:
+        """Removes ``name``'s entry only if it is still ``entry`` (the same object), so a replacement
+        stored meanwhile is kept; ``True`` if it was removed."""
+        key = self._canonical_name(name)
+        with self._lock:
+            if self._data.get(key) is not entry:
+                return False
+            del self._data[key]
+            return True
+
+    def _entries(self) -> list[tuple[str, KeyTrackingValue]]:
+        """A snapshot of every entry, by canonical name."""
+        with self._lock:
+            return list(self._data.items())
+
+    def _is_key_version_registered(self, version: int) -> bool:
+        """Whether the ring still holds ``version``."""
+        return self._key_ring.find(version) is not None
+
+    def _try_evict_retired(self, name: str, entry: KeyTrackingValue) -> bool:
+        """Called when a lookup finds ``name``'s entry encrypted under a key version the ring no
+        longer holds, so it can never be decrypted again. Override to remove that entry and return
+        ``True``: the lookup then carries on as for a name not stored, through
+        :meth:`_try_populate` or :meth:`_try_populate_async`. Remove it only if it is still that
+        entry (:meth:`_remove_entry_if`), so a replacement stored meanwhile is kept. The default
+        keeps it and returns ``False``, and the lookup raises :class:`KeyNotFoundError`: right for a
+        cache that has nowhere to get the value again."""
+        return False
+
+    def _re_encrypt_under_current_key(self) -> list[Exception]:
+        """Re-encrypts, under the ring's current key, every entry whose version is older than the
+        current one but still registered, so it outlives that version's retirement. Call it when the
+        ring rotates (see :meth:`KeyRing.add_rotation_callback`). Each entry is replaced only if it is
+        still the one read, so a value stored meanwhile is kept. An entry that fails is left as it was
+        and its exception returned; the rest are still re-encrypted. Each plaintext is held in a
+        ``bytearray`` zeroed afterwards, as in decrypt.
+
+        :returns: the failures, one per entry; empty when every entry was re-encrypted
+        """
+        try:
+            current = self._key_ring.current_version
+        except RuntimeError:
+            return []
+
+        failures: list[Exception] = []
+        for key, entry in self._entries():
+            if entry.key_version == current or not self._is_key_version_registered(entry.key_version):
+                continue
+            try:
+                replacement = self._re_encrypt(key, entry)
+            except Exception as failure:
+                failures.append(failure)
+                continue
+            with self._lock:
+                if self._data.get(key) is entry:
+                    self._data[key] = replacement
+        return failures
+
+    def _re_encrypt(self, name: str, entry: KeyTrackingValue) -> KeyTrackingValue:
+        plaintext = bytearray(AeadValue.get_max_plaintext_length(len(entry.value)))
+        try:
+            written = self._decrypt_entry(name, entry, plaintext)
+            return self._encrypt(name, memoryview(plaintext)[:written])
+        finally:
+            ArrayUtility.zero_memory(plaintext)
+
+    def _live(self, name: str, entry: KeyTrackingValue) -> KeyTrackingValue | None:
+        """``entry``, or the live replacement a concurrent lookup stored for it; ``None`` when it was
+        under a retired key and the cache dropped it, so the lookup goes on as a miss. An entry kept
+        under a retired version fails in :meth:`_decrypt_entry` with KeyNotFoundError."""
+        if self._is_key_version_registered(entry.key_version) or not self._try_evict_retired(name, entry):
+            return entry
+        replacement = self._get_entry(name)
+        if replacement is not None and self._is_key_version_registered(replacement.key_version):
+            return replacement
+        return None
+
     def _find_entry(self, name: str) -> KeyTrackingValue | None:
         entry = self._get_entry(name)
-        if entry is not None:
+        if entry is not None and (entry := self._live(name, entry)) is not None:
             return entry
         return self._get_entry(name) if self._try_populate(name) else None
 
     async def _find_entry_async(self, name: str) -> KeyTrackingValue | None:
         # _find_entry through _try_populate_async; cancelling the lookup cancels the population.
         entry = self._get_entry(name)
-        if entry is not None:
+        if entry is not None and (entry := self._live(name, entry)) is not None:
             return entry
         return self._get_entry(name) if await self._try_populate_async(name) else None
 
@@ -123,7 +210,7 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
 
     def find_max_decrypted_length(self, name: str) -> int | None:
         entry = self._find_entry(name)
-        return None if entry is None else len(entry.value)
+        return None if entry is None else AeadValue.get_max_plaintext_length(len(entry.value))
 
     async def decrypt_async(self, name: str, result: WritableBuffer) -> int:
         """:raises KeyNotFoundError: the entry's key version is no longer in the ring"""
@@ -135,7 +222,7 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
 
     async def find_max_decrypted_length_async(self, name: str) -> int | None:
         entry = await self._find_entry_async(name)
-        return None if entry is None else len(entry.value)
+        return None if entry is None else AeadValue.get_max_plaintext_length(len(entry.value))
 
     @contextmanager
     def _decrypt_span(self, name: str) -> Iterator[None]:

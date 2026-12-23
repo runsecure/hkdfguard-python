@@ -7,11 +7,10 @@ import gzip
 import io
 import json
 import logging
-import os
 import re
 import threading
 import time
-from collections.abc import Buffer, Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,11 +26,11 @@ from azure.core.pipeline.transport import RequestsTransport
 from azure.core.rest import HttpRequest, HttpResponse
 from azure.identity import DefaultAzureCredential
 from azure.keyvault.secrets import KeyVaultSecret, SecretClient
-from hkdfguard.abstractions import KeyRing, KeyWrapper, ProtectedReadOnlyCache, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, CryptographicError, KeyRing, ProtectedReadOnlyCache
 from hkdfguard.cache import InvalidSecretDataError, ProtectedCache, ProtectedCacheCollection, RemoteSecretCache, SecretNameMatching, SecretValueSink
 from hkdfguard.cache.azurekeyvault import AzureKeyVaultSecretCache
 from hkdfguard.cache.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, MetricNames, SpanNames
@@ -59,26 +58,8 @@ KEY_VALUE_SECRET = """{
 # --- Test doubles ---------------------------------------------------------------------------------
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 def new_key() -> DataEncryptionKey:
-    return DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60))
+    return DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM))
 
 
 @pytest.fixture
@@ -139,6 +120,8 @@ class SecretsHttpStub(BaseAdapter):
         self.failures_left: int | None = None
         # When set, an authorized Get Secret is answered with this body as it is.
         self.raw_body: str | None = None
+        # The status raw_body is answered with.
+        self.raw_status = 200
         # Runs inside every authorized Get Secret before it answers, e.g. to hold it open.
         self.on_get: Callable[[str], None] | None = None
         # Hands every body over already read, whatever the request asks.
@@ -180,6 +163,8 @@ class SecretsHttpStub(BaseAdapter):
             return self.error(request, self.fail_with, "Forbidden" if self.fail_with == 403 else "InternalServerError", stream)
 
         if self.raw_body is not None:
+            if self.raw_status != 200:
+                return self.respond(request, self.raw_status, self.raw_body.encode(), stream)
             return self.ok(request, self.raw_body, stream)
 
         value = self.secrets.get(name.lower())
@@ -548,12 +533,63 @@ def test_a_retried_attempt_is_captured_once_it_succeeds(vault: SecretsHttpStub, 
     assert '"value": ""' in body
 
 
+@pytest.mark.parametrize(("status", "body", "kept"), [
+    # A hostile endpoint's success that isn't 200, carrying the secret.
+    (203, '{"value":"s3cret-leak","id":"x"}', '"value":""'),
+    (500, '{"value":"s3cret-leak","error":{"code":"Boom","message":"broken"}}', "broken"),
+    # Not a JSON object, so it can't be redacted: dropped whole.
+    (500, "s3cret-leak in plain text", ""),
+    (502, '{"value":"s3cret-leak","value":"again"}', ""),
+])
+def test_a_refusal_carrying_a_value_never_puts_it_in_the_error(vault: SecretsHttpStub, ring: DefaultKeyRing, caplog: pytest.LogCaptureFixture,
+                                                              status: int, body: str, kept: str) -> None:
+    # azure-core's HttpResponseError quotes the body, and the cache logs the error.
+    cache = create(vault, ring)
+    vault.raw_body = body
+    vault.raw_status = status
+    with caplog.at_level(logging.DEBUG), pytest.raises(HttpResponseError) as raised:
+        cache.decrypt("item", bytearray(16))
+    assert "s3cret-leak" not in str(raised.value)
+    assert kept in str(raised.value)
+    assert not any("s3cret-leak" in record.getMessage() for record in caplog.records)
+
+
+def test_key_vaults_own_error_is_left_for_the_client(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
+    cache = create(vault, ring)
+    vault.fail_with = 403
+    with pytest.raises(HttpResponseError, match="Forbidden from the stub vault"):
+        cache.decrypt("item", bytearray(16))
+
+
 def test_a_response_that_is_not_json_is_refused(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
     cache = create(vault, ring)
     vault.raw_body = "not json"
 
     with pytest.raises(InvalidSecretDataError):
         cache.decrypt("item", bytearray(16))
+
+
+@pytest.mark.parametrize("secret_id", [f"{VAULT}/secrets/other/0123456789abcdef0123456789abcdef", f"{VAULT}/keys/item/0123456789abcdef",
+                                       f"{VAULT}/certificates/item", None])
+def test_a_response_for_another_secret_is_refused_and_nothing_is_cached(vault: SecretsHttpStub, ring: DefaultKeyRing, secret_id: str | None) -> None:
+    cache = create(vault, ring)
+    body: dict[str, Any] = {"value": "s3cret", "attributes": {"enabled": True}}
+    if secret_id is not None:
+        body["id"] = secret_id
+    vault.raw_body = json.dumps(body)
+    with pytest.raises(CryptographicError, match="answered a request for secret 'item'"):
+        cache.decrypt("item", bytearray(64))
+
+    vault.raw_body = None
+    vault.set("item", "right")
+    assert decrypt_string(cache, "item") == "right"
+
+
+def test_a_response_naming_the_secret_in_another_case_is_accepted(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
+    # Key Vault's names ignore case.
+    cache = create(vault, ring)
+    vault.raw_body = json.dumps({"value": "s3cret", "id": f"{VAULT}/secrets/ITEM/0123456789abcdef0123456789abcdef"})
+    assert decrypt_string(cache, "item") == "s3cret"
 
 
 def test_a_credential_failure_propagates(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
@@ -716,7 +752,8 @@ def test_with_azure_sdk_logging_enabled_no_response_is_logged_with_the_secret(va
 
 
 @pytest.mark.parametrize("option", ["policies", "generated_client", "authentication_policy", "custom_hook_policy", "raw_response_hook",
-                                    "logging_policy", "http_logging_policy", "vault_url", "credential"])
+                                    "logging_policy", "http_logging_policy", "vault_url", "credential", "verify_challenge_resource",
+                                    "connection_verify"])
 def test_client_options_that_would_reach_a_body_before_the_capture_or_bypass_it_are_refused(vault: SecretsHttpStub, ring: DefaultKeyRing,
                                                                                            option: str) -> None:
     with pytest.raises(ValueError, match=f"must not set {option}"):
@@ -736,6 +773,21 @@ def test_a_per_retry_policy_of_the_applications_sees_only_the_redacted_body(vaul
     assert decrypt_string(cache, "item") == "s3cret"
     [body] = seen
     assert "s3cret" not in body and '"value": ""' in body
+
+
+@pytest.mark.parametrize("url", ["http://kv1.vault.azure.net/", "https://kv1.vault.azure.net/secrets", "https://kv1.vault.azure.net/?x=1",
+                                 "https://kv1.vault.azure.net/#f", "https://user:pw@kv1.vault.azure.net/", "https:///", "https://h:99999/",
+                                 "kv1.vault.azure.net", "https://kv1.vault.azure.net/?"])
+def test_a_vault_url_that_isnt_a_vaults_address_alone_is_refused_without_quoting_it(ring: DefaultKeyRing, url: str) -> None:
+    # SecretClient would send the bearer token wherever the URL points.
+    with pytest.raises(ValueError, match="https address alone") as raised:
+        AzureKeyVaultSecretCache(url, Credential(), ring)
+    assert url not in str(raised.value)
+
+
+@pytest.mark.parametrize("url", ["https://kv1.vault.azure.net", "https://kv1.vault.azure.net/", "https://KV1.vault.azure.net:443/"])
+def test_a_vaults_address_is_accepted(ring: DefaultKeyRing, url: str) -> None:
+    AzureKeyVaultSecretCache(url, Credential(), ring).close()
 
 
 def test_the_public_constructor_makes_no_call_until_a_secret_is_requested(ring: DefaultKeyRing) -> None:

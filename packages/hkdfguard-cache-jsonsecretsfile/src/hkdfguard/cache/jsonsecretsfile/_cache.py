@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from typing import Final
 
 from hkdfguard.abstractions import (
+    AeadValue,
     ArrayUtility,
     EncryptedFormatProvider,
     JsonReader,
@@ -53,7 +54,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
     the way. Add the account that deploys secrets, never the one the application runs as.
 
     **Every value is bound to its name.** A member's value must be encrypted with the purpose
-    ``ProtectedConfigurationPurpose.for_key(name)`` - as ``AesGcmPipelineDataProtector.encrypt(value,
+    ``ProtectedConfigurationPurpose.for_key(name)`` - as ``PipelineDataProtector.encrypt(value,
     name)`` writes it - and a value moved under any other name fails authentication. The file is
     delivered as one, so it is loaded as one: a value that fails authentication
     (:class:`AuthenticationTagMismatchError <hkdfguard.abstractions.AuthenticationTagMismatchError>`),
@@ -115,6 +116,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
             ``max_file_length`` isn't an ``int``
         :raises ValueError: ``file_path`` is empty or holds a NUL, or ``max_file_length`` isn't positive
         :raises FileNotFoundError: ``file_path`` doesn't name an existing file
+        :raises PermissionError: on Windows, ``file_path`` isn't on a local fixed drive
         """
         path = TrustedFile.require_path(file_path, "secrets file")
         TrustedFile.require_trust(trust)
@@ -128,6 +130,8 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
             raise ValueError(f"max_file_length must be positive; it is {max_file_length}.")
 
         self._file_path: Final = os.path.abspath(path)
+        # On Windows, a UNC or network path is refused before it's looked up, so no server it names is contacted.
+        TrustedFile.require_local_path(self._file_path)
         if not os.path.isfile(self._file_path):
             raise FileNotFoundError(f"The secrets file '{self._file_path}' doesn't exist.")
 
@@ -165,7 +169,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
         Any failure to load the file raises as :meth:`decrypt` lists.
         """
         value = self._get_value(name)
-        return None if value is None else len(value.value)
+        return None if value is None else AeadValue.get_max_plaintext_length(len(value.value))
 
     async def decrypt_async(self, name: str, result: WritableBuffer) -> int:
         """:meth:`decrypt`, loading the file in a worker thread if it isn't loaded yet.
@@ -182,7 +186,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
         :raises TypeError: ``name`` is ``None``
         """
         value = await self._get_value_async(name)
-        return None if value is None else len(value.value)
+        return None if value is None else AeadValue.get_max_plaintext_length(len(value.value))
 
     @contextmanager
     def _decrypt_span(self, name: str) -> Iterator[None]:
@@ -313,7 +317,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
         # under their names - and key versions the ring holds - are ever kept. AEAD ciphertext is never
         # shorter than its plaintext, so the buffer is always large enough; the AAD ignores ASCII case,
         # so the name in lower case binds as it was spelled.
-        plaintext = bytearray(len(value.value))
+        plaintext = bytearray(AeadValue.get_max_plaintext_length(len(value.value)))
         try:
             self._decrypt_value(key, value, plaintext)
         finally:

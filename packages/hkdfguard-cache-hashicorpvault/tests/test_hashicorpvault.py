@@ -5,12 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import socket
 import ssl
 import threading
 import time
-from collections.abc import Buffer, Callable, Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -19,10 +18,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
-from hkdfguard.abstractions import DataProtector, KeyWrapper, ObjectClosedError, ProtectedReadOnlyCache, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, DataProtector, ObjectClosedError, ProtectedReadOnlyCache
 from hkdfguard.cache import InvalidSecretDataError, ProtectedCache, ProtectedCacheCollection
 from hkdfguard.cache.hashicorpvault import HashiCorpVaultSecretCache, HashiCorpVaultSecretCacheOptions, VaultKvVersion
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, MetricNames, SpanNames
@@ -266,26 +265,8 @@ class FakeTokenProvider(VaultTokenProvider):
 # --- Rings and caches -------------------------------------------------------------------------
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 def new_key() -> DataEncryptionKey:
-    return DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60))
+    return DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM))
 
 
 @pytest.fixture
@@ -937,9 +918,25 @@ def test_a_response_that_cant_be_trusted_is_refused_and_not_retried(vault: FakeV
     assert len(vault.reads) == 1
 
 
+def test_a_cache_that_doesnt_verify_vaults_certificate_says_so(vault: FakeVault, create: Create, caplog: pytest.LogCaptureFixture) -> None:
+    logger = logging.getLogger("test.cache.unverified")
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        create(address=f"https://127.0.0.1:{vault.port}/", tls=VaultTlsOptions(insecure_skip_verify=True), logger=logger)
+        any_name = ssl.create_default_context()
+        any_name.check_hostname = False
+        create(address=f"https://127.0.0.1:{vault.port}/", ssl_context=any_name, logger=logger)
+        create(address=f"https://127.0.0.1:{vault.port}/", logger=logger)
+    warnings = [record for record in caplog.records if "isn't verified" in record.getMessage()]
+    assert len(warnings) == 2
+    assert all(record.name == logger.name and getattr(record, "event_id", None) == 3 for record in warnings)
+
+
 @pytest.mark.parametrize(("status", "body", "expected"), [
     (404, '{"errors":["no handler for route \\"nope/data/item\\". route entry not found."]}', "no handler for route"),
     (404, "<html>Not Found</html>", "Vault refused to read 'item': 404 Not Found"),
+    # A gateway's JSON 404 for a broken route: not Vault saying the secret isn't there.
+    (404, "{}", "Vault refused to read 'item': 404 Not Found"),
+    (404, '{"message":"no Route matched with those values"}', "Vault refused to read 'item': 404 Not Found"),
     (503, '{"errors":["Vault is sealed"]}', "Vault is sealed"),
     (500, '["internal"]', "Vault refused to read 'item': 500 Internal Server Error"),
     (500, '{"errors":"internal"}', "Vault refused to read 'item': 500 Internal Server Error"),

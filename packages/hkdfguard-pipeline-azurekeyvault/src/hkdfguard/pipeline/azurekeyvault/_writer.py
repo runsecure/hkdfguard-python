@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from typing import Any, ClassVar, Final
+from urllib.parse import urlsplit
 
 from azure.core.credentials import TokenCredential
 from azure.core.exceptions import HttpResponseError
 from azure.keyvault.secrets import SecretClient
-from hkdfguard.abstractions import PipelineDataProtector
+from hkdfguard.abstractions import CryptographicError, PipelineDataProtector
 from hkdfguard.cache import ResponseBody, SecretJsonBody
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
@@ -29,7 +30,29 @@ _REFUSED_OPTIONS: Final = {
     "raw_response_hook": "it runs closer to the network than the capture policy, and would see every secret's value",
     "logging_policy": "it runs closer to the network than the capture policy, and could log every secret's value",
     "http_logging_policy": "it runs closer to the network than the capture policy, and could log every secret's value",
+    "verify_challenge_resource": "turned off, a vault_url that isn't Key Vault's could be handed the bearer token",
+    "connection_verify": "turned off or replaced, Key Vault's certificate wouldn't be verified as the system's trust store does",
 }
+
+
+def check_vault_url(vault_url: str) -> None:
+    """Refuses a ``vault_url`` that isn't a vault's address alone - ``https://<vault>.vault.azure.net/``,
+    a port allowed - since SecretClient sends its bearer token wherever the URL points, path and all.
+    The URL isn't quoted: it may hold credentials.
+
+    :raises ValueError: it isn't https, has no host, or holds credentials, a path, a query or a fragment
+    """
+    if not isinstance(vault_url, str):
+        raise TypeError("vault_url must be a str.")
+    try:
+        parts = urlsplit(vault_url.strip())
+        parts.port  # noqa: B018 - raises ValueError for one that isn't a port
+    except ValueError:
+        parts = None
+    if (parts is None or parts.scheme.lower() != "https" or not parts.hostname or parts.username is not None or parts.password is not None
+            or parts.path not in {"", "/"} or parts.query or parts.fragment or "?" in vault_url or "#" in vault_url):
+        raise ValueError("vault_url must be the vault's https address alone, such as https://my-vault.vault.azure.net/: "
+                         "no credentials, path, query or fragment.")
 
 _ASCII_LETTERS_DIGITS_HYPHEN: Final = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
 
@@ -43,12 +66,15 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
     ``SecretClient``. Naming, encrypting, keeping and writing are
     :class:`~hkdfguard.pipeline.SecretPipelineWriter`'s::
 
-        with AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector:
+        with PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector:
             with AzureKeyVaultSecretPipelineWriter(vault_url, DefaultAzureCredential(), protector,
                                                    ["Db-Login#username", "Db-Login#password", "Api-Key"]) as writer:
                 writer.pull_secrets()
                 writer.write_protected_secret_files(r"C:\\HkdfGuardSecrets\\myapp")
-            # Then hand protector.get_key_as_base64() to the wrap tool, and register the key at version 3.
+            # Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+            # for signed delivery - with protector.write_dek(stdin), and deploy the host's key_files
+            # entry with it: version 3, the key file's path, and algorithm protector.algorithm.
+            # The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
 
     A secret name is a Key Vault secret name - 1-127 ASCII letters, digits and hyphens - optionally
     with a key after ``#``: ``"Api-Key"`` reads the secret's whole value, and ``"Db-Login#password"``
@@ -81,7 +107,7 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
     """The longest name Key Vault accepts for a secret."""
 
     def __init__(self, vault_url: str, credential: TokenCredential, protector: PipelineDataProtector, secret_names: Sequence[str], *,
-                 client_options: Mapping[str, Any] | None = None) -> None:
+                 client_options: Mapping[str, Any] | None = None, allow_partial: bool = False) -> None:
         """A writer over the vault at ``vault_url``. No call is made until the secrets are pulled.
 
         :param vault_url: the vault to read secrets from: ``https://{vault}.vault.azure.net/``
@@ -96,13 +122,16 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
             only redacted bodies. Options that would put a policy of the application's closer to the
             network than the capture policy, or replace the pipeline, are refused: ``policies``,
             ``generated_client``, ``authentication_policy``, ``custom_hook_policy``,
-            ``raw_response_hook``, ``logging_policy`` and ``http_logging_policy``.
+            ``raw_response_hook``, ``logging_policy``, ``http_logging_policy``,
+            ``verify_challenge_resource`` and ``connection_verify``.
+        :param allow_partial: whether the secrets a pull found may be written when it found no value
+            for some of them; by default every write refuses an incomplete set
         :raises TypeError: ``vault_url``, ``credential``, ``protector`` or ``secret_names`` is
             ``None``, or ``client_options`` isn't a mapping
         :raises ValueError: ``secret_names`` is empty, or holds ``None``, a name Key Vault can't hold
             (with a key), one whose file name isn't one FilePerSecretCache can read, or two with the
-            same file name, in any case; or ``vault_url`` is empty, or ``client_options`` names an
-            option the writer refuses
+            same file name, in any case; or ``vault_url`` isn't a vault's https address alone, or
+            ``client_options`` names an option the writer refuses
         """
         if vault_url is None:
             raise TypeError("vault_url must not be None.")
@@ -110,8 +139,9 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
             raise TypeError("credential must not be None.")
         if client_options is not None and not isinstance(client_options, Mapping):
             raise TypeError("client_options must be a mapping of keyword arguments.")
-        super().__init__(protector, secret_names, self.is_valid_secret_name)
+        super().__init__(protector, secret_names, self.is_valid_secret_name, allow_partial=allow_partial)
 
+        check_vault_url(vault_url)
         options = dict(client_options or {})
         for name, reason in _REFUSED_OPTIONS.items():
             if name in options:
@@ -147,7 +177,7 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         capture = Capture(take)
         options: dict[str, Any] = {CAPTURE_OPTION: capture}
         try:
-            self._client.get_secret(name, **options)
+            secret = self._client.get_secret(name, **options)
         except HttpResponseError as error:
             if error.status_code == 404:
                 # Missing: nothing handed over.
@@ -156,4 +186,24 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
 
         if not capture.captured:
             raise RuntimeError("Key Vault's response didn't pass through the writer's capture policy.")
+        # Key Vault's names ignore case, so the answer may differ from the request in case only. The
+        # values are encrypted already; dropping them keeps them from being written under name.
+        answered = _secret_name_of(getattr(secret, "id", None))
+        if answered is None or answered.lower() != name.lower():
+            raise CryptographicError(f"Key Vault answered a request for secret {name!r} with {str(answered or getattr(secret, 'id', None))[:256]!r}.")
         values.update(read)
+
+
+def _secret_name_of(secret_id: object) -> str | None:
+    # The secret's name in a Get Secret id (https://<vault>/secrets/<name>[/<version>]); None if there
+    # is no id or it isn't a secret's - a key's or a certificate's id names something else.
+    if not isinstance(secret_id, str):
+        return None
+    try:
+        parts = urlsplit(secret_id)
+    except ValueError:
+        return None
+    segments = parts.path.split("/")
+    if parts.scheme.lower() != "https" or len(segments) < 3 or segments[1].lower() != "secrets" or not segments[2]:
+        return None
+    return segments[2]

@@ -24,6 +24,7 @@ from hkdfguard.integration.hashicorpvault import (
     VaultTokenProvider,
 )
 from hkdfguard.integration.hashicorpvault._client import USER_AGENT, _user_agent
+from hkdfguard.integration.hashicorpvault._errors import MAX_ERROR_BODY_LENGTH
 from vault_client_test_support import TOKEN, Answer, FakeVault, MakeClient, Received, decrypt
 
 
@@ -332,9 +333,34 @@ def test_a_refusal_is_a_response_error_listing_vaults_errors(vault: FakeVault, m
         (403, ["permission denied"], None), (400, ["bad"], None), (404, [], b"not json"), (400, [], None)]
     assert str(errors[0]) == "403 Forbidden: permission denied"
     assert errors[0].request_method == "GET"
-    assert errors[0].request_url.startswith(vault.address)
+    # Without its query, which can hold secrets.
+    assert errors[0].request_url == f"{vault.address}/v1/secret/x"
     assert VaultClient.is_error_status(errors[0], 403)
     assert not errors[0].is_transient
+
+
+def test_a_body_that_isnt_vaults_error_list_is_kept_out_of_the_message(vault: FakeVault, make_client: MakeClient) -> None:
+    # A proxy's page, say, which may echo the request it refused.
+    page = "<html>GET /v1/secret/x?token=s3cret refused</html>"
+    vault.then(502, page)
+    vault.then(502, "x" * (MAX_ERROR_BODY_LENGTH + 10))
+    client = make_client(retry=VaultRetryOptions(retry_max=0))
+    with pytest.raises(VaultResponseError) as raised:
+        client.read("secret/x")
+    assert str(raised.value) == f"502 Bad Gateway: the response isn't Vault's error list ({len(page)} bytes, in raw_response_bytes)"
+    assert raised.value.raw_response_bytes == page.encode()
+    with pytest.raises(VaultResponseError) as raised:
+        client.read("secret/x")
+    assert str(raised.value) == (f"502 Bad Gateway: the response isn't Vault's error list ({MAX_ERROR_BODY_LENGTH + 10} bytes, the first "
+                                 f"{MAX_ERROR_BODY_LENGTH} in raw_response_bytes)")
+
+
+def test_a_redirect_error_holds_no_user_info_query_or_fragment(vault: FakeVault, make_client: MakeClient) -> None:
+    vault.then(307, Location="https://admin:s3cret@elsewhere.example/v1/a?token=s3cret#s3cret")
+    with pytest.raises(VaultRedirectError) as raised:
+        make_client().read("a", VaultRequestOptions(query_parameters=[("q", "s3cret")]))
+    assert raised.value.redirect_location == "https://elsewhere.example/v1/a"
+    assert raised.value.request_url == f"{vault.address}/v1/a"
 
 
 def test_is_error_status_follows_causes_and_is_false_for_other_errors(vault: FakeVault) -> None:

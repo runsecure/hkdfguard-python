@@ -36,7 +36,7 @@ def valid(platform: str, options: CertificateOptions) -> list[str]:
 @pytest.mark.parametrize(("platform", "options"), [
     ("windows", CertificateOptions(windows=store())),
     ("macos", CertificateOptions(mac_os=store())),
-    ("linux", CertificateOptions(linux=LinuxOpenSslProviderOptions(key_uri="pkcs11:token=t;object=k", certificate_file=CERTIFICATE))),
+    ("linux", CertificateOptions(linux=LinuxOpenSslProviderOptions("pkcs11", "pkcs11:token=t;object=k", CERTIFICATE))),
     ("linux", CertificateOptions(linux=LinuxOpenSslProviderOptions(key_uri=KEY, certificate_file=CERTIFICATE))),
     ("windows", CertificateOptions(file=CertificateFileOptions(path=ABSOLUTE, password_secret_name="pw"))),
     ("freebsd", CertificateOptions(file=CertificateFileOptions(path=ABSOLUTE, password_secret_name="pw"))),
@@ -96,16 +96,32 @@ def test_macos_reads_only_the_my_store() -> None:
     assert valid("windows", CertificateOptions(windows=store(store_name=StoreName.ROOT))) == []
 
 
-@pytest.mark.parametrize("provider", ["tpm2", "pkcs11", "my-provider_2"])
-def test_a_linux_provider_may_hold_hyphens_and_underscores(provider: str) -> None:
-    options = CertificateOptions(linux=LinuxOpenSslProviderOptions(provider=provider, key_uri=KEY, certificate_file=CERTIFICATE))
+@pytest.mark.parametrize(("provider", "key"), [("tpm2", KEY), ("tpm2", "file:" + KEY), ("pkcs11", "pkcs11:token=t;object=k"),
+                                               ("pkcs11", "PKCS11:token=t;object=k")])
+def test_a_linux_provider_is_tpm2_with_a_key_file_or_pkcs11_with_a_uri(provider: str, key: str) -> None:
+    options = CertificateOptions(linux=LinuxOpenSslProviderOptions(provider=provider, key_uri=key, certificate_file=CERTIFICATE))
     assert valid("linux", options) == []
 
 
-@pytest.mark.parametrize("provider", ["", "tpm 2", "tpm2;rm", "prövider"])
-def test_a_linux_provider_must_be_a_providers_name(provider: str) -> None:
+@pytest.mark.parametrize("provider", ["", "default", "base", "legacy", "fips", "TPM2", "my-provider_2", "tpm 2", "tpm2;rm", "prövider",
+                                      "x\n'{}<>"])
+def test_a_linux_provider_must_be_tpm2_or_pkcs11_and_is_never_repeated(provider: str) -> None:
+    # Any other name would have ssl load whatever provider the system's OpenSSL finds by it - the
+    # default provider would decode a plain key file - and configuration text isn't echoed.
     options = CertificateOptions(linux=LinuxOpenSslProviderOptions(provider=provider, key_uri=KEY, certificate_file=CERTIFICATE))
-    assert valid("linux", options) == [f"Linux.Provider must be an OpenSSL provider's name - \"tpm2\" or \"pkcs11\" - not '{provider}'."]
+    assert valid("linux", options) == ['Linux.Provider must be "tpm2" or "pkcs11".']
+
+
+def test_each_provider_takes_only_its_own_kind_of_key() -> None:
+    uri_for_tpm2 = LinuxOpenSslProviderOptions("tpm2", "pkcs11:token=t;object=k", CERTIFICATE)
+    assert valid("linux", CertificateOptions(linux=uri_for_tpm2)) == [
+        'Linux.KeyUri is a "pkcs11:" URI, which the tpm2 provider doesn\'t open: set Linux.Provider to "pkcs11".']
+    file_for_pkcs11 = LinuxOpenSslProviderOptions("pkcs11", KEY, CERTIFICATE)
+    assert valid("linux", CertificateOptions(linux=file_for_pkcs11)) == [
+        'Linux.KeyUri must be a "pkcs11:" URI for the pkcs11 provider: a key file is opened by the tpm2 provider.']
+    # With an unknown provider only the provider is wrong.
+    assert valid("linux", CertificateOptions(linux=LinuxOpenSslProviderOptions("other", KEY, CERTIFICATE))) == [
+        'Linux.Provider must be "tpm2" or "pkcs11".']
 
 
 def test_a_linux_key_is_required_only_with_a_private_key() -> None:
@@ -120,9 +136,10 @@ def test_a_tpm_handle_or_a_relative_key_is_refused_on_linux_as_ssl_reads_only_a_
     assert len(handle) == 1
     assert "persistent TPM handle" in handle[0]
     assert "TSS2 PRIVATE KEY" in handle[0]
+    assert "0x81000001" not in handle[0]
     relative = valid("linux", CertificateOptions(linux=LinuxOpenSslProviderOptions(key_uri="key.pem", certificate_file=CERTIFICATE)))
     assert relative == ["Linux.KeyUri must be a \"pkcs11:\" URI or the absolute path of a key file the provider decodes (a TSS2 PRIVATE KEY "
-                        "PEM, for tpm2), not 'key.pem'."]
+                        "PEM, for tpm2)."]
     file_uri = CertificateOptions(linux=LinuxOpenSslProviderOptions(key_uri="file:" + KEY, certificate_file=CERTIFICATE))
     assert valid("linux", file_uri) == []
     # Elsewhere the platform failure says enough.
@@ -137,6 +154,31 @@ def test_a_pkcs11_key_uri_holding_the_pin_is_refused_without_repeating_it_and_ne
     assert "4321" not in repr(with_pin) and "4321" not in repr(CertificateOptions(linux=with_pin))
     from_file = LinuxOpenSslProviderOptions("pkcs11", "pkcs11:token=t;object=pin-value?pin-source=file:/etc/myapp/pin", CERTIFICATE)
     assert valid("linux", CertificateOptions(linux=from_file)) == []
+
+
+@pytest.mark.parametrize("key_uri", [
+    "pkcs11:token=t;object=k;pin-value=4321",            # a path attribute, as p11-kit and pkcs11-provider take it
+    "pkcs11:pin-value=4321;token=t",
+    "pkcs11:token=t;object=k?PIN-VALUE=4321",
+    "pkcs11:token=t;object=k?module-name=m&%70in-value=4321",
+    "pkcs11:token=t;pin%2Dvalue=4321",
+    "PKCS11:token=t;object=k?pin-value=4321",            # the scheme, like every URI scheme, ignores case
+    "Pkcs11:token=t; Pin-Value =4321",
+    "pkcs11:token=t;object=k?pin-value",
+])
+def test_a_pin_value_anywhere_in_a_pkcs11_uri_however_spelled_is_refused(key_uri: str) -> None:
+    problems = valid("linux", CertificateOptions(linux=LinuxOpenSslProviderOptions("pkcs11", key_uri, CERTIFICATE)))
+    assert len(problems) == 1
+    assert "pin-value" in problems[0]
+    assert "4321" not in problems[0] and "token=t" not in problems[0]
+
+
+@pytest.mark.parametrize(("provider", "key_uri"), [("tpm2", "handle:0x81000001;pin=4321"), ("tpm2", "relative/4321.pem"),
+                                                    ("pkcs11", "/etc/4321.pem"), ("tpm2", "pkcs11:token=4321")])
+def test_no_key_uri_problem_repeats_the_key_uri(provider: str, key_uri: str) -> None:
+    problems = valid("linux", CertificateOptions(linux=LinuxOpenSslProviderOptions(provider, key_uri, CERTIFICATE)))
+    assert len(problems) == 1
+    assert "4321" not in problems[0]
 
 
 @pytest.mark.parametrize(("path", "failure"), [
@@ -169,7 +211,8 @@ def test_a_key_file_needs_a_password_unless_an_unprotected_key_is_allowed() -> N
     file = CertificateFileOptions(path=ABSOLUTE)
     assert valid("windows", CertificateOptions(file=file)) == [
         "File.PasswordSecretName is required: a private key file must be protected by a password, read from a protected secret. "
-        "Set File.AllowUnprotectedPrivateKey to accept a plaintext key, for development only."]
+        "Set File.AllowUnprotectedPrivateKey to accept a plaintext key where the platform guards it - a secret mounted into a container - "
+        "or for development."]
     assert valid("windows", CertificateOptions(file=file, require_private_key=False)) == []
     file.allow_unprotected_private_key = True
     assert valid("windows", CertificateOptions(file=file)) == []

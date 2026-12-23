@@ -18,18 +18,20 @@ from typing import ClassVar
 
 import pytest
 from hkdfguard import abstractions
-from hkdfguard.abstractions import KeyNotFoundError, KeyWrapper, PipelineDataProtector, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, KeyNotFoundError, PipelineDataProtector
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError, SecretJsonBody, SecretValueReceiver
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider, AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector as ManagedPipelineDataProtector
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
+from hkdfguard.pipeline._writer import _extended_length
 from hkdfguard_test_support import current_user_trust, trusted_directory
 from pipeline_test_support import KEY_VERSION, RecordingStream, SecretPipelineWriterContract, reveal, run
 
 
 class FakeStore:
-    """A store of secret values by name, as UTF-8 bytes; names are ASCII letters, digits, hyphens and '/'."""
+    """A store of secret values by name, as UTF-8 bytes; names are ASCII letters, digits, hyphens, underscores and '/'."""
 
     def __init__(self) -> None:
         self.secrets: dict[str, bytes] = {}
@@ -38,15 +40,16 @@ class FakeStore:
 
     @staticmethod
     def is_valid_name(name: str) -> bool:
-        return all(c.isascii() and (c.isalnum() or c in "-/") for c in name)
+        return all(c.isascii() and (c.isalnum() or c in "-_/") for c in name)
 
     def set(self, name: str, value: str) -> None:
         self.secrets[name] = value.encode()
 
 
 class FakeWriter(SecretPipelineWriter):
-    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], store: FakeStore, default_key: str | None = None) -> None:
-        super().__init__(protector, secret_names, FakeStore.is_valid_name, default_key)
+    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], store: FakeStore, default_key: str | None = None, *,
+                 allow_partial: bool = False) -> None:
+        super().__init__(protector, secret_names, FakeStore.is_valid_name, default_key, allow_partial=allow_partial)
         self.store = store
         self.closed = 0
 
@@ -74,8 +77,9 @@ class TestSecretPipelineWriter(SecretPipelineWriterContract):
     def _store(self) -> None:
         self.store = FakeStore()
 
-    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str]) -> abstractions.SecretPipelineWriter:
-        return FakeWriter(protector, secret_names, self.store)
+    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+                           allow_partial: bool = False) -> abstractions.SecretPipelineWriter:
+        return FakeWriter(protector, secret_names, self.store, allow_partial=allow_partial)
 
     def set_text(self, name: str, text: str) -> None:
         self.store.set(name, text)
@@ -140,6 +144,211 @@ class TestSecretPipelineWriter(SecretPipelineWriterContract):
     def test_names_mapping_to_one_file_name_are_refused(self) -> None:
         with pytest.raises(ValueError, match="as another secret named is"):
             FakeWriter(self.protector, ["a/b", "a#b"], self.store)
+        with pytest.raises(ValueError, match="as another secret named is"):
+            FakeWriter(self.protector, ["item", "ITEM"], self.store)
+        with pytest.raises(ValueError, match="as another secret named is"):
+            FakeWriter(self.protector, ["a/b", "A#B"], self.store)
+
+    # pipeline-names-and-template-escapes-v1 §4.2: each rule's "Examples refused".
+    @pytest.mark.parametrize(("secret_name", "rule"), [
+        ("a__b", "holds '__'"), ("a/b__c", "holds '__'"), ("a#b__c", "holds '__'"),
+        ("a_/b", "has '_' beside"), ("a/_b", "has '_' beside"), ("a_#b", "has '_' beside"), ("a#_b", "has '_' beside"),
+        ("/a", "empty part"), ("a/", "empty part"), ("a//b", "empty part"), ("a/#b", "empty part"),
+        ("a#b/c", "in its key"), ("a#b#c", "in its key"),
+    ])
+    def test_a_name_that_could_share_its_file_name_with_another_is_refused_naming_it(self, secret_name: str, rule: str) -> None:
+        with pytest.raises(ValueError, match=rule) as refused:
+            FakeWriter(self.protector, [secret_name], self.store)
+        assert f"'{secret_name}'" in str(refused.value)
+
+    # pipeline-names-and-template-escapes-v1 §4.3: '_' not beside a separator is the name's own.
+    @pytest.mark.parametrize(("secret_name", "file_name"), [
+        ("a_b", "a_b"), ("_a/b", "_a__b"), ("a/b_", "a__b_"), ("a_b/c_d#e_f", "a_b__c_d__e_f"), ("prod/app#password", "prod__app__password"),
+    ])
+    def test_a_name_with_its_own_underscores_is_accepted(self, secret_name: str, file_name: str) -> None:
+        with FakeWriter(self.protector, [secret_name], self.store) as writer:
+            assert [request.file_name for requests in writer._requests.values() for request in requests] == [file_name]
+
+    def test_the_default_key_isnt_held_to_the_key_rules(self) -> None:
+        # N4 covers only a key written in the name; the default key's own rule is unchanged.
+        FakeWriter(self.protector, ["a/b"], self.store, default_key="x/y")
+
+    def test_without_replace_existing_a_folder_holding_a_file_in_any_case_gets_nothing(self, tmp_path: Path) -> None:
+        (tmp_path / "ITEM").write_bytes(b"enc::v1::theirs")
+        self.store.set("item", "mine")
+        self.store.set("other", "mine too")
+        with FakeWriter(self.protector, ["item", "other"], self.store) as writer:
+            writer.pull_secrets()
+
+            with pytest.raises(FileExistsError, match="ITEM") as refused:
+                writer.write_protected_secret_files(tmp_path, replace_existing=False)
+
+        assert "nothing was written" in str(refused.value)
+        assert [path.name for path in tmp_path.iterdir()] == ["ITEM"]
+        assert (tmp_path / "ITEM").read_bytes() == b"enc::v1::theirs"
+
+    def test_without_replace_existing_a_folder_holding_a_link_or_folder_by_the_name_gets_nothing(self, tmp_path: Path) -> None:
+        (tmp_path / "item").mkdir()
+        self.store.set("item", "mine")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            with pytest.raises(FileExistsError):
+                writer.write_protected_secret_files(tmp_path, replace_existing=False)
+            if sys.platform != "win32":
+                (tmp_path / "item").rmdir()
+                (tmp_path / "item").symlink_to(tmp_path / "nowhere")  # dangling
+                with pytest.raises(FileExistsError):
+                    writer.write_protected_secret_files(tmp_path, replace_existing=False)
+                assert (tmp_path / "item").is_symlink()
+                assert not (tmp_path / "nowhere").exists()
+
+    def test_without_replace_existing_the_second_of_a_b_and_a_hash_b_is_refused(self, tmp_path: Path) -> None:
+        # a/b (the secret at a/b) and a#b (key b of the secret a) both write a__b: two runs sharing
+        # a folder can't replace each other's.
+        self.store.set("a/b", "first")
+        self.store.set("a", '{"b": "second"}')
+        with FakeWriter(self.protector, ["a/b"], self.store) as first:
+            first.pull_secrets()
+            first.write_protected_secret_files(tmp_path, replace_existing=False)
+        with FakeWriter(self.protector, ["a#b"], self.store) as second:
+            second.pull_secrets()
+            with pytest.raises(FileExistsError, match="a__b"):
+                second.write_protected_secret_files(tmp_path, replace_existing=False)
+
+        assert [path.name for path in tmp_path.iterdir()] == ["a__b"]
+        assert reveal(self.protector, (tmp_path / "a__b").read_text(), "a__b") == "first"
+
+    def test_without_replace_existing_an_empty_folder_gets_every_file(self, tmp_path: Path) -> None:
+        self.store.set("item", "one")
+        self.store.set("prod/app", '{"password": "two"}')
+        with FakeWriter(self.protector, ["item", "prod/app#password"], self.store) as writer:
+            writer.pull_secrets()
+            writer.write_protected_secret_files(tmp_path / "new", replace_existing=False)
+
+        assert sorted(path.name for path in (tmp_path / "new").iterdir()) == ["item", "prod__app__password"]
+        assert reveal(self.protector, (tmp_path / "new" / "item").read_text(), "item") == "one"
+        assert reveal(self.protector, (tmp_path / "new" / "prod__app__password").read_text(), "prod__app__password") == "two"
+
+    def test_without_replace_existing_a_file_appearing_after_the_check_isnt_replaced(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.store.set("item", "mine")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            fsync = os.fsync
+
+            def appear(descriptor: int) -> None:
+                # Between the folder check and the final move: another run writes the same file.
+                fsync(descriptor)
+                (tmp_path / "item").write_bytes(b"enc::v1::theirs")
+
+            monkeypatch.setattr(os, "fsync", appear)  # the writer flushes each file to disk through it
+            with pytest.raises(FileExistsError, match="appeared"):
+                writer.write_protected_secret_files(tmp_path, replace_existing=False)
+
+        assert [path.name for path in tmp_path.iterdir()] == ["item"]  # and no temporary file
+        assert (tmp_path / "item").read_bytes() == b"enc::v1::theirs"
+
+    def test_by_default_writing_twice_into_one_folder_replaces_each_file(self, tmp_path: Path) -> None:
+        self.store.set("item", "first")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            writer.write_protected_secret_files(tmp_path)
+            self.store.set("item", "second")
+            writer.pull_secrets()
+            writer.write_protected_secret_files(tmp_path)
+
+        assert [path.name for path in tmp_path.iterdir()] == ["item"]
+        assert reveal(self.protector, (tmp_path / "item").read_text(), "item") == "second"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need a privilege on Windows")
+    def test_a_folder_that_is_a_symbolic_link_is_refused_and_nothing_is_written_through_it(self, tmp_path: Path) -> None:
+        # A link planted where the folder will be would send the files wherever it points.
+        target = tmp_path / "elsewhere"
+        target.mkdir()
+        (tmp_path / "out").symlink_to(target)
+        self.store.set("item", "value")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            with pytest.raises(PermissionError, match="symbolic link"):
+                writer.write_protected_secret_files(tmp_path / "out")
+            with pytest.raises(PermissionError, match="symbolic link"):
+                writer.write_json_secrets(tmp_path / "out" / "secrets.json")
+        assert list(target.iterdir()) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="owners are POSIX uids")
+    def test_a_folder_owned_by_another_user_is_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.store.set("item", "value")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            # The folder is this user's: seen as another's by a process running as someone else.
+            monkeypatch.setattr(os, "geteuid", lambda: os.stat(tmp_path).st_uid + 1)
+            with pytest.raises(PermissionError, match="belongs to another user"):
+                writer.write_protected_secret_files(tmp_path)
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+    def test_a_new_folder_is_created_with_an_explicit_mode(self, tmp_path: Path) -> None:
+        self.store.set("item", "value")
+        previous = os.umask(0)
+        try:
+            with FakeWriter(self.protector, ["item"], self.store) as writer:
+                writer.pull_secrets()
+                writer.write_protected_secret_files(tmp_path / "new")
+        finally:
+            os.umask(previous)
+        assert (tmp_path / "new").stat().st_mode & 0o777 == 0o755
+
+    def test_a_write_that_fails_part_way_leaves_the_folder_as_it_was(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from hkdfguard.pipeline import _writer
+
+        for name in ("a", "b", "c"):
+            self.store.set(name, f"first-{name}")
+        with FakeWriter(self.protector, ["a", "b", "c"], self.store) as writer:
+            writer.pull_secrets()
+            writer.write_protected_secret_files(tmp_path)
+            first = {path.name: path.read_text() for path in tmp_path.iterdir()}
+
+            for name in ("a", "b", "c"):
+                self.store.set(name, f"second-{name}")
+            writer.pull_secrets()
+            staged = _writer._Folder.stage
+            calls = [0]
+
+            def fail_on_the_third(folder: object, data: Buffer) -> str:
+                calls[0] += 1
+                if calls[0] == 3:
+                    raise OSError(28, "No space left on device")
+                return staged(folder, data)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(_writer._Folder, "stage", fail_on_the_third)
+            with pytest.raises(OSError, match="No space left"):
+                writer.write_protected_secret_files(tmp_path)
+
+        # Every file still the first release's, and no staged file left behind.
+        assert {path.name: path.read_text() for path in tmp_path.iterdir()} == first
+
+    def test_a_file_name_at_the_length_limit_is_written(self, tmp_path: Path) -> None:
+        # The temporary file's name is short, so it fits wherever the file's own name does.
+        name = "a" * 255
+        self.store.set(name, "long")
+        with FakeWriter(self.protector, [name], self.store) as writer:
+            writer.pull_secrets()
+            writer.write_protected_secret_files(tmp_path)
+            writer.write_protected_secret_files(tmp_path / "guarded", replace_existing=False)
+
+        # Read back as the writer wrote them: on Windows, past MAX_PATH, through the extended-length form.
+        folder = Path(_extended_length(str(tmp_path)))
+        assert reveal(self.protector, (folder / name).read_text(), name) == "long"
+        assert reveal(self.protector, (folder / "guarded" / name).read_text(), name) == "long"
+
+    @pytest.mark.parametrize(("platform", "path", "expected"), [
+        ("win32", "C:\\keys\\a", "\\\\?\\C:\\keys\\a"),
+        ("win32", "\\\\server\\share\\a", "\\\\?\\UNC\\server\\share\\a"),
+        ("win32", "\\\\?\\C:\\keys\\a", "\\\\?\\C:\\keys\\a"),
+        ("win32", "\\\\.\\pipe\\a", "\\\\.\\pipe\\a"),
+        ("linux", "/etc/keys/a", "/etc/keys/a"),
+    ])
+    def test_files_are_written_through_extended_length_paths_on_windows(self, platform: str, path: str, expected: str) -> None:
+        assert _extended_length(path, platform) == expected
 
     def test_a_name_too_long_for_a_file_is_refused(self) -> None:
         FakeWriter(self.protector, ["a" * 255], self.store)
@@ -298,7 +507,7 @@ class TestSecretPipelineWriter(SecretPipelineWriterContract):
         """FilePerSecretCache over ``folder``, with a ring holding the protector's key as it will once wrapped and registered."""
         key = bytearray(base64.b64decode(bytes(self.protector.get_key_as_base64())))
         with DefaultKeyRing(DefaultFormatProvider()) as ring:
-            ring.add(KEY_VERSION, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(key), b"wrapped", 60)))
+            ring.add(KEY_VERSION, DataEncryptionKey(InMemoryCryptoProvider._from_dek(AeadAlgorithm.AES_256_GCM, bytearray(key))))
             cache = FilePerSecretCache(folder, current_user_trust(), ring, DefaultFormatProvider())
             for name, value in expected.items():
                 result = bytearray(64)
@@ -317,32 +526,12 @@ def system_tar() -> str:
     return path
 
 
-class FixedKeyWrapper(KeyWrapper):
-    """Reveals one fixed key: the pipeline's, as the wrap tool would have wrapped it."""
-
-    def __init__(self, key: bytearray) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 class TestReceiver:
     """The receiver a store's writer hands SecretJsonBody, as the AWS, Azure and Vault writers use it."""
 
     @pytest.fixture
     def writer(self) -> Iterator[FakeWriter]:
-        with AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector:
+        with ManagedPipelineDataProtector(DefaultFormatProvider(), 3) as protector:
             yield FakeWriter(protector, ["app", "app#user", "app#port"], FakeStore())
 
     @staticmethod
@@ -404,7 +593,7 @@ class NullRuleWriter(SecretPipelineWriter):
 def test_a_buffer_is_handed_to_the_protector_as_it_is_never_as_a_str() -> None:
     handed: list[object] = []
 
-    class Spy(AesGcmPipelineDataProtector):
+    class Spy(ManagedPipelineDataProtector):
         def encrypt(self, plaintext: str | Buffer, secret_identifier: str) -> str:
             handed.append(plaintext)
             return super().encrypt(plaintext, secret_identifier)
@@ -416,3 +605,88 @@ def test_a_buffer_is_handed_to_the_protector_as_it_is_never_as_a_str() -> None:
 
     assert len(handed) == 2
     assert not any(isinstance(plaintext, (str, bytes)) for plaintext in handed)
+
+
+@pytest.fixture
+def protector() -> Iterator[ManagedPipelineDataProtector]:
+    with ManagedPipelineDataProtector(DefaultFormatProvider(), KEY_VERSION) as made:
+        yield made
+
+
+class _ShortWrites:
+    """A raw pipe's write as a signal interrupts it: at most ``chunk`` bytes taken each call."""
+
+    def __init__(self, chunk: int, stall_after: int | None = None) -> None:
+        self.chunk = chunk
+        self.stall_after = stall_after
+        self.data = bytearray()
+
+    def write(self, data: Buffer, /) -> int:
+        if self.stall_after is not None and len(self.data) >= self.stall_after:
+            return 0
+        taken = bytes(memoryview(data)[:self.chunk])
+        self.data += taken
+        return len(taken)
+
+    def flush(self) -> None:
+        pass
+
+
+def test_a_short_write_is_continued_until_the_whole_archive_is_written(protector: PipelineDataProtector) -> None:
+    store = FakeStore()
+    names = [f"secret-{i}" for i in range(40)]
+    for name in names:
+        store.set(name, "v" * 200)
+    with FakeWriter(protector, names, store) as writer:
+        writer.pull_secrets()
+        tar_stream = _ShortWrites(4096)
+        writer.write_protected_secret_files_to_stream(tar_stream)
+        json_stream = _ShortWrites(100)
+        writer.write_json_secrets_to_stream(json_stream)
+        whole = RecordingStream()
+        writer.write_json_secrets_to_stream(whole)
+
+    with tarfile.open(fileobj=io.BytesIO(bytes(tar_stream.data)), mode="r:") as tar:
+        assert sorted(member.name for member in tar.getmembers()) == sorted(names)
+    assert bytes(json_stream.data) == bytes(whole.data)
+
+
+def test_a_stream_that_stops_taking_bytes_fails_the_write(protector: PipelineDataProtector) -> None:
+    store = FakeStore()
+    store.set("item", "v" * 1000)
+    with FakeWriter(protector, ["item"], store) as writer:
+        writer.pull_secrets()
+        with pytest.raises(OSError, match="none of the rest"):
+            writer.write_json_secrets_to_stream(_ShortWrites(100, stall_after=300))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="signals and raw pipes as on Linux and macOS")
+def test_a_raw_pipe_interrupted_by_a_signal_still_delivers_the_whole_archive(protector: PipelineDataProtector) -> None:
+    # As the review reproduced: bufsize=0 makes stdin a raw FileIO, whose write returns a partial
+    # count when a signal with a Python handler arrives mid-write.
+    import signal
+
+    store = FakeStore()
+    names = [f"secret-{i}" for i in range(400)]
+    for name in names:
+        store.set(name, "v" * 500)
+    reader = "import sys, time; time.sleep(0.3); data = sys.stdin.buffer.read(); sys.stdout.write(str(len(data)))"
+    previous = signal.signal(signal.SIGALRM, lambda *_: None)
+    signal.setitimer(signal.ITIMER_REAL, 0.05, 0.05)
+    try:
+        with FakeWriter(protector, names, store) as writer, subprocess.Popen([sys.executable, "-I", "-c", reader], stdin=subprocess.PIPE,
+                                                                             stdout=subprocess.PIPE, bufsize=0) as child:
+            writer.pull_secrets()
+            assert child.stdin is not None
+            expected = len(writer._tar_secret_files())
+            writer.write_protected_secret_files_to_stream(child.stdin)
+            child.stdin.close()
+            # Not communicate(): Python 3.12's flushes stdin, which is closed now, and raises.
+            assert child.stdout is not None
+            received = int(child.stdout.read())
+            child.wait()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert child.returncode == 0
+    assert received == expected

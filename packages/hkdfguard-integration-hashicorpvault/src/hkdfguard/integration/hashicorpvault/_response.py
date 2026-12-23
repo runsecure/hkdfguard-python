@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import http.client
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from email.message import Message
 from types import TracebackType
@@ -14,7 +14,7 @@ from typing import Self
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, DataProtector, JsonReader, JsonToken, MalformedJsonError
 from hkdfguard.integration.hashicorpvault._connection import is_valid_token
 from hkdfguard.integration.hashicorpvault._errors import MAX_ERROR_BODY_LENGTH, VaultJsonError, VaultResponseError, describe_status, read_errors
-from hkdfguard.integration.hashicorpvault._json import JsonValue
+from hkdfguard.integration.hashicorpvault._json import JsonBudget, JsonValue
 from hkdfguard.integration.hashicorpvault._token_provider import StaticVaultToken
 
 
@@ -114,7 +114,10 @@ class VaultResponseWrapInfo:
 @dataclass(frozen=True, slots=True)
 class VaultResponse[T]:
     """What Vault answers most requests with. A response without a "data", "auth" or "wrap_info"
-    member - sys/health, sys/leader and sys/seal-status, for instance - is read whole into :attr:`data`."""
+    member - sys/health, sys/leader and sys/seal-status, for instance - is read whole into :attr:`data`.
+
+    Its ``repr()`` leaves out :attr:`data`, :attr:`auth` and :attr:`wrap_info`, which may hold a
+    secret's data or a credential, so logging a response never writes them out."""
 
     request_id: str | None = None
     """The id of the request this answers."""
@@ -124,14 +127,14 @@ class VaultResponse[T]:
     """How long the lease lasts, in seconds."""
     renewable: bool = False
     """Whether the lease can be renewed."""
-    data: T | None = None
+    data: T | None = field(default=None, repr=False)
     """The response's contents, whose shape depends on the endpoint: a generated model, or a dict
     of JSON values."""
     warnings: list[str] | None = None
     """Things Vault wants noticed that didn't fail the request."""
-    auth: VaultResponseAuth | None = None
+    auth: VaultResponseAuth | None = field(default=None, repr=False)
     """The token a login issued, and about it; ``None`` for anything but a login."""
-    wrap_info: VaultResponseWrapInfo | None = None
+    wrap_info: VaultResponseWrapInfo | None = field(default=None, repr=False)
     """The wrapping token, when the response was wrapped (:attr:`VaultRequestOptions.response_wrapping_ttl`)."""
 
 
@@ -189,6 +192,7 @@ def read_response[T](body: memoryview, token_protector: DataProtector, reader: C
     if not _is_envelope(body):
         return VaultResponse(data=JsonValue.parse(body).read_model(reader))
 
+    budget = JsonBudget()
     try:
         json = JsonReader(body)
         json.read()
@@ -201,7 +205,7 @@ def read_response[T](body: memoryview, token_protector: DataProtector, reader: C
             elif name == "wrap_info":
                 fields["wrap_info"] = _read_wrap_info(json, token_protector)
             else:
-                value = JsonValue.read_from(json)
+                value = JsonValue.read_from(json, budget)
                 match name:
                     case "request_id" | "lease_id":
                         fields[name] = value.read_str()
@@ -229,8 +233,15 @@ def response_error(status: int, body: memoryview, method: str, url: str) -> Vaul
     if errors:
         return VaultResponseError(describe_status(status, errors, ", "), status, errors, None, method, url)
     # Only as much of a body that isn't Vault's errors as any refusal could need: a proxy's page, say.
+    # Never quoted in the message, which gets logged: such a page may echo the request.
     raw = bytes(body[:MAX_ERROR_BODY_LENGTH]) if len(body) else None
-    message = describe_status(status, None) if raw is None else f"{describe_status(status, None)}: {raw.decode('utf-8', 'replace')}"
+    if raw is None:
+        message = describe_status(status, None)
+    elif len(raw) == len(body):
+        message = f"{describe_status(status, None)}: the response isn't Vault's error list ({len(raw)} bytes, in raw_response_bytes)"
+    else:
+        message = (f"{describe_status(status, None)}: the response isn't Vault's error list ({len(body)} bytes, the first {len(raw)} "
+                   "in raw_response_bytes)")
     return VaultResponseError(message, status, [], raw, method, url)
 
 

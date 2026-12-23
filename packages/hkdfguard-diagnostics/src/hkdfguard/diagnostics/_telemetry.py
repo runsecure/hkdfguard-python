@@ -91,8 +91,7 @@ def record_exception(span: Span | None, exception: BaseException) -> None:
 
 class HkdfGuardTelemetry:
     """One :class:`ComponentTelemetry` per component. Root, Cache, DataProtection and
-    EncryptedConfiguration share one sensitive-logging flag; CryptoProviderAesGcm256 and KeyWrapping
-    each keep their own.
+    EncryptedConfiguration share one sensitive-logging flag; CryptoProviderManaged keeps its own.
 
     Telemetry goes to OpenTelemetry's global providers unless :meth:`set_tracer_provider` /
     :meth:`set_meter_provider` name others. The global providers are proxies, so an application may
@@ -103,8 +102,7 @@ class HkdfGuardTelemetry:
     CACHE: ClassVar[ComponentTelemetry] = ComponentTelemetry("HkdfGuard.Cache", ROOT)
     DATA_PROTECTION: ClassVar[ComponentTelemetry] = ComponentTelemetry("HkdfGuard.DataEncryptionKey", ROOT)
     ENCRYPTED_CONFIGURATION: ClassVar[ComponentTelemetry] = ComponentTelemetry("HkdfGuard.EncryptedConfiguration", ROOT)
-    CRYPTO_PROVIDER_AES_GCM256: ClassVar[ComponentTelemetry] = ComponentTelemetry("HkdfGuard.CryptoProvider.AesGcm256")
-    KEY_WRAPPING: ClassVar[ComponentTelemetry] = ComponentTelemetry("HkdfGuard.KeyWrapping.V1")
+    CRYPTO_PROVIDER_MANAGED: ClassVar[ComponentTelemetry] = ComponentTelemetry("HkdfGuard.CryptoProvider.Managed")
 
     _tracer_provider: ClassVar[TracerProvider | None] = None
     _meter_provider: ClassVar[MeterProvider | None] = None
