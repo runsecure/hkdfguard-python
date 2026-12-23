@@ -37,7 +37,8 @@ is looked up as the filesystem finds it; any other name, a missing or empty file
 return 0 and aren't remembered. A file copied under another name fails with
 `AuthenticationTagMismatchError`. The binding ignores ASCII case, so a name whose folder also holds a
 file differing from it only in case (Linux tells `db-password` and `DB-PASSWORD` apart) raises
-`PermissionError` instead of being read. A file over
+`PermissionError` instead of being read; so does any other spelling of the name, such as
+`Db-Password`, even with no file of its own. A file over
 64 KiB with `FileTooLargeError`, and neither is cached. `decrypt_async` reads a file in a worker
 thread. A changed file is picked up by a new instance.
 

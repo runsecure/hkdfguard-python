@@ -236,10 +236,12 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
 
             try:
                 encrypted = self._read(name)
+                # Checked on a miss too: a spelling with no file of its own still matches twins, and
+                # is refused as they are rather than reported missing.
+                self._refuse_case_twins(name)
                 if encrypted is None:
                     _record_operation("not_found")
                     return None
-                self._refuse_case_twins(name)
 
                 value = self._format_provider.parse(encrypted)
                 self._authenticate(name, value)
@@ -254,10 +256,15 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
 
     def _refuse_case_twins(self, name: str) -> None:
         # The AAD ignores ASCII case, so two files whose names differ only in case authenticate as
-        # each other. Listed after the trusted read, which has vetted the folder. On a filesystem that
-        # ignores case the folder can't hold two, and the one entry may be spelled otherwise than name.
+        # each other. Listed after the trusted read; only names are listed, nothing is read. On a
+        # filesystem that ignores case the folder can't hold two, and the one entry may be spelled
+        # otherwise than name. A missing folder holds no twins.
         folded = _ascii_lower(name)
-        twins = sorted(entry for entry in os.listdir(self._folder_path) if _ascii_lower(entry) == folded)
+        try:
+            entries = os.listdir(self._folder_path)
+        except FileNotFoundError:
+            return
+        twins = sorted(entry for entry in entries if _ascii_lower(entry) == folded)
         if len(twins) > 1:
             raise PermissionError(f"The secrets folder holds {len(twins)} files named {name!r} ignoring case ({', '.join(map(repr, twins))}): "
                                   "names differing only in case authenticate as each other, so none of them is read. Remove all but one.")

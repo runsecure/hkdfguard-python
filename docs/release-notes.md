@@ -339,8 +339,8 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **`FilePerSecretCache` refuses names that differ only in case.** A value is bound to its name
   ignoring ASCII case, so on Linux the files `db-password` and `DB-PASSWORD` authenticate as each
   other, and a copy of one served as the other's secret. While the folder holds two such files,
-  looking up either name raises `PermissionError` and caches nothing. The docstring, which said each
-  spelling was authenticated separately, is corrected.
+  looking up either name, or any other spelling of it, raises `PermissionError` and caches nothing.
+  The docstring, which said each spelling was authenticated separately, is corrected.
 - **`hkdfguard-diagnostics` needs `opentelemetry-api` 1.45.2 or later**, which fixes a ReDoS in
   `traceparent` parsing (CVE-2026-126360); 1.45.1 was allowed.
 - **An OpenSSL provider is loaded only from root's locations.** `hkdfguard-options-certificate` loads

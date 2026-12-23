@@ -310,12 +310,21 @@ def test_case_twins_are_refused_whatever_the_filesystem(folder: Path, ring: Defa
     assert "2 files named 'item' ignoring case ('ITEM', 'item')" in str(raised.value)
 
 
-def test_a_missing_name_isnt_checked_for_twins(folder: Path, ring: DefaultKeyRing, monkeypatch: pytest.MonkeyPatch) -> None:
-    def listing(path: str | os.PathLike[str]) -> list[str]:
-        raise AssertionError("listed")
+def test_a_missing_name_without_twins_is_reported_missing(folder: Path, ring: DefaultKeyRing) -> None:
+    write(folder, ring, "db-password", "real")
+    cache = create_cache(folder, ring)
 
-    monkeypatch.setattr(os, "listdir", listing)
-    assert create_cache(folder, ring).decrypt("absent", bytearray(16)) == 0
+    assert cache.decrypt("absent", bytearray(16)) == 0
+    assert cache.find_max_decrypted_length("absent") is None
+
+
+def test_a_folder_removed_after_creation_reports_names_missing(folder: Path, ring: DefaultKeyRing) -> None:
+    removed = folder / "removed"
+    removed.mkdir(mode=0o700)
+    cache = create_cache(removed, ring)
+    removed.rmdir()
+
+    assert cache.decrypt("absent", bytearray(16)) == 0
 
 
 # --- Name binding -----------------------------------------------------------------------------
