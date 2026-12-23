@@ -341,6 +341,10 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   other, and a copy of one served as the other's secret. While the folder holds two such files,
   looking up either name raises `PermissionError` and caches nothing. The docstring, which said each
   spelling was authenticated separately, is corrected.
+- **`hkdfguard-diagnostics` needs `opentelemetry-api` 1.45.2 or later**, which fixes a ReDoS in
+  `traceparent` parsing (CVE-2026-126360); 1.45.1 was allowed.
+- **Hardening flags are range-checked.** `harden_process` refuses flags outside an unsigned 32-bit
+  int, which ctypes would have truncated, as `algorithm` already was.
 - **`max_resolution_depth` carries a security warning.** Above 1, whoever can write a value a
   template uses can make it name another secret. The docstring and how-to now say so; the default
   stays 1, and `ResolvingProtectedCacheCollection` always resolves one level.

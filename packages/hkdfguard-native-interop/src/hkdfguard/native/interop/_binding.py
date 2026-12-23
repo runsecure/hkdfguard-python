@@ -44,6 +44,15 @@ def _algorithm(value: object) -> int:
     return int(value)
 
 
+def _flags(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"flags must be an int; it is {type(value).__name__}.")
+    # An unsigned int: ctypes keeps only its low 32 bits, so 2**32 + 1 would reach the library as 1.
+    if not 0 <= value <= 0xFFFF_FFFF:
+        raise ValueError(f"flags {value} is out of the native library's range.")
+    return int(value)
+
+
 def _readable(data: object, name: str) -> memoryview:
     """``data`` as bytes: any buffer, refused before the native call when its length doesn't fit an int."""
     if data is None:
@@ -186,6 +195,7 @@ class NativeBinding:
         return self._complete(lambda: self._api.unwrap_secret(s, n, w, out), out, "hkdfguard_unwrap_secret")
 
     def harden_process(self, flags: int) -> NativeStatus:
+        flags = _flags(flags)
         if not self._has(NativeCapabilities.HARDENING):
             return NativeStatus.NOT_SUPPORTED
         return _status(self._api.harden_process(flags))

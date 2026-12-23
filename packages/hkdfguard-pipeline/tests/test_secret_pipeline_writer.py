@@ -681,7 +681,10 @@ def test_a_raw_pipe_interrupted_by_a_signal_still_delivers_the_whole_archive(pro
             expected = len(writer._tar_secret_files())
             writer.write_protected_secret_files_to_stream(child.stdin)
             child.stdin.close()
-            received = int(child.communicate()[0])
+            # Not communicate(): Python 3.12's flushes stdin, which is closed now, and raises.
+            assert child.stdout is not None
+            received = int(child.stdout.read())
+            child.wait()
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)

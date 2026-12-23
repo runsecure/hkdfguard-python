@@ -399,16 +399,43 @@ Cross-port: .NET's two scripts are the same and need the same change.
 
 Checks from the review's "Not covered" list, run alongside the groups above:
 
-- [ ] `uv audit` or `pip-audit` against `uv.lock`, and check the lower bounds in each `pyproject.toml`
-  (can run now).
-- [ ] Repository and PyPI settings, and PyPI name ownership (group 2).
-- [ ] Windows runs of L10, L19, L23, L24 and L25's Windows half; Mac runs of M6, L22 and L24.
-- [ ] Whether a TCTI environment variable or config can name an arbitrary tpm2-tss module path.
-- [ ] The native library's C ABI: the `int` length types, hardening calls and memory locking (in the
-  native library's repository).
+- [x] `pip-audit` (PyPI and OSV databases) against `uv.lock`'s 64 third-party pins, the workspace's
+  own names left out: `docutils` 0.23 (CVE-2026-144963, CVE-2026-144966), reached only through
+  `twine` in the `dist` group, rendering our own READMEs; the lock now has 0.23.2. The lowest
+  version each `pyproject.toml` allows: `opentelemetry-api` 1.45.1 has CVE-2026-126360 (ReDoS in
+  `traceparent` parsing, which this library never does on untrusted input); the bound is now
+  `>=1.45.2`. Both re-audited clean. The suite passes on Python 3.12 against the lock, and on 3.12
+  with every direct dependency at its lowest bound (`cryptography` 50.0.0, `botocore` 1.40.0,
+  `azure-keyvault-secrets` 4.11.0, `google-cloud-secret-manager` 2.31.0): 3709 passed each. One test
+  failed on 3.12 only (its `communicate()` flushed a closed stdin): the test is fixed.
+- [ ] Repository and PyPI settings, and PyPI name ownership (group 2). Not checkable here (no `gh`).
+- [ ] Windows runs of L10, L19, L23, L24 and L25's Windows half. Mac (this machine, with the native
+  library installed): the macOS loader, native and version tests for M6 and L22 pass (95). L24's
+  keychain test is opt-in (`HKDFGUARD_TEST_MACOS_KEYCHAIN=1`: it imports and deletes an identity in
+  the login keychain) and hasn't been run.
+- [x] TCTI. The native Linux library takes its TCTI only from the root-owned policy, limited to
+  `device`, `tabrmd`, `mssim` and `swtpm`, and never from the environment (its `src/provider/tpm2.rs`
+  and `src/policy.rs`). **But `hkdfguard-options-certificate` loads OpenSSL's `tpm2` or `pkcs11`
+  provider in-process with no environment check**: `TPM2OPENSSL_TCTI` (a `/` path is dlopened),
+  `PKCS11_PROVIDER_MODULE`, `OPENSSL_MODULES` and `OPENSSL_CONF` can each load any module, as
+  `LD_PRELOAD` can, which the native loaders refuse. A new finding: see "Found by group 13".
+- [x] The native C ABI: all nine bound functions match the Linux, Windows and macOS headers and
+  exports (`int` lengths, `int` returns, cdecl, which is the only convention on x64 and ARM64), and
+  each library validates its own arguments. `harden_process`'s flags weren't range-checked (ctypes
+  keeps the low 32 bits): fixed as `algorithm` was. Memory locking is enforced by policy on all three;
+  Windows ignores a failed `WerRegisterExcludedMemoryBlock` (the native library's to fix).
 - [ ] Real services: Vault, the cloud stores, `tpm2` and `pkcs11` providers, an on-path TLS setup.
-- [ ] Cross-port: which findings the .NET and Java ports share. Known so far: L20 (.NET, confirmed).
-  Likely: M5, M6, L22, L3, L4, L5, L7, L17.
+  Each integration test needs its service's credentials.
+- [x] Cross-port (.NET, read at HEAD `6d6fdbe` and its uncommitted working tree): shared at HEAD and
+  fixed in the working tree, uncommitted: M5, L3, L5, L6, L8, L17, the Azure options. Still shared:
+  L18 and partial sets, M6's `DYLD_FALLBACK_*` and post-load dependency check, the resolver's
+  `Invalidate` case gap. Not shared: L4, L7, L22. Possibly open: a custom Azure `Transport` that skips
+  certificate checks (`connection_verify`'s counterpart). Java not checked.
+
+**Found by group 13.** `hkdfguard-options-certificate` should refuse, before `OSSL_PROVIDER_load`,
+`OPENSSL_MODULES`, `OPENSSL_ENGINES`, an `OPENSSL_CONF` or `PKCS11_PROVIDER_MODULE` that isn't
+root-owned and writable by root alone, a `TPM2OPENSSL_TCTI` naming a module path, and run the
+`LD_*` check the native loader does. Decide before fixing: refuse, or check ownership.
 
 ## Decisions to make before starting
 

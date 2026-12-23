@@ -300,3 +300,13 @@ def test_aead_value_length_refuses_a_length_out_of_range(length: int) -> None:
 def test_hkdfguard_native_is_not_instantiable() -> None:
     with pytest.raises(TypeError):
         HkdfGuardNative()
+
+
+@pytest.mark.parametrize("bad", [2**32, 2**32 + 1, -1], ids=["uint32-max-plus-one", "wraps-to-1", "negative"])
+def test_hardening_flags_out_of_the_c_uint_range_are_refused_rather_than_truncated(bad: int) -> None:
+    api = FakeApi()
+    with pytest.raises(ValueError, match="out of the native library's range"):
+        NativeBinding(api).harden_process(bad)
+    with pytest.raises(TypeError, match="flags must be an int"):
+        NativeBinding(api).harden_process(True)
+    assert api.calls == []
