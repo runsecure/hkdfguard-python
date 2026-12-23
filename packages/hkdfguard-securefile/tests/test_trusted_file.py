@@ -365,3 +365,17 @@ def test_a_file_swapped_between_the_checks_and_the_open_is_refused(monkeypatch: 
         monkeypatch.setattr(UnixKeyFileChecks, "resolve_trusted", staticmethod(resolve_then_swap))
         with pytest.raises(PermissionError, match="changed between its checks and its opening"):
             TrustedFile.read(file, current_user_trust(), 1024)
+
+
+@unix_only
+def test_require_root_controlled_on_real_paths(tmp_path: Path) -> None:
+    assert TrustedFile.require_root_controlled("/usr/lib", directory=True, what="a library directory")
+    assert not TrustedFile.require_root_controlled("/usr/lib/hkdfguard-absent-module.so", what="a module")
+    with pytest.raises(PermissionError, match="is not a regular file"):
+        TrustedFile.require_root_controlled("/usr/lib", what="a module")
+    with pytest.raises(ValueError, match="not an absolute path"):
+        TrustedFile.require_root_controlled("usr/lib", directory=True, what="a library directory")
+    if os.geteuid() != 0:  # type: ignore[attr-defined,unused-ignore]
+        # The test's own temporary directory is this user's, not root's.
+        with pytest.raises(PermissionError, match=r"^a module '.*' is not trusted"):
+            TrustedFile.require_root_controlled(str(tmp_path / "module.so"), what="a module")

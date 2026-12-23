@@ -77,6 +77,8 @@ sudo apt-get install tpm2-openssl swtpm
 mkdir state && swtpm socket --tpm2 --tpmstate dir=state --server type=tcp,port=2321 --ctrl type=tcp,port=2322 \
   --flags not-need-init,startup-clear --daemon
 export TPM2OPENSSL_TCTI=swtpm:host=127.0.0.1,port=2321      # unset on a host with a real TPM, which uses /dev/tpmrm0
+# A TCTI module named by path (/opt/x/libtss2-tcti-y.so:...), PKCS11_PROVIDER_MODULE, OPENSSL_MODULES and
+# OPENSSL_CONF must name files only root can modify, or the certificate's loader refuses to load the provider.
 openssl genpkey -provider tpm2 -provider default -algorithm RSA -pkeyopt bits:2048 -out tls-key.pem   # a TSS2 PRIVATE KEY
 openssl req -provider tpm2 -provider default -new -x509 -key tls-key.pem -subj /CN=api.example.com -days 30 -out tls.crt
 ```

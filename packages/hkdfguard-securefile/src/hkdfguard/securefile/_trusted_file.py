@@ -205,6 +205,31 @@ class TrustedFile:
         return absolute
 
     @staticmethod
+    def require_root_controlled(path: str, *, directory: bool = False, what: str) -> bool:
+        """On Linux and macOS, requires ``path`` - a regular file, or a ``directory`` - to be where
+        only root could have put it: the walk :meth:`read` makes, from ``/``, with no one trusted but
+        root. For a location something else will load code or configuration from, such as an
+        OpenSSL module directory. A path that doesn't exist passes - returning ``False`` - only when
+        every directory up to the missing component does, so only root could create it.
+
+        :param path: an absolute path
+        :param directory: whether it must be a directory rather than a regular file
+        :param what: what the path is, for messages, such as ``"OPENSSL_MODULES"``
+        :returns: whether something is there
+        :raises ValueError: ``path`` isn't absolute
+        :raises PermissionError: it, or a directory or symbolic link on the way to it, isn't
+            root's alone, or it is the wrong kind of file
+        :raises OSError: a component could not be examined
+        :raises NotImplementedError: on Windows
+        """
+        if sys.platform == "win32":
+            raise NotImplementedError("require_root_controlled checks Linux and macOS paths.")
+        kind = _unix.UnixFileType.DIRECTORY if directory else _unix.UnixFileType.REGULAR_FILE
+        resolved = UnixKeyFileChecks.resolve(path, KeyFileTrust.ADMINISTRATORS_ONLY, _unix.status_or_none, _unix.read_link,
+                                             expected_type=kind, allow_missing=True, what=what)
+        return resolved is not None
+
+    @staticmethod
     def require_local_path(path: str) -> None:
         """On Windows, refuses a path that isn't on a local fixed drive - a UNC or device path, or a
         network, removable or optical drive - as :meth:`read` would, without looking it up: for a

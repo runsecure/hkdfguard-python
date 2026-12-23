@@ -37,7 +37,10 @@ The caller bounds its size: `TrustedFile.read(path, trust, max_bytes)` reads at 
 contents, which may be empty, in a bytearray. `TrustedFile.read_with(path, trust, max_bytes, parse)`
 hands a read-only view of the contents to `parse` and zeroes the buffer once it returns or raises,
 for contents that are themselves secret. A missing file raises `FileNotFoundError`, and an untrusted
-location `PermissionError`.
+location `PermissionError`. On Linux and macOS, `TrustedFile.require_root_controlled(path,
+directory=..., what=...)` makes the same walk with no one trusted but root, for a file or directory
+something else will load code or configuration from, without reading it; a path that doesn't exist
+passes when only root could create it.
 
 Requires Python 3.12 or later. See the
 [repository README](https://github.com/runsecure/hkdfguard-python#readme) for the full package list,

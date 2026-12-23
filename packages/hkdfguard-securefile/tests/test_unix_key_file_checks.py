@@ -297,3 +297,40 @@ def test_the_opened_file_must_be_the_checked_file_with_its_checked_owner_and_mod
     for opened in (_fstat(inode=43), _fstat(device=8), _fstat(uid=APP), _fstat(gid=DEPLOYERS_GROUP), _fstat(mode=stat.S_IFREG | 0o660),
                    _fstat(mode=stat.S_IFIFO | 0o640)):
         assert not same_file(CHECKED, opened)
+
+
+# --- resolve: directories, missing paths, and what the path is called --------------------------
+
+
+def resolve_with(fs: FileSystem, path: str, **options: object) -> str | None:
+    return UnixKeyFileChecks.resolve(path, KeyFileTrust.ADMINISTRATORS_ONLY, fs.entries.get, fs.links.get, **options)  # type: ignore[arg-type]
+
+
+def test_resolve_accepts_a_directory_when_asked_for_one_and_only_then() -> None:
+    fs = standard()
+    assert resolve_with(fs, "/etc/hkdfguard/keys", expected_type=UnixFileType.DIRECTORY) == "/etc/hkdfguard/keys"
+    with pytest.raises(PermissionError, match="which is not a regular file"):
+        resolve_with(fs, "/etc/hkdfguard/keys")
+    with pytest.raises(PermissionError, match="which is not a directory"):
+        resolve_with(fs.file(KEY_FILE), KEY_FILE, expected_type=UnixFileType.DIRECTORY)
+
+
+def test_resolve_allows_a_missing_path_only_beneath_trusted_directories() -> None:
+    fs = standard()
+    assert resolve_with(fs, "/etc/hkdfguard/keys/absent", allow_missing=True) is None
+    assert resolve_with(fs, "/etc/absent/deeper/still", allow_missing=True) is None
+    with pytest.raises(FileNotFoundError):
+        resolve_with(fs, "/etc/hkdfguard/keys/absent")
+
+    # Whoever can write the directory could create what is missing in it.
+    fs.dir("/srv", owner=APP)
+    with pytest.raises(PermissionError, match="owned by uid 1002"):
+        resolve_with(fs, "/srv/modules", allow_missing=True)
+
+
+def test_resolve_names_the_path_as_told() -> None:
+    fs = standard().dir("/opt", mode=0o777)
+    with pytest.raises(PermissionError, match=r"^OPENSSL_MODULES '/opt/mods' is not trusted: '/opt' is writable by every user\. Keep it where"):
+        resolve_with(fs, "/opt/mods", expected_type=UnixFileType.DIRECTORY, allow_missing=True, what="OPENSSL_MODULES")
+    with pytest.raises(PermissionError, match=r"^Key file '/opt/k' is not trusted: .*\. Keep key files where"):
+        resolve_with(fs, "/opt/k")

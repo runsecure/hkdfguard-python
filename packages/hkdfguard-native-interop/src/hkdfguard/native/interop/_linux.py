@@ -64,7 +64,9 @@ class LinuxNativeLibraryLoader:
     The policy methods take the system calls as arguments, so they are tested on every platform.
 
     Two things are out of reach here. The tpm2-tss TCTI module is loaded later, at the first TPM
-    call, by name; the environment check is what covers it. And Python's own injection points
+    call, by name: the library takes the TCTI only from its root-owned policy, never the
+    environment, so the environment check here is what covers where that name is found. (An OpenSSL
+    provider that ``hkdfguard-options-certificate`` loads has its own check.) And Python's own injection points
     (PYTHONPATH, sitecustomize, .pth files) are not dynamic-linker settings; protect the service's
     environment for those, as on every platform.
     """

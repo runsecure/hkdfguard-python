@@ -144,7 +144,15 @@ missing or mismatched key fails there. That needs a Python linked against the sy
 the distribution's own `python3`; a Python with OpenSSL built in (python-build-standalone, which uv
 installs by default) is refused with that explanation. The provider's own settings - `TPM2OPENSSL_TCTI`,
 `PKCS11_PROVIDER_MODULE`, a token PIN (`pin-source=file:...` in the URI, or the provider's
-configuration) - come from its environment or `openssl.cnf`. A `pin-value` anywhere in `KeyUri`, in
+configuration) - come from its environment or `openssl.cnf`. The provider runs inside this process,
+so before loading one the loader refuses, with `PermissionError`, an environment that could make it
+load code from anywhere but where only root can write: `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`,
+`OPENSSL_MODULES` and `OPENSSL_ENGINES` must name root-owned locations no one else can modify, all the
+way up from `/`; so must `PKCS11_PROVIDER_MODULE` and a `TPM2OPENSSL_TCTI` whose module is a path
+(`/opt/x/libtss2-tcti-y.so:...`), while a bare name (`device:/dev/tpmrm0`, `swtpm:...`,
+`libsofthsm2.so`) is found by the dynamic linker's search; and `LD_LIBRARY_PATH`, `LD_PRELOAD` and
+`LD_AUDIT` are held to the native loader's rules. Both the environment the process started with and
+the current one are checked. A location that doesn't exist passes if only root could create it. A `pin-value` anywhere in `KeyUri`, in
 the path or the query, in any case and percent-encoded or not, is refused, as configuration is no place
 for a PIN; no message repeats `KeyUri`.
 

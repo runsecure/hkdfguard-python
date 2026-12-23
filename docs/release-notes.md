@@ -343,6 +343,14 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   spelling was authenticated separately, is corrected.
 - **`hkdfguard-diagnostics` needs `opentelemetry-api` 1.45.2 or later**, which fixes a ReDoS in
   `traceparent` parsing (CVE-2026-126360); 1.45.1 was allowed.
+- **An OpenSSL provider is loaded only from root's locations.** `hkdfguard-options-certificate` loads
+  the `tpm2` or `pkcs11` provider into this process, and `TPM2OPENSSL_TCTI` (a module path),
+  `PKCS11_PROVIDER_MODULE`, `OPENSSL_MODULES`, `OPENSSL_ENGINES`, `OPENSSL_CONF` and
+  `OPENSSL_CONF_INCLUDE` could each make it run any module, as `LD_PRELOAD` could. Before loading a
+  provider it now raises `PermissionError` unless each names a location only root can modify, and it
+  holds `LD_LIBRARY_PATH`, `LD_PRELOAD` and `LD_AUDIT` to the native loader's rules. A bare TCTI or
+  module name, found by the dynamic linker's search, is unaffected. `hkdfguard-securefile` gains
+  `TrustedFile.require_root_controlled` for the check.
 - **Hardening flags are range-checked.** `harden_process` refuses flags outside an unsigned 32-bit
   int, which ctypes would have truncated, as `algorithm` already was.
 - **`max_resolution_depth` carries a security warning.** Above 1, whoever can write a value a

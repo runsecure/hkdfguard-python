@@ -437,6 +437,20 @@ Checks from the review's "Not covered" list, run alongside the groups above:
 root-owned and writable by root alone, a `TPM2OPENSSL_TCTI` naming a module path, and run the
 `LD_*` check the native loader does. Decide before fixing: refuse, or check ownership.
 
+**Status: done.** Decision taken: allow root-owned locations. `TrustedFile.require_root_controlled`
+(securefile) walks from `/` with only root trusted, for a file or a directory, and passes a missing
+path only when every directory up to it is root's. `_provider_environment` (options-certificate)
+checks, before each provider not yet loaded, the environment the process started with
+(`/proc/self/environ`) and the current one: `OPENSSL_MODULES`, `OPENSSL_ENGINES`,
+`OPENSSL_CONF_INCLUDE` (directories) and `OPENSSL_CONF` (a file) must be absolute and root's;
+`PKCS11_PROVIDER_MODULE` and a `TPM2OPENSSL_TCTI` module part holding a `/` or `$` must be an absolute,
+root-owned file, while a bare name is left to the linker's search; `LD_*` as the native loader checks
+them; an entry with a control character is refused, since the path check quotes paths as they are.
+Tested with a fake resolver everywhere, against real paths on macOS, and on Ubuntu 24.04 (Python
+3.12, OpenSSL 3.0.13) as a non-root user. Not checked: a TCTI's configuration part (a device path or
+host), which chooses which TPM answers, not what code runs. Cross-port: .NET loads providers through
+`SafeEvpPKeyHandle.OpenKeyFromProvider` in-process too, so it needs the same check.
+
 ## Decisions to make before starting
 
 | Group | Decision | Recommended |
