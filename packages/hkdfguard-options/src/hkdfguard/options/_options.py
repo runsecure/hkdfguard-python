@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
+import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -20,7 +22,9 @@ _INTEGER: re.Pattern[str] = re.compile(r"[+-]?\d+")
 @dataclass(frozen=True)
 class KeyFileOptions:
     """One :meth:`KeyRingBuilder.with_key_file` registration: a version paired with the path to its
-    wrapped DEK file on disk, and optionally the key's algorithm."""
+    wrapped DEK file on disk, and optionally the key's algorithm. The path must be fully qualified -
+    from ``/``, or on Windows a drive and root or a UNC path - so the file a service opens doesn't
+    depend on the directory it was started in."""
 
     version: int
     path: str | os.PathLike[str]
@@ -166,12 +170,17 @@ class HkdfGuardOptions:
         return failures
 
     def _key_failures(self) -> list[str]:
-        """Every key file's and version's problems: a missing path, an unknown algorithm, a version
-        out of range or registered twice, and a key file above every ephemeral key while rotation is on."""
+        """Every key file's and version's problems: a missing or relative path, an unknown algorithm, a
+        version out of range or registered twice, and a key file above every ephemeral key while
+        rotation is on."""
         failures: list[str] = []
         for key_file in self.key_files:
-            if not os.fspath(key_file.path).strip():
+            path = os.fspath(key_file.path)
+            if not path.strip():
                 failures.append(f"key_files version {key_file.version} is missing a path.")
+            elif not _is_fully_qualified(path):
+                failures.append(f"key_files version {key_file.version} has the path {path!r}, which isn't fully qualified: the file opened "
+                                "would depend on the working directory. Give the full path.")
             if key_file.algorithm is not None and not _is_member(key_file.algorithm, AeadAlgorithm):
                 failures.append(f"key_files version {key_file.version} has an unknown algorithm; it must be {_ALGORITHM_CHOICES}.")
 
@@ -351,3 +360,15 @@ def _list_of[T](convert: Callable[[object, str], T]) -> Callable[[object, str], 
         return [convert(item, f"{where}[{index}]") for index, item in enumerate(value)]
 
     return read_list
+
+
+def _is_fully_qualified(path: str, platform: str = sys.platform) -> bool:
+    """Whether ``path`` names one location whatever the current directory and drive, judged on the
+    string alone, as the native factory judges a key file path: on Windows a drive letter and root,
+    or a UNC or device path; elsewhere a leading '/'."""
+    if platform != "win32":
+        return path.startswith("/")
+    if path.startswith(("\\\\", "//")):
+        return len(path) > 2
+    drive, rest = ntpath.splitdrive(path)
+    return len(drive) == 2 and drive[1] == ":" and rest.startswith(("\\", "/"))

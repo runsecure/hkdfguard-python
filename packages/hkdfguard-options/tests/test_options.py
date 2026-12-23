@@ -12,7 +12,12 @@ import pytest
 from hkdfguard.abstractions import AeadAlgorithm, CryptoProvider, CryptoProviderFactory, EphemeralKeyStorage
 from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider, ManagedCryptoProviderFactory
 from hkdfguard.dataencryptionkey import KeyRingBuilder
+from hkdfguard.native._factory import _is_fully_qualified as native_rule
 from hkdfguard.options import HkdfGuardOptions, KeyFileOptions, OptionsValidationError
+from hkdfguard.options._options import _is_fully_qualified
+
+ROOT = Path(os.path.abspath(os.sep)).as_posix()
+"""The filesystem's root, fully qualified - ``/``, or ``C:/`` - for key file paths."""
 
 
 class KeyFileFactory(CryptoProviderFactory):
@@ -265,7 +270,7 @@ def test_native_ephemeral_keys_without_a_service_name_fail() -> None:
 def test_every_algorithm_is_valid(algorithm: AeadAlgorithm) -> None:
     options = valid_options()
     options.algorithm = algorithm
-    options.key_files = [KeyFileOptions(0, "dek.bin", algorithm)]
+    options.key_files = [KeyFileOptions(0, f"{ROOT}dek.bin", algorithm)]
     assert options.validate() == []
 
 
@@ -273,7 +278,7 @@ def test_every_algorithm_is_valid(algorithm: AeadAlgorithm) -> None:
 def test_an_unknown_algorithm_fails(value: int) -> None:
     options = valid_options()
     options.algorithm = value  # type: ignore[assignment]
-    options.key_files = [KeyFileOptions(0, "dek.bin", value)]  # type: ignore[arg-type]
+    options.key_files = [KeyFileOptions(0, f"{ROOT}dek.bin", value)]  # type: ignore[arg-type]
     assert options.validate() == ["algorithm must be Aes256Gcm or ChaCha20Poly1305.",
                                   "key_files version 0 has an unknown algorithm; it must be Aes256Gcm or ChaCha20Poly1305."]
 
@@ -328,14 +333,14 @@ def test_from_mapping_reads_a_dotnet_appsettings_section() -> None:
 
 
 def test_from_mapping_reads_a_snake_case_toml_table() -> None:
-    settings = tomllib.loads("""
+    settings = tomllib.loads(f"""
         [hkdfguard]
         service_name = "com.example.orders"
         algorithm = "chacha20_poly1305"
         ephemeral_key_storage = "managed"
         disable_ephemeral_key_rotation = true
         ephemeral_keys = [1]
-        key_files = [{ version = 2, path = "dek-v2.bin" }]
+        key_files = [{{ version = 2, path = "{ROOT}dek-v2.bin" }}]
     """)
 
     options = HkdfGuardOptions.from_mapping(settings["hkdfguard"])
@@ -343,7 +348,7 @@ def test_from_mapping_reads_a_snake_case_toml_table() -> None:
     assert options.algorithm == AeadAlgorithm.CHACHA20_POLY1305
     assert options.ephemeral_key_storage == EphemeralKeyStorage.MANAGED
     assert options.disable_ephemeral_key_rotation
-    assert options.key_files == [KeyFileOptions(2, "dek-v2.bin")]
+    assert options.key_files == [KeyFileOptions(2, f"{ROOT}dek-v2.bin")]
     assert options.validate() == []
 
 
@@ -455,3 +460,21 @@ def test_a_version_outside_the_signed_32_bit_range_is_reported() -> None:
     assert any("Version 2147483648 is outside the signed 32-bit range" in f for f in failures)
     assert any("Version -2147483649 is outside the signed 32-bit range" in f for f in failures)
     assert not any("Version 1 " in f for f in failures)
+
+
+@pytest.mark.parametrize("path", ["dek.bin", "keys/dek.bin", "./dek.bin", "../dek.bin", "~/dek.bin"])
+def test_a_relative_key_file_path_fails(path: str) -> None:
+    options = valid_options()
+    options.key_files = [KeyFileOptions(0, path)]
+    assert options.validate() == [f"key_files version 0 has the path {path!r}, which isn't fully qualified: the file opened would depend "
+                                  "on the working directory. Give the full path."]
+
+
+@pytest.mark.parametrize(("path", "platform", "qualified"), [
+    ("/etc/k.bin", "linux", True), ("etc/k.bin", "linux", False), ("C:\\keys\\k.bin", "linux", False),
+    ("C:\\keys\\k.bin", "win32", True), ("C:/keys/k.bin", "win32", True), ("C:keys\\k.bin", "win32", False),
+    ("\\keys\\k.bin", "win32", False), ("\\\\server\\share\\k.bin", "win32", True), ("/etc/k.bin", "win32", False),
+])
+def test_a_key_file_path_is_fully_qualified_as_the_native_factory_judges_it(path: str, platform: str, qualified: bool) -> None:
+    assert _is_fully_qualified(path, platform) is qualified
+    assert native_rule(path, platform) is qualified

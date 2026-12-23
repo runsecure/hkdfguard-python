@@ -351,6 +351,12 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   holds `LD_LIBRARY_PATH`, `LD_PRELOAD` and `LD_AUDIT` to the native loader's rules. A bare TCTI or
   module name, found by the dynamic linker's search, is unaffected. `hkdfguard-securefile` gains
   `TrustedFile.require_root_controlled` for the check.
+- **Key file paths in configuration must be fully qualified.** `HkdfGuardOptions.validate` now
+  reports a relative `key_files` path, which `KeyRingBuilder` resolved against the working
+  directory, so the key opened depended on where the service started. `KeyRingBuilder.with_key_file`
+  itself still takes a relative path, as .NET's does.
+- **`JsonReader` checks its `length`.** A length outside the buffer raised `IndexError` partway
+  through reading; it now raises `ValueError` up front, and a length that isn't an int `TypeError`.
 - **Hardening flags are range-checked.** `harden_process` refuses flags outside an unsigned 32-bit
   int, which ctypes would have truncated, as `algorithm` already was.
 - **`max_resolution_depth` carries a security warning.** Above 1, whoever can write a value a

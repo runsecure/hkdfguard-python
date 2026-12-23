@@ -166,7 +166,9 @@ ephemeral_keys = [100]
 ```
 
 Unlike .NET's binder, an unknown key is an error rather than ignored, so a misspelt setting can't
-silently fall back to a default.
+silently fall back to a default. A `key_files` path must be fully qualified (from `/`, or a drive and
+root on Windows): a relative one would name a different file in each working directory the service
+is started from.
 
 ## Differences from .NET, by design
 

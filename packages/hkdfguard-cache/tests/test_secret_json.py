@@ -567,3 +567,23 @@ def test_an_error_body_read_failure_propagates_and_none_is_refused() -> None:
         ErrorResponseBody.read_strings(None, "errors")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         ErrorResponseBody.read_strings(b"", None)  # type: ignore[arg-type]
+
+
+def test_a_json_reader_reads_only_the_length_it_is_given() -> None:
+    reader = JsonReader(bytearray(b'{"a":1}   trailing garbage'), 7)
+    tokens = []
+    while reader.read():
+        tokens.append(reader.token())
+    assert tokens == [JsonToken.START_OBJECT, JsonToken.PROPERTY_NAME, JsonToken.NUMBER, JsonToken.END_OBJECT]
+
+
+@pytest.mark.parametrize("length", [-1, 8, 2**31])
+def test_a_json_reader_refuses_a_length_outside_its_buffer(length: int) -> None:
+    with pytest.raises(ValueError, match="outside the 7-byte buffer"):
+        JsonReader(b'{"a":1}', length)
+
+
+@pytest.mark.parametrize("length", [1.0, "7", True])
+def test_a_json_reader_refuses_a_length_that_isnt_an_int(length: object) -> None:
+    with pytest.raises(TypeError, match="length must be an int"):
+        JsonReader(b'{"a":1}', length)  # type: ignore[arg-type]
