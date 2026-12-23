@@ -83,7 +83,8 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
     MAX_SECRET_NAME_LENGTH: Final = 512
     """The longest name Secrets Manager accepts for a secret."""
 
-    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], client: SecretsManagerClient | None = None) -> None:
+    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], client: SecretsManagerClient | None = None, *,
+                 allow_partial: bool = False) -> None:
         """:param protector: encrypts every value read. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a secret name with the key to read after
             ``#`` if any. Copied: a later change to the sequence isn't seen.
@@ -96,6 +97,8 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
             ``AWS_ENDPOINT_URL_SECRETS_MANAGER``) or the profile's ``endpoint_url``, and its trust
             store from ``AWS_CA_BUNDLE``, so whoever sets the writer's environment chooses where its
             credentials and secrets go. One that isn't https is refused; give a client to use one.
+        :param allow_partial: whether the secrets a pull found may be written when it found no value
+            for some of them; by default every write refuses an incomplete set
         :raises TypeError: ``protector`` or ``secret_names`` is ``None``, or ``client`` has no
             botocore event system (``meta.events``) to register the capture on
         :raises ValueError: ``secret_names`` is empty, or holds ``None``, a name Secrets Manager can't
@@ -104,7 +107,7 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
         :raises ValueError: no client was given, and the endpoint configured isn't https
         :raises botocore.exceptions.NoRegionError: no client was given, and no region is configured
         """
-        super().__init__(protector, secret_names, self.is_valid_secret_name)
+        super().__init__(protector, secret_names, self.is_valid_secret_name, allow_partial=allow_partial)
         owns_client = client is None
         if client is None:
             client = botocore.session.get_session().create_client("secretsmanager")

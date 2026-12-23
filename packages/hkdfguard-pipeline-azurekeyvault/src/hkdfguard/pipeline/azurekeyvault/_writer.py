@@ -107,7 +107,7 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
     """The longest name Key Vault accepts for a secret."""
 
     def __init__(self, vault_url: str, credential: TokenCredential, protector: PipelineDataProtector, secret_names: Sequence[str], *,
-                 client_options: Mapping[str, Any] | None = None) -> None:
+                 client_options: Mapping[str, Any] | None = None, allow_partial: bool = False) -> None:
         """A writer over the vault at ``vault_url``. No call is made until the secrets are pulled.
 
         :param vault_url: the vault to read secrets from: ``https://{vault}.vault.azure.net/``
@@ -124,6 +124,8 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
             ``generated_client``, ``authentication_policy``, ``custom_hook_policy``,
             ``raw_response_hook``, ``logging_policy``, ``http_logging_policy``,
             ``verify_challenge_resource`` and ``connection_verify``.
+        :param allow_partial: whether the secrets a pull found may be written when it found no value
+            for some of them; by default every write refuses an incomplete set
         :raises TypeError: ``vault_url``, ``credential``, ``protector`` or ``secret_names`` is
             ``None``, or ``client_options`` isn't a mapping
         :raises ValueError: ``secret_names`` is empty, or holds ``None``, a name Key Vault can't hold
@@ -137,7 +139,7 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
             raise TypeError("credential must not be None.")
         if client_options is not None and not isinstance(client_options, Mapping):
             raise TypeError("client_options must be a mapping of keyword arguments.")
-        super().__init__(protector, secret_names, self.is_valid_secret_name)
+        super().__init__(protector, secret_names, self.is_valid_secret_name, allow_partial=allow_partial)
 
         check_vault_url(vault_url)
         options = dict(client_options or {})

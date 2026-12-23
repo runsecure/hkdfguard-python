@@ -135,11 +135,17 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     @staticmethod
     def is_valid_name(name: str | None) -> bool:
         """Whether ``name`` can be a secret's file name: 1-:attr:`MAX_NAME_LENGTH` ASCII letters,
-        digits, ``-``, ``_`` and ``.``, not starting with ``.``."""
+        digits, ``-``, ``_`` and ``.``, neither starting nor ending with ``.``, and not one of
+        Windows' reserved device names (CON, PRN, AUX, NUL, COM0-COM9, LPT0-LPT9), with or without an
+        extension, in any case. Windows opens a device for those, and drops a trailing ``.``, so on
+        any platform such a name would read a different file than it names; refusing them everywhere
+        keeps a name valid on every platform a pipeline might write it for."""
         return (isinstance(name, str)
                 and 0 < len(name) <= FilePerSecretCache.MAX_NAME_LENGTH
                 and not name.startswith(".")
-                and _NAME.fullmatch(name) is not None)
+                and not name.endswith(".")
+                and _NAME.fullmatch(name) is not None
+                and not _is_reserved_device_name(name))
 
     def decrypt(self, name: str, result: WritableBuffer) -> int:
         """:raises TypeError: ``name`` is ``None``
@@ -268,3 +274,9 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
 
 def _record_operation(result: str) -> None:
     CacheMetrics.operations().add(1, {AttributeNames.OPERATION_NAME: SpanNames.Cache.POPULATE, AttributeNames.RESULT: result})
+
+
+def _is_reserved_device_name(name: str) -> bool:
+    # CON, PRN, AUX, NUL, COM0-9 and LPT0-9, as the whole name or before its first '.', ignoring case.
+    stem = name.partition(".")[0].upper()
+    return stem in {"CON", "PRN", "AUX", "NUL"} or (len(stem) == 4 and stem[:3] in {"COM", "LPT"} and stem[3] in "0123456789")

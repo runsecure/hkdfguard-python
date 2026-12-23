@@ -10,7 +10,7 @@ import json
 import os
 import tarfile
 import time
-from collections.abc import Coroutine, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -95,8 +95,9 @@ class SecretPipelineWriterContract:
 
     # --- The store's hooks --------------------------------------------------------------------
 
-    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str]) -> abstractions.SecretPipelineWriter:
-        """The store's writer, reading from this test's fake."""
+    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+                           allow_partial: bool = False) -> abstractions.SecretPipelineWriter:
+        """The store's writer, reading from this test's fake, allowing partial sets if asked."""
         raise NotImplementedError
 
     def set_text(self, name: str, text: str) -> None:
@@ -117,8 +118,8 @@ class SecretPipelineWriterContract:
 
     # --- Helpers ------------------------------------------------------------------------------
 
-    def create_writer(self, *secret_names: str) -> abstractions.SecretPipelineWriter:
-        return self.create_writer_with(self.protector, list(secret_names))
+    def create_writer(self, *secret_names: str, allow_partial: bool = False) -> abstractions.SecretPipelineWriter:
+        return self.create_writer_with(self.protector, list(secret_names), allow_partial=allow_partial)
 
     def decrypt(self, encrypted: str, file_name: str) -> str:
         return reveal(self.protector, encrypted, file_name)
@@ -184,9 +185,35 @@ class SecretPipelineWriterContract:
                                          "db-login#nested, db-login#list, plain#key, trailing#key, array#key, blank.")
             assert list(writer.protected_secrets) == ["db-login__username"]
 
-            # What was found is still written.
+            # An incomplete set isn't delivered, by any write.
+            stream = RecordingStream()
+            writes: list[Callable[[], None]] = [
+                lambda: writer.write_protected_secret_files(self.folder), lambda: writer.write_json_secrets(self.folder / "secrets.json"),
+                lambda: writer.write_protected_secret_files_to_stream(stream), lambda: writer.write_json_secrets_to_stream(stream)]
+            for write in writes:
+                with pytest.raises(RuntimeError, match="no value for 10 of the secrets named"):
+                    write()
+            assert not self.folder.exists()
+            assert stream.data == b""
+
+    def test_a_writer_allowing_partial_sets_writes_what_was_found(self) -> None:
+        self.set_text("present", "value")
+        with self.create_writer("absent", "present", allow_partial=True) as writer:
+            with pytest.raises(KeyNotFoundError):
+                writer.pull_secrets()
             writer.write_protected_secret_files(self.folder)
-            assert os.listdir(self.folder) == ["db-login__username"]
+            assert os.listdir(self.folder) == ["present"]
+
+    def test_a_complete_pull_after_an_incomplete_one_is_written(self) -> None:
+        with self.create_writer("item") as writer:
+            with pytest.raises(KeyNotFoundError):
+                writer.pull_secrets()
+            with pytest.raises(RuntimeError, match="incomplete"):
+                writer.write_protected_secret_files(self.folder)
+            self.set_text("item", "value")
+            writer.pull_secrets()
+            writer.write_protected_secret_files(self.folder)
+            assert os.listdir(self.folder) == ["item"]
 
     def test_a_secret_holding_a_key_twice_is_refused(self) -> None:
         self.set_keys("db-login", '{"password":"a","password":"b"}')
@@ -294,7 +321,7 @@ class SecretPipelineWriterContract:
             assert path.read_bytes() == os.linesep.join(lines).encode("ascii")
 
     def test_with_nothing_pulled_the_json_is_an_empty_object_and_the_tar_holds_no_files(self) -> None:
-        with self.create_writer("absent") as writer:
+        with self.create_writer("absent", allow_partial=True) as writer:
             with pytest.raises(KeyNotFoundError):
                 writer.pull_secrets()
             stream = RecordingStream()

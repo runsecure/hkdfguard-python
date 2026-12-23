@@ -326,6 +326,16 @@ code and message of an error. Cross-port: .NET's Azure policy and options need t
   write-to-sibling-then-rename for the folder. Recommended: strict by default, to match "a set is
   delivered whole".
 
+**Status: done.** L7: `write_all` (abstractions) continues a short write and raises `OSError` when
+a write takes nothing; the stream methods and `write_dek` use it, and `drain_all` makes
+`write_dek_async` wait for the transport's buffer to empty before zeroing. The README examples check
+the exit code. L18: `_Folder` creates the folder 0o755, refuses a symbolic link or junction and, on
+POSIX, an owner other than the user or root, and stages and renames with `dir_fd`. Partial sets:
+strict by default, with `allow_partial=True` on every writer; every file is staged and fsynced before
+any is renamed (a whole-folder swap would delete other runs' files in a shared folder). L19: the
+writer and `is_valid_name` refuse a trailing `.` and the device names, on the stem before the first
+`.`. Cross-port: .NET already has the L19 rule; L7, L18 and strict partial sets need porting.
+
 ## Group 10. Configuration resolver
 
 **Findings:** L11, L12, and the per-case cache and unpickling informational items.

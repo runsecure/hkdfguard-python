@@ -32,7 +32,7 @@ from hkdfguard.securefile import KeyFileTrust
 secrets = FilePerSecretCache("/etc/myapp/secrets", KeyFileTrust(unix_user_ids=[1001]), ring, DefaultFormatProvider())
 ```
 
-A name is a file name - 1-255 ASCII letters, digits, `-`, `_` and `.`, not starting with `.` - and
+A name is a file name - 1-255 ASCII letters, digits, `-`, `_` and `.`, neither starting nor ending with `.`, and not a Windows device name such as `CON` or `com1.txt` - and
 is matched exactly; any other name, a missing or empty file and a missing folder return 0 and aren't
 remembered. A file copied under another name fails with `AuthenticationTagMismatchError`, a file over
 64 KiB with `FileTooLargeError`, and neither is cached. `decrypt_async` reads a file in a worker

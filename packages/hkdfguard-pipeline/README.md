@@ -38,7 +38,7 @@ caches:
   (`SecretPipelineWriter.get_file_name`): `prod/app#password` is written as `prod__app__password`.
   Each value is encrypted bound to its file name - the name `FilePerSecretCache` decrypts it under,
   so a renamed file fails authentication. A name whose file name `FilePerSecretCache` couldn't read
-  (1-255 ASCII letters, digits, `-`, `_` and `.`, not starting with `.`), or two names whose file
+  (1-255 ASCII letters, digits, `-`, `_` and `.`, neither starting nor ending with `.`, and not a Windows device name such as `CON` or `com1.txt`), or two names whose file
   names differ only in case, are refused with `ValueError` when the writer is made. So that a file
   name comes from only one secret name, a name is also refused if it holds `__`, has `_` beside a
   `/` or `#`, has an empty part (a leading or trailing `/`, or `//`), or has `/` or `#` in its key.
@@ -49,13 +49,19 @@ caches:
   `InvalidSecretDataError`, since the protector encrypts text, as is a JSON object naming a key twice.
 - **Pulling.** `pull_secrets()` reads every secret, then reports every missing one at once with
   `KeyNotFoundError`, keeping the rest; a pull again replaces what the last kept. Any other failure
-  propagates, and nothing is kept. `pull_secrets_async()` does the same without blocking the event
+  propagates, and nothing is kept. A set is delivered whole or not at all: after a pull that found
+  values missing, every write raises `RuntimeError` rather than deliver the incomplete set, unless
+  the writer was made with `allow_partial=True` (each store's writer takes it), which writes what
+  was found. `pull_secrets_async()` does the same without blocking the event
   loop. `protected_secrets` maps each file name (found ignoring case) to its encrypted value.
 - **Writing.** `write_protected_secret_files(folder)` creates the folder if need be and writes each
   value as UTF-8, with no byte order mark, replacing a file of the same name and leaving every other
-  file alone; before a pull it raises `RuntimeError`. Each file is written to a temporary file beside
-  it and renamed over it, so a failed or interrupted write never leaves a half-written file, and is
-  created `rw-r--r--` less the umask. For a folder more than one run or writer writes into, pass
+  file alone; before a pull it raises `RuntimeError`. Every file is first written to a temporary file
+  beside it and flushed to disk, and only then is each renamed over its own, so a failed or
+  interrupted run never leaves a half-written file, and one that fails before the renames (a full
+  disk, say) leaves the folder as it was. Files are created `rw-r--r--` less the umask, and a new
+  folder `rwxr-xr-x`. A folder that is a symbolic link (or, on Windows, a junction), or on Linux and
+  macOS belongs to neither the user writing nor root, is refused with `PermissionError`. For a folder more than one run or writer writes into, pass
   `write_protected_secret_files(folder, replace_existing=False)`: then nothing is written if any of
   the files is already there, in any case, and a file that appears while it writes isn't replaced
   either; it raises `FileExistsError` naming them. The tar archive from

@@ -47,8 +47,9 @@ class FakeStore:
 
 
 class FakeWriter(SecretPipelineWriter):
-    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], store: FakeStore, default_key: str | None = None) -> None:
-        super().__init__(protector, secret_names, FakeStore.is_valid_name, default_key)
+    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], store: FakeStore, default_key: str | None = None, *,
+                 allow_partial: bool = False) -> None:
+        super().__init__(protector, secret_names, FakeStore.is_valid_name, default_key, allow_partial=allow_partial)
         self.store = store
         self.closed = 0
 
@@ -76,8 +77,9 @@ class TestSecretPipelineWriter(SecretPipelineWriterContract):
     def _store(self) -> None:
         self.store = FakeStore()
 
-    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str]) -> abstractions.SecretPipelineWriter:
-        return FakeWriter(protector, secret_names, self.store)
+    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+                           allow_partial: bool = False) -> abstractions.SecretPipelineWriter:
+        return FakeWriter(protector, secret_names, self.store, allow_partial=allow_partial)
 
     def set_text(self, name: str, text: str) -> None:
         self.store.set(name, text)
@@ -256,6 +258,73 @@ class TestSecretPipelineWriter(SecretPipelineWriterContract):
 
         assert [path.name for path in tmp_path.iterdir()] == ["item"]
         assert reveal(self.protector, (tmp_path / "item").read_text(), "item") == "second"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need a privilege on Windows")
+    def test_a_folder_that_is_a_symbolic_link_is_refused_and_nothing_is_written_through_it(self, tmp_path: Path) -> None:
+        # A link planted where the folder will be would send the files wherever it points.
+        target = tmp_path / "elsewhere"
+        target.mkdir()
+        (tmp_path / "out").symlink_to(target)
+        self.store.set("item", "value")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            with pytest.raises(PermissionError, match="symbolic link"):
+                writer.write_protected_secret_files(tmp_path / "out")
+            with pytest.raises(PermissionError, match="symbolic link"):
+                writer.write_json_secrets(tmp_path / "out" / "secrets.json")
+        assert list(target.iterdir()) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="owners are POSIX uids")
+    def test_a_folder_owned_by_another_user_is_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.store.set("item", "value")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            # The folder is this user's: seen as another's by a process running as someone else.
+            monkeypatch.setattr(os, "geteuid", lambda: os.stat(tmp_path).st_uid + 1)
+            with pytest.raises(PermissionError, match="belongs to another user"):
+                writer.write_protected_secret_files(tmp_path)
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+    def test_a_new_folder_is_created_with_an_explicit_mode(self, tmp_path: Path) -> None:
+        self.store.set("item", "value")
+        previous = os.umask(0)
+        try:
+            with FakeWriter(self.protector, ["item"], self.store) as writer:
+                writer.pull_secrets()
+                writer.write_protected_secret_files(tmp_path / "new")
+        finally:
+            os.umask(previous)
+        assert (tmp_path / "new").stat().st_mode & 0o777 == 0o755
+
+    def test_a_write_that_fails_part_way_leaves_the_folder_as_it_was(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from hkdfguard.pipeline import _writer
+
+        for name in ("a", "b", "c"):
+            self.store.set(name, f"first-{name}")
+        with FakeWriter(self.protector, ["a", "b", "c"], self.store) as writer:
+            writer.pull_secrets()
+            writer.write_protected_secret_files(tmp_path)
+            first = {path.name: path.read_text() for path in tmp_path.iterdir()}
+
+            for name in ("a", "b", "c"):
+                self.store.set(name, f"second-{name}")
+            writer.pull_secrets()
+            staged = _writer._Folder.stage
+            calls = [0]
+
+            def fail_on_the_third(folder: object, data: Buffer) -> str:
+                calls[0] += 1
+                if calls[0] == 3:
+                    raise OSError(28, "No space left on device")
+                return staged(folder, data)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(_writer._Folder, "stage", fail_on_the_third)
+            with pytest.raises(OSError, match="No space left"):
+                writer.write_protected_secret_files(tmp_path)
+
+        # Every file still the first release's, and no staged file left behind.
+        assert {path.name: path.read_text() for path in tmp_path.iterdir()} == first
 
     def test_a_file_name_at_the_length_limit_is_written(self, tmp_path: Path) -> None:
         # The temporary file's name is short, so it fits wherever the file's own name does.
@@ -536,3 +605,85 @@ def test_a_buffer_is_handed_to_the_protector_as_it_is_never_as_a_str() -> None:
 
     assert len(handed) == 2
     assert not any(isinstance(plaintext, (str, bytes)) for plaintext in handed)
+
+
+@pytest.fixture
+def protector() -> Iterator[ManagedPipelineDataProtector]:
+    with ManagedPipelineDataProtector(DefaultFormatProvider(), KEY_VERSION) as made:
+        yield made
+
+
+class _ShortWrites:
+    """A raw pipe's write as a signal interrupts it: at most ``chunk`` bytes taken each call."""
+
+    def __init__(self, chunk: int, stall_after: int | None = None) -> None:
+        self.chunk = chunk
+        self.stall_after = stall_after
+        self.data = bytearray()
+
+    def write(self, data: Buffer, /) -> int:
+        if self.stall_after is not None and len(self.data) >= self.stall_after:
+            return 0
+        taken = bytes(memoryview(data)[:self.chunk])
+        self.data += taken
+        return len(taken)
+
+    def flush(self) -> None:
+        pass
+
+
+def test_a_short_write_is_continued_until_the_whole_archive_is_written(protector: PipelineDataProtector) -> None:
+    store = FakeStore()
+    names = [f"secret-{i}" for i in range(40)]
+    for name in names:
+        store.set(name, "v" * 200)
+    with FakeWriter(protector, names, store) as writer:
+        writer.pull_secrets()
+        tar_stream = _ShortWrites(4096)
+        writer.write_protected_secret_files_to_stream(tar_stream)
+        json_stream = _ShortWrites(100)
+        writer.write_json_secrets_to_stream(json_stream)
+        whole = RecordingStream()
+        writer.write_json_secrets_to_stream(whole)
+
+    with tarfile.open(fileobj=io.BytesIO(bytes(tar_stream.data)), mode="r:") as tar:
+        assert sorted(member.name for member in tar.getmembers()) == sorted(names)
+    assert bytes(json_stream.data) == bytes(whole.data)
+
+
+def test_a_stream_that_stops_taking_bytes_fails_the_write(protector: PipelineDataProtector) -> None:
+    store = FakeStore()
+    store.set("item", "v" * 1000)
+    with FakeWriter(protector, ["item"], store) as writer:
+        writer.pull_secrets()
+        with pytest.raises(OSError, match="none of the rest"):
+            writer.write_json_secrets_to_stream(_ShortWrites(100, stall_after=300))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="signals and raw pipes as on Linux and macOS")
+def test_a_raw_pipe_interrupted_by_a_signal_still_delivers_the_whole_archive(protector: PipelineDataProtector) -> None:
+    # As the review reproduced: bufsize=0 makes stdin a raw FileIO, whose write returns a partial
+    # count when a signal with a Python handler arrives mid-write.
+    import signal
+
+    store = FakeStore()
+    names = [f"secret-{i}" for i in range(400)]
+    for name in names:
+        store.set(name, "v" * 500)
+    reader = "import sys, time; time.sleep(0.3); data = sys.stdin.buffer.read(); sys.stdout.write(str(len(data)))"
+    previous = signal.signal(signal.SIGALRM, lambda *_: None)
+    signal.setitimer(signal.ITIMER_REAL, 0.05, 0.05)
+    try:
+        with FakeWriter(protector, names, store) as writer, subprocess.Popen([sys.executable, "-I", "-c", reader], stdin=subprocess.PIPE,
+                                                                             stdout=subprocess.PIPE, bufsize=0) as child:
+            writer.pull_secrets()
+            assert child.stdin is not None
+            expected = len(writer._tar_secret_files())
+            writer.write_protected_secret_files_to_stream(child.stdin)
+            child.stdin.close()
+            received = int(child.communicate()[0])
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert child.returncode == 0
+    assert received == expected

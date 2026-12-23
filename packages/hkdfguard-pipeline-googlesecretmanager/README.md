@@ -37,7 +37,7 @@ package only reads.
   Manager Secret Accessor role), never a list permission. IDs are 1-255 ASCII letters, digits,
   hyphens and underscores; any other is refused with `ValueError` when the writer is made.
 - **Answers.** A secret that doesn't exist or has no versions (`NOT_FOUND`), or whose payload is
-  empty, is reported missing. A payload that isn't UTF-8 text is refused with
+  empty, is reported missing (`KeyNotFoundError`), and then nothing is written unless the writer was made with `allow_partial=True`. A payload that isn't UTF-8 text is refused with
   `InvalidSecretDataError`: the protector encrypts text. A payload whose CRC32C doesn't match the
   checksum Google returns, or a response naming a different secret, is refused with
   `CryptographicError`. Any other failure raises the client's `GoogleAPICallError` (or

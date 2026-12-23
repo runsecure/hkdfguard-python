@@ -113,7 +113,7 @@ So that one file name can come from only one secret, the writer refuses a name t
 
 A `_` anywhere else is fine: `orders_db/api_key#value_1` is `orders_db__api_key__value_1`. The
 writer also refuses a name whose file name `FilePerSecretCache` can't read (`[A-Za-z0-9-_.]`, 1 to
-255 characters, not starting with `.`), and any two names in one list with the same file name,
+255 characters, neither starting nor ending with `.`, and not a Windows device name such as `CON` or `com1.txt`), and any two names in one list with the same file name,
 ignoring case.
 
 One pair still makes the same file: `a/b` (the secret at the path `a/b`) and `a#b` (the key `b`

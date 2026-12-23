@@ -38,7 +38,7 @@ only reads.
   Names are 1-127 ASCII letters, digits and hyphens; any other is refused with `ValueError` when the
   writer is made. Key Vault compares names ignoring case, and so do file names, so two names
   differing only in case are refused too.
-- **Answers.** A secret that doesn't exist (404) or is empty is reported missing. Any other failure
+- **Answers.** A secret that doesn't exist (404) or is empty is reported missing (`KeyNotFoundError`), and then nothing is written unless the writer was made with `allow_partial=True`. Any other failure
   raises the Azure SDK's exception - `HttpResponseError` (with its `status_code`),
   `ClientAuthenticationError`, `ServiceRequestError` - and nothing is kept; a response body that
   can't be trusted as Key Vault's raises `InvalidSecretDataError`.

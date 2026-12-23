@@ -19,6 +19,7 @@ from hkdfguard.abstractions import (
     Utf8,
     WritableBuffer,
 )
+from hkdfguard.abstractions._streams import drain_all, write_all
 from hkdfguard.cryptoprovider.managed._in_memory import open_value, seal
 from hkdfguard.cryptoprovider.managed._random import random_key
 from hkdfguard.cryptoprovider.managed._session import KEY_LENGTH, AeadCryptoSession, EncryptionBudget, create_session
@@ -187,7 +188,8 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
         """Writes the DEK's base64 - never ``K_chacha`` - with no line ending, as ``hkdfguard wrap
         --dek-stdin`` and ``hkdfguard seal-dek --dek-stdin`` read it. Encoded afresh, straight from a copy of the DEK into a ``bytearray`` of its own - never
         through a ``str``, nor the buffer :meth:`get_key_as_base64` returns - which is zeroed once
-        the write and flush return or raise. What ``destination`` buffers is its own (see
+        the write and flush return or raise. Written whole: a raw pipe's
+        short write is continued (:func:`~hkdfguard.abstractions._streams.write_all`). What ``destination`` buffers is its own (see
         :class:`~hkdfguard.abstractions.BinaryDestination`).
 
         :raises TypeError: ``destination`` is ``None``
@@ -197,14 +199,15 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
             raise TypeError("destination must not be None.")
         ascii_key = self._encode_key()
         try:
-            destination.write(ascii_key)
+            write_all(destination, ascii_key)
             destination.flush()
         finally:
             ArrayUtility.zero_memory(ascii_key)
 
     async def write_dek_async(self, destination: AsyncBinaryDestination) -> None:
         """:meth:`write_dek`, drained rather than flushed. The ``bytearray`` is zeroed once the
-        drain completes, fails or is cancelled.
+        stream's transport has handed every byte on (not just once ``drain`` returns, which may leave
+        it queued), or the drain fails or is cancelled.
 
         :raises TypeError: ``destination`` is ``None``
         :raises ObjectClosedError: the protector has been closed; nothing is written
@@ -214,7 +217,7 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
         ascii_key = self._encode_key()
         try:
             destination.write(ascii_key)
-            await destination.drain()
+            await drain_all(destination)
         finally:
             ArrayUtility.zero_memory(ascii_key)
 

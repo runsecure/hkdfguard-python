@@ -489,7 +489,7 @@ system's administrators and the principals the `KeyFileTrust` adds. Add the acco
 secrets, never the one the application runs as: one that can rewrite its own secrets can be made to
 roll one back.
 
-A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, not starting with `.`, so it
+A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, neither starting nor ending with `.`, and not a Windows device name such as `CON` or `com1.txt`, so it
 can't reach outside the folder. Any other name (for example `ConnectionStrings:Admin`), a missing or
 empty file and a missing folder all return 0, so the cache can sit in a `ProtectedCacheCollection`
 beside other sources - ahead of any remote one; a missing secret isn't remembered, so a file added
@@ -617,6 +617,8 @@ with (PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.CHACHA20_P
                           stdin=subprocess.PIPE, bufsize=0) as wrap:
         protector.write_dek(wrap.stdin)
         wrap.stdin.close()
+    if wrap.returncode != 0:  # the DEK only counts as delivered if hkdfguard says so
+        raise RuntimeError(f"hkdfguard wrap failed with exit code {wrap.returncode}.")
     # ... and deploy the host's key_files entry with it, so the two can't drift apart.
     key_files_entry = {"version": protector.key_version, "path": key_file, "algorithm": protector.algorithm.name}
 ```
@@ -631,7 +633,8 @@ async def deliver() -> None:
                                                "-C", "/etc/myapp/secrets", stdin=asyncio.subprocess.PIPE)
     await writer.write_protected_secret_files_async(ssh.stdin)  # or write_protected_secret_files_to_stream(popen.stdin)
     ssh.stdin.close()
-    await ssh.wait()
+    if await ssh.wait() != 0:  # a tar that stopped part-way unpacked part of the set
+        raise RuntimeError(f"The remote tar failed with exit code {ssh.returncode}.")
 ```
 
 The archive is PAX, which GNU tar and bsdtar (macOS, Windows' `tar.exe`) both read: one regular file
@@ -641,7 +644,17 @@ platform's line ending, file-name order, no escaping of `+`), so either port's f
 The DEK goes to `hkdfguard wrap` or `seal-dek` the same way, from a `bytearray` zeroed once written - never a `str`:
 `write_dek(popen.stdin)` or `await write_dek_async(process.stdin)`. Open a `Popen` pipe with
 `bufsize=0`, so the key isn't copied into a buffer of Popen's own; an asyncio transport copies what
-it is given until it is sent, which this library can't zero.
+it is given until it is sent, which this library can't zero. A raw pipe may take only part of a
+write when a signal arrives; the writes carry on until every byte is taken. Check the child's exit
+code all the same: only it knows whether what it read was whole.
+
+A set is delivered whole or not at all. When `pull_secrets` finds no value for some of the secrets
+named, it raises `KeyNotFoundError`, and every write refuses the incomplete set with `RuntimeError`,
+so a host never runs with some secrets missing - unless the writer was made with
+`allow_partial=True`. `write_protected_secret_files` writes every file to a temporary name and
+flushes it to disk before moving any into place, so a run that fails part-way (a full disk, say)
+leaves the folder's last release as it was. The folder must be a folder itself, not a symbolic link,
+and on Linux and macOS belong to the user writing or to root; a new one is created `rwxr-xr-x`.
 
 A name is the store's name for a secret, optionally followed by `#` and a key of the JSON object it
 holds; each secret is read once however many of its keys are listed. Its file name is the name with

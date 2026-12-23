@@ -44,7 +44,7 @@ only reads.
   `.`, no segment `.` or `..`, at most 512 characters, such as `ConnectionStrings:Admin` - is refused
   with `ValueError` when the writer is made.
 - **Answers.** A secret that doesn't exist (404 with Vault's empty error list), whose latest version is deleted, or
-  that has no such key, is reported missing. Any other answer raises `VaultRequestError` with Vault's
+  that has no such key, is reported missing (`KeyNotFoundError`), and then nothing is written unless the writer was made with `allow_partial=True`. Any other answer raises `VaultRequestError` with Vault's
   status and errors, never the token: 403, a 404 naming an error (no such mount) or without Vault's shape (a gateway's `{"message": ...}`), a redirect, which
   is never followed. Transient failures (no answer, a connection lost mid-response, a timed-out
   attempt, 429, a 5xx other than 501) are retried `retry_count` times (3-10), backing off from

@@ -655,6 +655,68 @@ class RecordingStdin:
         self.drained = True
 
 
+class ShortWritingStdin(RecordingStdin):
+    """A raw pipe interrupted by a signal: takes at most ``chunk`` bytes a write, and says so."""
+
+    def __init__(self, chunk: int) -> None:
+        super().__init__()
+        self.chunk = chunk
+
+    def write(self, data: bytearray, /) -> int:  # type: ignore[override]
+        taken = bytes(memoryview(data)[:self.chunk])
+        self.data += taken
+        return len(taken)
+
+
+def test_pipeline_write_dek_continues_a_short_write_until_the_whole_key_is_written() -> None:
+    key = os.urandom(32)
+    with pipeline(dek=bytearray(key)) as protector:
+        stdin = ShortWritingStdin(5)
+        protector.write_dek(stdin)
+    assert bytes(stdin.data) == base64.b64encode(key)
+
+
+class QueuingTransport:
+    """A transport that holds the caller's buffer by reference until the loop gets round to it - as
+    an event loop other than asyncio's might - and reports what it still holds."""
+
+    def __init__(self) -> None:
+        self.queued: list[memoryview] = []
+        self.sent = bytearray()
+
+    def get_write_buffer_size(self) -> int:
+        return sum(len(view) for view in self.queued)
+
+    def is_closing(self) -> bool:
+        return False
+
+    def send_later(self) -> None:
+        for view in self.queued:
+            self.sent += view
+        self.queued.clear()
+
+
+class QueuingStdin:
+    def __init__(self) -> None:
+        self.transport = QueuingTransport()
+
+    def write(self, data: bytearray, /) -> None:
+        self.transport.queued.append(memoryview(data))
+        asyncio.get_running_loop().call_later(0.05, self.transport.send_later)
+
+    async def drain(self) -> None:
+        # Below the high-water mark: returns at once, as asyncio's drain does for 44 bytes.
+        pass
+
+
+def test_pipeline_write_dek_async_waits_for_the_transport_before_zeroing() -> None:
+    key = os.urandom(32)
+    with pipeline(dek=bytearray(key)) as protector:
+        stdin = QueuingStdin()
+        asyncio.run(protector.write_dek_async(stdin))
+    assert bytes(stdin.transport.sent) == base64.b64encode(key)
+
+
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_pipeline_write_dek_writes_the_base64_dek_as_ascii_without_a_line_ending_from_a_buffer_it_zeroes(algorithm: AeadAlgorithm) -> None:
     key = os.urandom(32)

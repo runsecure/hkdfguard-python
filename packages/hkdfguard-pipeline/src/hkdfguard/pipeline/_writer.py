@@ -8,6 +8,7 @@ import io
 import json
 import os
 import secrets
+import stat
 import sys
 import tarfile
 import time
@@ -26,12 +27,15 @@ from hkdfguard.abstractions import (
     Utf8,
     WritableBuffer,
 )
+from hkdfguard.abstractions._streams import write_all
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError, SecretJsonBody, SecretValueReceiver
 
 _KEY_SEPARATOR: Final = "#"
 _FILE_NAME_SEPARATOR: Final = "__"
 _JSON_INDENT: Final = "  "
 _SECRET_FILE_MODE: Final = 0o644
+_FOLDER_MODE: Final = 0o755
+_FILE_ATTRIBUTE_REPARSE_POINT: Final = 0x400
 """rw-r--r--: what each file in a tar archive is unpacked as, and what a written file is created as."""
 
 
@@ -105,13 +109,15 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
     """Replaces each ``/`` and ``#`` of a secret name in its file name."""
 
     def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], is_valid_secret_name: Callable[[str], bool],
-                 default_key: str | None = None) -> None:
+                 default_key: str | None = None, *, allow_partial: bool = False) -> None:
         """:param protector: encrypts every value read. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a name with the key to read after ``#`` if
             any. Copied: a later change to the sequence isn't seen.
         :param is_valid_secret_name: whether the store can hold a secret by a name, before any ``#``
         :param default_key: the key a name without one reads, for a store whose secrets are all sets
             of keys (HashiCorp Vault's KV); ``None`` when such a name reads the secret's whole value
+        :param allow_partial: whether the secrets a pull found may be written when it found no
+            value for some of them (:meth:`pull_secrets` raised :class:`KeyNotFoundError`); by default they may not
         :raises TypeError: ``protector``, ``secret_names`` or ``is_valid_secret_name`` is ``None``,
             ``secret_names`` is a ``str`` rather than a sequence of them, or holds something other
             than a ``str`` or ``None``
@@ -138,6 +144,9 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
         # on Windows and macOS, so two differing only in case are refused as one.
         self._protected_secrets = _FileNames()
         self._pulled = False
+        self._allow_partial = bool(allow_partial)
+        # How many of the secrets named the last pull found no value for.
+        self._missing = 0
 
     @property
     def protected_secrets(self) -> Mapping[str, str]:
@@ -164,7 +173,8 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
         answered every read.
 
         :raises KeyNotFoundError: a secret doesn't exist, or has no such key, or its value there is
-            empty or isn't a value; every other secret is kept
+            empty or isn't a value; every other secret is kept in :attr:`protected_secrets`, but
+            the write methods refuse the incomplete set unless the writer allows partial sets
         :raises InvalidSecretDataError: a value isn't UTF-8 text, or a secret holding a JSON object
             names a key twice; nothing is kept
 
@@ -197,10 +207,13 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
         """Writes every secret in :attr:`protected_secrets` as a file in ``folder_path``, creating the
         folder if it doesn't exist: the file named for it, holding its encrypted, formatted value as
         UTF-8, with no byte order mark. A file already there by that name is replaced, unless
-        ``replace_existing`` is false; any other file is left as it is. Each file is written whole to
-        a temporary file beside it and then renamed over it, so a reader - or a write that fails
-        part-way - never leaves it half written. Files are created ``rw-r--r--`` (less whatever the
-        umask removes), as the tar archive unpacks them.
+        ``replace_existing`` is false; any other file is left as it is. Every file is first written
+        whole to a temporary file beside it and flushed to disk, and only then is each renamed over
+        its own, so a reader never sees a file half written, and a write that fails before the
+        renames - a full disk, say - leaves the folder as it was. Files are created ``rw-r--r--``
+        (less whatever the umask removes), as the tar archive unpacks them, and a new folder
+        ``rwxr-xr-x``. A folder that is a symbolic link or junction, or on Linux and macOS belongs to
+        neither this user nor root, is refused: one planted there would redirect the writes.
 
         Pass ``replace_existing=False`` for a folder that more than one run, or more than one writer,
         writes into. Then nothing is written if any of the files is already there - as a file, a
@@ -218,9 +231,11 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
             default) or refused
         :raises TypeError: ``folder_path`` is ``None``
         :raises ValueError: ``folder_path`` is empty
-        :raises RuntimeError: no pull has completed
+        :raises RuntimeError: no pull has completed, or the last one left secrets missing and the
+            writer doesn't allow partial sets
         :raises FileExistsError: ``replace_existing`` is false and a file is already there; the
             message names every one found
+        :raises PermissionError: the folder is a link or junction, or belongs to another user
         :raises OSError: the folder or a file couldn't be written
         """
         if folder_path is None:
@@ -229,16 +244,15 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
             raise ValueError("The folder path is empty.")
         self._require_pulled()
 
-        folder = os.path.abspath(folder_path)
-        os.makedirs(folder, exist_ok=True)
-        if not replace_existing:
-            # Checked first, so a refused run writes nothing; the move in _write_atomically refuses
-            # a file that appears in the meantime.
-            existing = sorted(entry for entry in os.listdir(folder) if entry in self._protected_secrets)
-            if existing:
-                raise FileExistsError(f"'{folder}' already holds {', '.join(existing)}: nothing was written, since replacing a file isn't allowed.")
-        for file_name, value in self._protected_secrets.items():
-            _write_atomically(os.path.join(folder, file_name), value.encode("utf-8"), replace=replace_existing)
+        with _Folder(os.path.abspath(folder_path)) as folder:
+            if not replace_existing:
+                # Checked first, so a refused run writes nothing; the move refuses a file that
+                # appears in the meantime.
+                existing = sorted(entry for entry in folder.names() if entry in self._protected_secrets)
+                if existing:
+                    raise FileExistsError(f"'{folder.path}' already holds {', '.join(existing)}: nothing was written, since replacing a file "
+                                          "isn't allowed.")
+            _write_files(folder, [(name, value.encode("utf-8")) for name, value in self._protected_secrets.items()], replace=replace_existing)
 
     def write_json_secrets(self, file_path: str | os.PathLike[str]) -> None:
         """Writes every secret in :attr:`protected_secrets` to one JSON file at ``file_path``,
@@ -246,7 +260,9 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
         name mapped to its encrypted, formatted value, in file-name order (ordinal), as UTF-8 without
         a byte order mark. A file already there is replaced. Each value is bound to its member's name
         - ``decrypt(value, name)`` - as it is to its file name in :meth:`write_protected_secret_files`;
-        ``JsonSecretsFileReadOnlyCache`` (``hkdfguard-cache-jsonsecretsfile``) reads the file.
+        ``JsonSecretsFileReadOnlyCache`` (``hkdfguard-cache-jsonsecretsfile``) reads the file. It is
+        written whole to a temporary file beside it, flushed to disk and renamed over it; its folder
+        is checked and created as :meth:`write_protected_secret_files`'s is.
 
         The layout is .NET's ``Utf8JsonWriter``'s, indented, byte for byte: ``{``, then each member on
         a line of its own indented by two spaces - ``"name": "value"``, separated by commas - then
@@ -258,7 +274,9 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
         :param file_path: the file to write, absolute or relative to the working directory
         :raises TypeError: ``file_path`` is ``None``
         :raises ValueError: ``file_path`` is empty
-        :raises RuntimeError: no pull has completed
+        :raises RuntimeError: no pull has completed, or the last one left secrets missing and the
+            writer doesn't allow partial sets
+        :raises PermissionError: the folder is a link or junction, or belongs to another user
         :raises OSError: the folder or the file couldn't be written
         """
         if file_path is None:
@@ -268,8 +286,8 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
         self._require_pulled()
 
         path = os.path.abspath(file_path)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        _write_atomically(path, self._json_secrets())
+        with _Folder(os.path.dirname(path)) as folder:
+            _write_files(folder, [(os.path.basename(path), self._json_secrets())], replace=True)
 
     def write_protected_secret_files_to_stream(self, destination: BinaryDestination) -> None:
         """Writes every secret in :attr:`protected_secrets` to ``destination`` as a tar archive of
@@ -288,13 +306,14 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
 
         :param destination: where to write the archive: a process's standard input
         :raises TypeError: ``destination`` is ``None``
-        :raises RuntimeError: no pull has completed
+        :raises RuntimeError: no pull has completed, or the last one left secrets missing and the
+            writer doesn't allow partial sets
         """
         if destination is None:
             raise TypeError("destination must not be None.")
         self._require_pulled()
 
-        destination.write(self._tar_secret_files())
+        write_all(destination, self._tar_secret_files())
         destination.flush()
 
     async def write_protected_secret_files_async(self, destination: AsyncBinaryDestination) -> None:
@@ -304,7 +323,8 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
 
         :param destination: where to write the archive: a process's standard input
         :raises TypeError: ``destination`` is ``None``
-        :raises RuntimeError: no pull has completed
+        :raises RuntimeError: no pull has completed, or the last one left secrets missing and the
+            writer doesn't allow partial sets
         """
         if destination is None:
             raise TypeError("destination must not be None.")
@@ -321,13 +341,14 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
 
         :param destination: where to write the JSON: a process's standard input
         :raises TypeError: ``destination`` is ``None``
-        :raises RuntimeError: no pull has completed
+        :raises RuntimeError: no pull has completed, or the last one left secrets missing and the
+            writer doesn't allow partial sets
         """
         if destination is None:
             raise TypeError("destination must not be None.")
         self._require_pulled()
 
-        destination.write(self._json_secrets())
+        write_all(destination, self._json_secrets())
         destination.flush()
 
     async def write_json_secrets_async(self, destination: AsyncBinaryDestination) -> None:
@@ -337,7 +358,8 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
 
         :param destination: where to write the JSON: a process's standard input
         :raises TypeError: ``destination`` is ``None``
-        :raises RuntimeError: no pull has completed
+        :raises RuntimeError: no pull has completed, or the last one left secrets missing and the
+            writer doesn't allow partial sets
         """
         if destination is None:
             raise TypeError("destination must not be None.")
@@ -434,6 +456,10 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
     def _require_pulled(self) -> None:
         if not self._pulled:
             raise RuntimeError("No secrets have been pulled: call pull_secrets first.")
+        if self._missing and not self._allow_partial:
+            raise RuntimeError(f"The last pull found no value for {self._missing} of the secrets named, so the set is incomplete and isn't "
+                               "written: a host would run with some secrets missing. Fix the store and pull again, or make the writer with "
+                               "allow_partial=True to deliver what was found.")
 
     def _sorted_secrets(self) -> list[tuple[str, str]]:
         # In file-name order: ordinal, as .NET's StringComparer.Ordinal sorts them (file names are ASCII).
@@ -464,6 +490,7 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
     def _start_pull(self) -> None:
         self._protected_secrets.clear()
         self._pulled = False
+        self._missing = 0
 
     def _finish_pull(self, pulled: dict[str, str]) -> None:
         for file_name, value in pulled.items():
@@ -471,6 +498,7 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
         self._pulled = True
 
         missing = [request.secret_name for requests in self._requests.values() for request in requests if request.file_name not in pulled]
+        self._missing = len(missing)
         if missing:
             raise KeyNotFoundError(f"The secret store holds no value for: {', '.join(missing)}.")
 
@@ -495,7 +523,8 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
                 raise ValueError(f"'{secret_name}' {reason}, so its file name '{file_name}' could also be another secret's.")
             if not FilePerSecretCache.is_valid_name(file_name):
                 raise ValueError(f"'{secret_name}' can't be written as a file: its file name '{file_name}' must be "
-                                 f"1-{FilePerSecretCache.MAX_NAME_LENGTH} ASCII letters, digits, '-', '_' and '.', not starting with '.'.")
+                                 f"1-{FilePerSecretCache.MAX_NAME_LENGTH} ASCII letters, digits, '-', '_' and '.', neither starting nor ending "
+                                 "with '.', and not a Windows device name (CON, PRN, AUX, NUL, COM0-9, LPT0-9).")
             # File names are ASCII, so lower() folds exactly their ASCII case.
             if file_name.lower() in file_names:
                 raise ValueError(f"'{secret_name}' would be written as '{file_name}', as another secret named is.")
@@ -522,38 +551,140 @@ def _ambiguous_file_name_reason(secret_name: str, name: str, key: str | None) ->
     return None
 
 
-def _write_atomically(path: str, data: Buffer, *, replace: bool = True) -> None:
-    """Writes ``data`` to ``path`` whole or not at all: to a new file beside it, flushed to disk, then
-    moved to ``path``. With ``replace``, the move renames over whatever is there (``os.replace``,
-    atomic on one file system); without it, it refuses anything already at ``path`` - a file, a
-    folder, a link, dangling or not - with :class:`FileExistsError`, even one that appeared after the
-    caller checked. The temporary file has a short random name starting with ``.``, which
-    FilePerSecretCache never reads, so a name near the file system's limit still has room for it. It
-    is created exclusively, never through a link, and removed if anything fails. ``path`` is absolute."""
-    shown = path
-    path = _extended_length(path)
-    folder = os.path.dirname(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    while True:
-        temporary = os.path.join(folder, f".{secrets.token_hex(16)}.tmp")
+class _Folder:
+    """A folder the writer writes into, checked once and then written through. On Linux and macOS it is
+    opened (``O_DIRECTORY | O_NOFOLLOW``) and every file is created, renamed and removed relative to
+    that descriptor, so the folder checked is the one written, whatever happens to its path meanwhile.
+    Windows has no such calls, so its path is used, in extended-length form.
+
+    Refused: a folder that is a symbolic link or junction - one planted there would send the writes
+    elsewhere - and, on Linux and macOS, one owned by anyone but the current user or root, who could
+    otherwise swap its files. A folder that doesn't exist is created ``rwxr-xr-x`` (less the umask)."""
+
+    def __init__(self, path: str) -> None:
+        """:param path: the folder, absolute
+        :raises PermissionError: it is a link, or (POSIX) owned by someone else
+        :raises NotADirectoryError: it isn't a folder
+        :raises OSError: it couldn't be created or opened
+        """
+        self.path = path
+        self._fd: int | None = None
+        os.makedirs(path, mode=_FOLDER_MODE, exist_ok=True)
+        if sys.platform == "win32":
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+                raise PermissionError(f"'{path}' is a link or junction: the secrets are written only into a folder itself.")
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError(f"'{path}' isn't a folder.")
+            return
         try:
-            descriptor = os.open(temporary, flags, _SECRET_FILE_MODE)
-            break
-        except FileExistsError:
-            continue
-    try:
-        with os.fdopen(descriptor, "wb") as file:
-            file.write(data)
-            file.flush()
-            os.fsync(file.fileno())
-        if replace:
-            os.replace(temporary, path)
-        else:
-            _move_without_replacing(temporary, path, shown)
-    except BaseException:
+            self._fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as error:
+            if os.path.islink(path):
+                raise PermissionError(f"'{path}' is a symbolic link: the secrets are written only into a folder itself.") from error
+            raise
+        try:
+            info = os.fstat(self._fd)
+            if info.st_uid not in {os.geteuid(), 0}:
+                raise PermissionError(f"'{path}' belongs to another user (uid {info.st_uid}), who could replace the secrets' files: "
+                                      "write them into a folder of this user's or root's.")
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self) -> _Folder:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+    def names(self) -> list[str]:
+        """The names of the entries in the folder."""
+        return os.listdir(self._fd if self._fd is not None else _extended_length(self.path))
+
+    def stage(self, data: Buffer) -> str:
+        """Writes ``data`` to a new file in the folder, flushed to disk, and returns its name: a short
+        random one starting with ``.``, which FilePerSecretCache never reads, so a name near the file
+        system's limit still has room for it. Created exclusively, never through a link, and removed
+        if writing it fails."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        while True:
+            temporary = f".{secrets.token_hex(16)}.tmp"
+            try:
+                descriptor = self._open(temporary, flags)
+                break
+            except FileExistsError:
+                continue
+        try:
+            with os.fdopen(descriptor, "wb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+        except BaseException:
+            self.discard(temporary)
+            raise
+        return temporary
+
+    def commit(self, temporary: str, name: str, *, replace: bool) -> None:
+        """Moves the staged file ``temporary`` to ``name``. With ``replace``, it renames over whatever
+        is there (atomic on one file system); without, it refuses anything already there - a file, a
+        folder, a link, dangling or not - with :class:`FileExistsError`, even one that appeared after
+        the caller checked. On Windows ``os.rename`` already refuses an existing destination; on Linux
+        and macOS a rename never does, so the file is hard-linked at ``name`` - which fails,
+        atomically, if any entry is there - and then unlinked from ``temporary``."""
+        try:
+            if self._fd is not None:
+                if replace:
+                    os.replace(temporary, name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
+                else:
+                    os.link(temporary, name, src_dir_fd=self._fd, dst_dir_fd=self._fd, follow_symlinks=False)
+                    os.remove(temporary, dir_fd=self._fd)
+                return
+            source, destination = (_extended_length(os.path.join(self.path, entry)) for entry in (temporary, name))
+            if replace:
+                os.replace(source, destination)
+            else:
+                os.rename(source, destination)
+        except FileExistsError as error:
+            shown = os.path.join(self.path, name)
+            raise FileExistsError(error.errno, f"'{shown}' appeared while the secrets were written: nothing replaces it, "
+                                  "since replacing a file isn't allowed.", shown) from error
+
+    def discard(self, temporary: str) -> None:
+        """Removes the staged file ``temporary``, if it is still there."""
         with contextlib.suppress(OSError):
-            os.remove(temporary)
-        raise
+            if self._fd is not None:
+                os.remove(temporary, dir_fd=self._fd)
+            else:
+                os.remove(_extended_length(os.path.join(self.path, temporary)))
+
+    def _open(self, name: str, flags: int) -> int:
+        if self._fd is not None:
+            return os.open(name, flags, _SECRET_FILE_MODE, dir_fd=self._fd)
+        return os.open(_extended_length(os.path.join(self.path, name)), flags, _SECRET_FILE_MODE)
+
+
+def _write_files(folder: _Folder, files: Sequence[tuple[str, Buffer]], *, replace: bool) -> None:
+    """Writes each ``(name, data)`` of ``files`` into ``folder`` whole or not at all: every one staged
+    and flushed to disk first, then each moved to its name. A failure while staging - a full disk, say
+    - removes every staged file and leaves the folder as it was. Only the moves, which seldom fail,
+    can leave part of the set moved (``replace=False`` refusing a file that appeared, say)."""
+    staged: list[tuple[str, str]] = []
+    try:
+        for name, data in files:
+            staged.append((folder.stage(data), name))
+        while staged:
+            temporary, name = staged[0]
+            folder.commit(temporary, name, replace=replace)
+            staged.pop(0)
+    finally:
+        for temporary, _ in staged:
+            folder.discard(temporary)
 
 
 def _extended_length(path: str, platform: str = sys.platform) -> str:
@@ -566,23 +697,6 @@ def _extended_length(path: str, platform: str = sys.platform) -> str:
     if path.startswith("\\\\"):
         return "\\\\?\\UNC\\" + path[2:]
     return "\\\\?\\" + path
-
-
-def _move_without_replacing(source: str, destination: str, shown: str | None = None) -> None:
-    """Moves ``source`` to ``destination``, refusing anything already there with
-    :class:`FileExistsError`. On Windows ``os.rename`` already refuses an existing destination. On
-    Linux and macOS a rename never refuses, so the file is hard-linked at ``destination`` - which
-    fails, atomically, if any entry is there - and then unlinked from ``source``."""
-    try:
-        if sys.platform == "win32":
-            os.rename(source, destination)
-        else:
-            os.link(source, destination)
-            os.remove(source)
-    except FileExistsError as error:
-        shown = destination if shown is None else shown
-        raise FileExistsError(error.errno, f"'{shown}' appeared while the secrets were written: nothing replaces it, "
-                              "since replacing a file isn't allowed.", shown) from error
 
 
 def _json_string(text: str) -> str:

@@ -307,6 +307,26 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   service. List the host in `redirect_hosts` to follow it to any port.
 - **`VaultClient` JSON limits.** A response is read into at most a million JSON values, and a
   number whose exponent `Decimal` can't hold raises `VaultJsonError`, not `decimal.InvalidOperation`.
+- **A pipeline delivers a set whole or not at all.** After a pull that found values missing, every
+  write method of `SecretPipelineWriter` and the store writers raised nothing and delivered the
+  rest. They now raise `RuntimeError`. Pass `allow_partial=True` to a writer to deliver what was
+  found, as before.
+- **`write_protected_secret_files` stages every file first.** Every file is written to a temporary
+  name and flushed to disk before any is renamed into place, so a run that fails part-way, such as
+  on a full disk, leaves the folder's last release as it was. The folder is refused with
+  `PermissionError` if it is a symbolic link or junction, or on Linux and macOS belongs to neither
+  the user writing nor root. A new folder is created `rwxr-xr-x` whatever the umask, and the files
+  are written and renamed relative to the folder opened, so a link swapped in meanwhile can't
+  redirect them.
+- **Short writes to a stream are finished.** A raw pipe (`Popen(..., bufsize=0).stdin`) can take
+  only part of a write when a signal arrives, and the archive, JSON or DEK lost the rest. The
+  `..._to_stream` methods and `PipelineDataProtector.write_dek` now write until every byte is taken,
+  and raise `OSError` if the stream takes none. `write_dek_async` waits for the transport to send
+  the DEK before zeroing it. The README examples now check the child's exit code.
+- **Windows device names are refused as secret file names.** `FilePerSecretCache.is_valid_name` and
+  the pipeline writers now also refuse a name ending in `.`, and `CON`, `PRN`, `AUX`, `NUL`,
+  `COM0`-`COM9` and `LPT0`-`LPT9`, in any case and with any extension (`aux.txt`), on every
+  platform, matching .NET.
 - **macOS checks the native library's revocation.** After the signature check, the loader runs it
   again with `kSecCSEnforceRevocationChecks`. A signing certificate or notarization macOS reports
   revoked is refused; any other result, such as no network, lets the library load, as on Windows.

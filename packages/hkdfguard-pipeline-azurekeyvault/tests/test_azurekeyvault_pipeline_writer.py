@@ -182,8 +182,10 @@ class TestAzureKeyVaultSecretPipelineWriter(SecretPipelineWriterContract):
         self.vault = SecretsHttpStub()
 
     # No key ring anywhere: the only key is the protector's.
-    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str]) -> abstractions.SecretPipelineWriter:
-        return self.create(protector, secret_names)
+    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+                           allow_partial: bool = False) -> abstractions.SecretPipelineWriter:
+        return AzureKeyVaultSecretPipelineWriter(VAULT, Credential(), protector, secret_names, client_options=self.vault.client_options(),
+                                                 allow_partial=allow_partial)
 
     def set_text(self, name: str, text: str) -> None:
         self.vault.set(name, text)

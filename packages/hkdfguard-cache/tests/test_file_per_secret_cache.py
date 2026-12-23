@@ -215,7 +215,9 @@ def test_a_folder_removed_after_construction_reports_every_secret_missing(folder
     assert run(cache.decrypt_async("item", bytearray(16))) == 0
 
 
-@pytest.mark.parametrize("name", ["", ".hidden", "..", "../item", "sub/item", "sub\\item", "db:password", "café", "item\n", "a" * 256])
+@pytest.mark.parametrize("name", ["", ".hidden", "..", "../item", "sub/item", "sub\\item", "db:password", "café", "item\n", "a" * 256,
+                                  # Windows opens a device for these, and drops a trailing '.': refused on every platform.
+                                  "item.", "CON", "con", "Nul", "aux.txt", "prn.tar.gz", "COM1", "com0", "lpt9.log", "LPT5"])
 def test_a_name_that_cant_be_a_file_name_is_missing_without_reading_outside_the_folder(folder: Path, ring: DefaultKeyRing, name: str) -> None:
     (folder / "sub").mkdir()
     write(folder, ring, "item", "value")
@@ -230,6 +232,9 @@ def test_a_name_that_cant_be_a_file_name_is_missing_without_reading_outside_the_
 
 def test_is_valid_name_accepts_up_to_max_name_length_of_letters_digits_and_punctuation() -> None:
     assert FilePerSecretCache.is_valid_name("Db-Password_v2.txt")
+    # Only the device names themselves, with or without an extension.
+    for name in ("console", "nul-device", "COM10", "LPT", "com", "auxiliary.txt", "my.con", "a.b"):
+        assert FilePerSecretCache.is_valid_name(name), name
     assert FilePerSecretCache.is_valid_name("a" * FilePerSecretCache.MAX_NAME_LENGTH)
     assert not FilePerSecretCache.is_valid_name("a" * (FilePerSecretCache.MAX_NAME_LENGTH + 1))
     assert not FilePerSecretCache.is_valid_name(None)

@@ -38,7 +38,7 @@ package only reads.
   but 1-512 ASCII letters, digits and `/_+=.@-` - or holding `+`, `=` or `@`, which no file name can,
   is refused with `ValueError` when the writer is made.
 - **Values.** A `SecretBinary` is refused with `InvalidSecretDataError`: the protector encrypts text.
-  A secret that doesn't exist (`ResourceNotFoundException`) or is empty is reported missing.
+  A secret that doesn't exist (`ResourceNotFoundException`) or is empty is reported missing (`KeyNotFoundError`), and then nothing is written unless the writer was made with `allow_partial=True`.
 - **Failures.** Anything else - access denied, a secret scheduled for deletion, AWS unreachable, no
   credentials - raises botocore's exception (`ClientError`, or the client's modeled subclass, or a
   `BotoCoreError`), and nothing is kept; a response body that can't be trusted as Secrets Manager's

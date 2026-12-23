@@ -218,8 +218,10 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
         self.vault.close()
 
     # No key ring anywhere: the token is a plain source, and the only key is the protector's.
-    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str]) -> abstractions.SecretPipelineWriter:
-        return self.create(protector, secret_names)
+    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+                           allow_partial: bool = False) -> abstractions.SecretPipelineWriter:
+        return HashiCorpVaultSecretPipelineWriter(self.vault.address, self.token, protector, secret_names,
+                                                  options=HashiCorpVaultPipelineOptions(retry_delay=timedelta(0)), allow_partial=allow_partial)
 
     # A name without a key reads the default key, "value".
     def set_text(self, name: str, text: str) -> None:
