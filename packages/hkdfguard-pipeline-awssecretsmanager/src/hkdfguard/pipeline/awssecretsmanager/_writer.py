@@ -91,18 +91,32 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
             region, credentials, timeouts and retries - which the caller keeps and closes; ``None``
             for a client of the writer's own, which :meth:`close` closes: botocore's defaults, which
             take the region and credentials from the environment or profile (and IRSA or EKS Pod
-            Identity on EKS). Credentials are resolved when a call is made, not here.
+            Identity on EKS). Credentials are resolved when a call is made, not here. Its endpoint
+            comes from the environment too: ``AWS_ENDPOINT_URL`` (or
+            ``AWS_ENDPOINT_URL_SECRETS_MANAGER``) or the profile's ``endpoint_url``, and its trust
+            store from ``AWS_CA_BUNDLE``, so whoever sets the writer's environment chooses where its
+            credentials and secrets go. One that isn't https is refused; give a client to use one.
         :raises TypeError: ``protector`` or ``secret_names`` is ``None``, or ``client`` has no
             botocore event system (``meta.events``) to register the capture on
         :raises ValueError: ``secret_names`` is empty, or holds ``None``, a name Secrets Manager can't
             hold (with a key), one whose file name isn't one FilePerSecretCache can read, or two with
             the same file name, in any case
+        :raises ValueError: no client was given, and the endpoint configured isn't https
         :raises botocore.exceptions.NoRegionError: no client was given, and no region is configured
         """
         super().__init__(protector, secret_names, self.is_valid_secret_name)
         owns_client = client is None
         if client is None:
             client = botocore.session.get_session().create_client("secretsmanager")
+            endpoint = str(getattr(client.meta, "endpoint_url", "") or "")
+            if not endpoint.lower().startswith("https://"):
+                close = getattr(client, "close", None)
+                if callable(close):
+                    close()
+                # Not quoted: an endpoint URL may hold credentials.
+                raise ValueError("The Secrets Manager endpoint configured (AWS_ENDPOINT_URL, AWS_ENDPOINT_URL_SECRETS_MANAGER or the profile's "
+                                 "endpoint_url) isn't https; the writer won't send credentials or read secrets over it. Pass a client "
+                                 "to use it deliberately.")
         events = getattr(getattr(client, "meta", None), "events", None)
         if events is None or not callable(getattr(events, "register_first", None)):
             raise TypeError("client must be a botocore client: it has no meta.events to take the secret out of each response on.")
@@ -176,5 +190,5 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
         # keeps them from being written under name.
         answered = response.get("Name") if isinstance(response, Mapping) else None
         if answered != name:
-            raise CryptographicError(f"Secrets Manager answered a request for secret '{name}' with '{answered}'.")
+            raise CryptographicError(f"Secrets Manager answered a request for secret {name!r} with {str(answered)[:256]!r}.")
         values.update(read)

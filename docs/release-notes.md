@@ -269,6 +269,22 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **`NativeSessionMemory.reserve` keeps a hard working-set limit hard.** It always set both limits
   soft, clearing a hard limit the process or its job had set. Each limit now stays the kind it was.
 
+- **Azure error responses can't carry a secret into an exception.** `SecretClient`'s
+  `HttpResponseError` quotes up to 2 KiB of a failed response, and the cache logs it. A hostile
+  endpoint's 203 holding `{"value": ...}` put the value in that text. Both capture policies now blank
+  a top-level `value` in every response they capture, whatever its status, and drop a body that
+  isn't a JSON object.
+- **Azure refuses `verify_challenge_resource`, `connection_verify` and a `vault_url` with a path.**
+  With the first turned off, a `vault_url` that isn't Key Vault's received the bearer token. The
+  cache and the writer now refuse both options, and a `vault_url` that isn't https, or holds a path,
+  query, fragment or credentials.
+- **The AWS writer's own client must use https.** It takes its endpoint from `AWS_ENDPOINT_URL`,
+  `AWS_ENDPOINT_URL_SECRETS_MANAGER` or the profile, and now refuses one that isn't https. A client
+  you pass is left to you.
+- **Names in error messages are quoted.** The cache's duplicate-name error and the AWS, Azure and
+  Google "answered a request for secret" errors are logged at ERROR, sensitive logging on or off.
+  They now quote names with `repr()`, so CR or LF can't forge a log line, and cut a store-supplied
+  name at 256 characters.
 - **Vault timeouts are deadlines.** A socket timeout bounds each read, so a Vault or proxy answering a
   byte at a time held a request far past its timeout (a 1-second timeout returned after 8 seconds).
   The client, the secret cache and the pipeline writer now shut the connection down at the deadline

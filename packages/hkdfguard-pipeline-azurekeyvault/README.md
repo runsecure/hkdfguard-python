@@ -47,7 +47,11 @@ only reads.
   `per_retry_policies`), copied, so the caller's mapping is left as it is. Options that would put a
   policy closer to the network than the writer's capture policy, or replace the pipeline, are refused:
   `policies`, `generated_client`, `authentication_policy`, `custom_hook_policy`, `raw_response_hook`,
-  `logging_policy` and `http_logging_policy`. On AKS, Microsoft Entra Workload Identity supplies the
+  `logging_policy`, `http_logging_policy`, `verify_challenge_resource` (which turned off lets a
+  `vault_url` that isn't Key Vault's receive the bearer token) and `connection_verify`. The
+  `vault_url` must be the vault's https address alone, with no path, query, fragment or credentials.
+  An error response's top-level `value` is blanked before `SecretClient` quotes the body in its
+  error, and a body that isn't a JSON object is dropped. On AKS, Microsoft Entra Workload Identity supplies the
   credential through `DefaultAzureCredential` or `WorkloadIdentityCredential`. The client is
   synchronous, so `pull_secrets_async` makes each call in a worker thread.
 

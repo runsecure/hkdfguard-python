@@ -148,5 +148,5 @@ class AwsSecretsManagerSecretCache(RemoteSecretCache):
         # it, since a fetch's values are kept only once it returns.
         answered = response.get("Name") if isinstance(response, Mapping) else None
         if answered != name:
-            raise CryptographicError(f"Secrets Manager answered a request for secret '{name}' with '{answered}'.")
+            raise CryptographicError(f"Secrets Manager answered a request for secret {name!r} with {str(answered)[:256]!r}.")
 

@@ -81,7 +81,7 @@ class ProtectedCache(ProtectedCacheBase, abstractions.ProtectedCache):
                 entry: KeyTrackingValue = self._encrypt_any(name, plaintext)
                 if only_if_absent:
                     if not self._put_entry_if_absent(name, entry):
-                        raise ValueError(f"An item with the name '{name}' has already been added.")
+                        raise ValueError(f"An item with the name {name!r} has already been added.")
                 else:
                     self._put_entry(name, entry)
                 _record_operation(operation, success=True)

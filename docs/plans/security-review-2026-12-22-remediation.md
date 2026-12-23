@@ -300,6 +300,14 @@ cap, retry and redirect changes.
 - **Endpoints.** Document that the AWS writer honours `AWS_ENDPOINT_URL` and `AWS_CA_BUNDLE`, and the
   Google writer any `api_endpoint`. Consider refusing `http://`.
 
+**Status: done.** L8: both Azure `_capture.py` copies blank a top-level `value` on every status
+(`_redact_refusal`, a discarding receiver), and drop a body that isn't a JSON object. L17: `!r`, and
+store-supplied names cut at 256 characters. Azure: `verify_challenge_resource` and
+`connection_verify` refused; `check_vault_url` refuses non-https, a path, query, fragment or
+credentials. Endpoints: the AWS writer's own client refuses a non-https endpoint; AWS and Google
+READMEs say who chooses the endpoint. AWS error responses aren't redacted: botocore keeps only the
+code and message of an error. Cross-port: .NET's Azure policy and options need the same.
+
 ## Group 9. Pipeline delivery
 
 **Findings:** L7, L18, L19, and these informational items: partial sets and `write_dek_async`.

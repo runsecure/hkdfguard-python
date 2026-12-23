@@ -30,7 +30,29 @@ _REFUSED_OPTIONS: Final = {
     "raw_response_hook": "it runs closer to the network than the capture policy, and would see every secret's value",
     "logging_policy": "it runs closer to the network than the capture policy, and could log every secret's value",
     "http_logging_policy": "it runs closer to the network than the capture policy, and could log every secret's value",
+    "verify_challenge_resource": "turned off, a vault_url that isn't Key Vault's could be handed the bearer token",
+    "connection_verify": "turned off or replaced, Key Vault's certificate wouldn't be verified as the system's trust store does",
 }
+
+
+def check_vault_url(vault_url: str) -> None:
+    """Refuses a ``vault_url`` that isn't a vault's address alone - ``https://<vault>.vault.azure.net/``,
+    a port allowed - since SecretClient sends its bearer token wherever the URL points, path and all.
+    The URL isn't quoted: it may hold credentials.
+
+    :raises ValueError: it isn't https, has no host, or holds credentials, a path, a query or a fragment
+    """
+    if not isinstance(vault_url, str):
+        raise TypeError("vault_url must be a str.")
+    try:
+        parts = urlsplit(vault_url.strip())
+        parts.port  # noqa: B018 - raises ValueError for one that isn't a port
+    except ValueError:
+        parts = None
+    if (parts is None or parts.scheme.lower() != "https" or not parts.hostname or parts.username is not None or parts.password is not None
+            or parts.path not in {"", "/"} or parts.query or parts.fragment or "?" in vault_url or "#" in vault_url):
+        raise ValueError("vault_url must be the vault's https address alone, such as https://my-vault.vault.azure.net/: "
+                         "no credentials, path, query or fragment.")
 
 _ASCII_LETTERS_DIGITS_HYPHEN: Final = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
 
@@ -99,7 +121,8 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
             ``http_logging_policy``.
         :raises TypeError: ``vault_url``, ``credential`` or ``key_ring`` is ``None``, or
             ``client_options`` isn't a mapping
-        :raises ValueError: ``vault_url`` is empty, or ``client_options`` names an option the cache
+        :raises ValueError: ``vault_url`` isn't a vault's https address alone (see
+            :func:`check_vault_url`), or ``client_options`` names an option the cache
             refuses
         """
         super().__init__(key_ring, SecretNameMatching.IGNORE_ASCII_CASE, logger)
@@ -110,6 +133,7 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
         if client_options is not None and not isinstance(client_options, Mapping):
             raise TypeError("client_options must be a mapping of keyword arguments.")
 
+        check_vault_url(vault_url)
         options = dict(client_options or {})
         for name, reason in _REFUSED_OPTIONS.items():
             if name in options:
@@ -147,7 +171,7 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
         # it returns.
         answered = _secret_name_of(getattr(secret, "id", None))
         if answered is None or answered.lower() != name.lower():
-            raise CryptographicError(f"Key Vault answered a request for secret '{name}' with '{answered or getattr(secret, 'id', None)}'.")
+            raise CryptographicError(f"Key Vault answered a request for secret {name!r} with {str(answered or getattr(secret, 'id', None))[:256]!r}.")
 
     def close(self) -> None:
         """Closes the cache's Key Vault client and its HTTP session. Values already cached stay readable."""

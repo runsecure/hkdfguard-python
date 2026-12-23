@@ -73,6 +73,8 @@ class SecretsHttpStub(BaseAdapter):
         self.fail_with: int | None = None
         # When set, an authorized Get Secret is answered with this body as it is.
         self.raw_body: str | None = None
+        # The status raw_body is answered with.
+        self.raw_status = 200
         # Compresses every 200 body with gzip, when the request accepts it.
         self.gzip = False
         self._lock = threading.Lock()
@@ -103,6 +105,8 @@ class SecretsHttpStub(BaseAdapter):
         if self.fail_with is not None:
             return self.error(request, self.fail_with, "Forbidden", stream)
         if self.raw_body is not None:
+            if self.raw_status != 200:
+                return self.respond(request, self.raw_status, self.raw_body.encode(), stream)
             return self.ok(request, self.raw_body, stream)
         value = self.secrets.get(name.lower())
         if value is None:
@@ -286,12 +290,35 @@ class TestAzureKeyVaultSecretPipelineWriter(SecretPipelineWriterContract):
             AzureKeyVaultSecretPipelineWriter(VAULT, None, self.protector, ["Item"])  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             AzureKeyVaultSecretPipelineWriter(VAULT, Credential(), self.protector, ["Item"], client_options=["x"])  # type: ignore[arg-type]
-        for refused in ("policies", "raw_response_hook", "logging_policy", "http_logging_policy", "authentication_policy", "credential"):
+        for refused in ("policies", "raw_response_hook", "logging_policy", "http_logging_policy", "authentication_policy", "credential",
+                        "verify_challenge_resource", "connection_verify"):
             with pytest.raises(ValueError, match=refused):
                 self.create(self.protector, ["Item"], self.vault.client_options(**{refused: object()}))
 
+        for url in ("http://kv1.vault.azure.net/", "https://kv1.vault.azure.net/secrets", "https://kv1.vault.azure.net/?x=1",
+                    "https://user:pw@kv1.vault.azure.net/"):
+            with pytest.raises(ValueError, match="https address alone") as raised:
+                AzureKeyVaultSecretPipelineWriter(url, Credential(), self.protector, ["Item"])
+            assert url not in str(raised.value)
+
         with AzureKeyVaultSecretPipelineWriter(VAULT, Credential(), self.protector, ["Item"]):
             pass
+
+    @pytest.mark.parametrize(("status", "body", "kept"), [
+        # A hostile endpoint's success that isn't 200, carrying the secret.
+        (203, '{"value":"s3cret-leak","id":"x"}', '"value":""'),
+        (500, '{"value":"s3cret-leak","error":{"code":"Boom","message":"broken"}}', "broken"),
+        # Not a JSON object, so it can't be redacted: dropped whole.
+        (500, "s3cret-leak in plain text", ""),
+        (502, '{"value":"s3cret-leak","value":"again"}', ""),
+    ])
+    def test_a_refusal_carrying_a_value_never_puts_it_in_the_error(self, status: int, body: str, kept: str) -> None:
+        self.vault.raw_body = body
+        self.vault.raw_status = status
+        with self.create(self.protector, ["Item"]) as writer, pytest.raises(HttpResponseError) as raised:
+            writer.pull_secrets()
+        assert "s3cret-leak" not in str(raised.value)
+        assert kept in str(raised.value)
 
     def test_the_applications_per_retry_policies_see_only_the_redacted_body(self) -> None:
         seen: list[str] = []

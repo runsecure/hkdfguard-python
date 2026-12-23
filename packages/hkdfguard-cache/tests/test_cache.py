@@ -148,6 +148,16 @@ def test_immutable_bytes_are_refused_because_they_cannot_be_zeroed(ring: Default
     assert cache.find_max_decrypted_length("item") is None
 
 
+def test_a_name_in_a_refusal_is_quoted_so_it_cant_forge_a_log_line(ring: DefaultKeyRing) -> None:
+    # The refusal is logged at ERROR and recorded on the span, sensitive logging on or off.
+    cache = ProtectedCache(ring)
+    cache.add("a\r\nERROR forged", bytearray(b"x"))
+    with pytest.raises(ValueError, match="already been added") as raised:
+        cache.add("a\r\nERROR forged", bytearray(b"y"))
+    assert "\n" not in str(raised.value) and "\r" not in str(raised.value)
+    assert "'a\\r\\nERROR forged'" in str(raised.value)
+
+
 def test_adding_a_name_twice_is_refused_whatever_the_ascii_case_and_keeps_the_first(ring: DefaultKeyRing) -> None:
     cache = ProtectedCache(ring)
     cache.add("Item", bytearray(b"original"))

@@ -30,7 +30,29 @@ _REFUSED_OPTIONS: Final = {
     "raw_response_hook": "it runs closer to the network than the capture policy, and would see every secret's value",
     "logging_policy": "it runs closer to the network than the capture policy, and could log every secret's value",
     "http_logging_policy": "it runs closer to the network than the capture policy, and could log every secret's value",
+    "verify_challenge_resource": "turned off, a vault_url that isn't Key Vault's could be handed the bearer token",
+    "connection_verify": "turned off or replaced, Key Vault's certificate wouldn't be verified as the system's trust store does",
 }
+
+
+def check_vault_url(vault_url: str) -> None:
+    """Refuses a ``vault_url`` that isn't a vault's address alone - ``https://<vault>.vault.azure.net/``,
+    a port allowed - since SecretClient sends its bearer token wherever the URL points, path and all.
+    The URL isn't quoted: it may hold credentials.
+
+    :raises ValueError: it isn't https, has no host, or holds credentials, a path, a query or a fragment
+    """
+    if not isinstance(vault_url, str):
+        raise TypeError("vault_url must be a str.")
+    try:
+        parts = urlsplit(vault_url.strip())
+        parts.port  # noqa: B018 - raises ValueError for one that isn't a port
+    except ValueError:
+        parts = None
+    if (parts is None or parts.scheme.lower() != "https" or not parts.hostname or parts.username is not None or parts.password is not None
+            or parts.path not in {"", "/"} or parts.query or parts.fragment or "?" in vault_url or "#" in vault_url):
+        raise ValueError("vault_url must be the vault's https address alone, such as https://my-vault.vault.azure.net/: "
+                         "no credentials, path, query or fragment.")
 
 _ASCII_LETTERS_DIGITS_HYPHEN: Final = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
 
@@ -100,13 +122,14 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
             only redacted bodies. Options that would put a policy of the application's closer to the
             network than the capture policy, or replace the pipeline, are refused: ``policies``,
             ``generated_client``, ``authentication_policy``, ``custom_hook_policy``,
-            ``raw_response_hook``, ``logging_policy`` and ``http_logging_policy``.
+            ``raw_response_hook``, ``logging_policy``, ``http_logging_policy``,
+            ``verify_challenge_resource`` and ``connection_verify``.
         :raises TypeError: ``vault_url``, ``credential``, ``protector`` or ``secret_names`` is
             ``None``, or ``client_options`` isn't a mapping
         :raises ValueError: ``secret_names`` is empty, or holds ``None``, a name Key Vault can't hold
             (with a key), one whose file name isn't one FilePerSecretCache can read, or two with the
-            same file name, in any case; or ``vault_url`` is empty, or ``client_options`` names an
-            option the writer refuses
+            same file name, in any case; or ``vault_url`` isn't a vault's https address alone, or
+            ``client_options`` names an option the writer refuses
         """
         if vault_url is None:
             raise TypeError("vault_url must not be None.")
@@ -116,6 +139,7 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
             raise TypeError("client_options must be a mapping of keyword arguments.")
         super().__init__(protector, secret_names, self.is_valid_secret_name)
 
+        check_vault_url(vault_url)
         options = dict(client_options or {})
         for name, reason in _REFUSED_OPTIONS.items():
             if name in options:
@@ -164,7 +188,7 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         # values are encrypted already; dropping them keeps them from being written under name.
         answered = _secret_name_of(getattr(secret, "id", None))
         if answered is None or answered.lower() != name.lower():
-            raise CryptographicError(f"Key Vault answered a request for secret '{name}' with '{answered or getattr(secret, 'id', None)}'.")
+            raise CryptographicError(f"Key Vault answered a request for secret {name!r} with {str(answered or getattr(secret, 'id', None))[:256]!r}.")
         values.update(read)
 
 

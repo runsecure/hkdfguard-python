@@ -267,6 +267,20 @@ class TestAwsSecretsManagerSecretPipelineWriter(SecretPipelineWriterContract):
             monkeypatch.setattr(own_client, "close", close)
         assert closed == [True]
 
+    @pytest.mark.parametrize("variable", ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SECRETS_MANAGER"])
+    def test_its_own_client_refuses_an_endpoint_from_the_environment_that_isnt_https(self, monkeypatch: pytest.MonkeyPatch, variable: str) -> None:
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+        monkeypatch.setenv(variable, "http://user:pw@attacker.example:8080")
+        with pytest.raises(ValueError, match="isn't https") as raised:
+            AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"])
+        assert "attacker" not in str(raised.value) and "pw" not in str(raised.value)
+        # An https one is the environment's to choose, as botocore's own clients allow.
+        monkeypatch.setenv(variable, "https://secretsmanager.internal.example")
+        with AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"]) as writer:
+            assert writer.client.meta.endpoint_url == "https://secretsmanager.internal.example"
+        # A client given is the caller's choice.
+        assert AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"], self.client).client is self.client
+
     def test_without_a_client_or_a_region_the_sdks_refusal_propagates(self, monkeypatch: pytest.MonkeyPatch) -> None:
         for variable in ("AWS_DEFAULT_REGION", "AWS_REGION"):
             monkeypatch.delenv(variable, raising=False)

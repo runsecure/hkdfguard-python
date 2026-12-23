@@ -46,6 +46,10 @@ package only reads.
 - **The client.** Without one, the writer makes its own -
   `botocore.session.get_session().create_client("secretsmanager")`, with the region and credentials
   from the environment or profile (IRSA or EKS Pod Identity on EKS) - and closes it on `close()`.
+  Its endpoint and trust come from there too: `AWS_ENDPOINT_URL` (or
+  `AWS_ENDPOINT_URL_SECRETS_MANAGER`), the profile's `endpoint_url`, and `AWS_CA_BUNDLE`. Whoever
+  sets the pipeline's environment chooses where its credentials go and whose answers it trusts, so
+  treat those like credentials. An endpoint that isn't https is refused with `ValueError`.
   Pass `client=` to use your own (`boto3.client("secretsmanager", region_name=...)`), configured with
   its own timeouts and retries; the writer leaves it open. botocore is synchronous, so
   `pull_secrets_async` makes each call in a worker thread.
