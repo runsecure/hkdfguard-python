@@ -346,6 +346,14 @@ writer and `is_valid_name` refuse a trailing `.` and the device names, on the st
   every source again synchronously.
 - `invalidate` drops every case spelling of a name; `ConfigurationKeyError` gets `__reduce__`.
 
+**Status: done.** L11: a security warning on `max_resolution_depth` (docstring) and in the how-to;
+no trust marking on providers - the depth stays opt-in, as in .NET, and the collection resolves one
+level. L12: both lookup paths find each key's holder once, and `_FoundValueProvider` reads each key
+from that holder alone, so an async lookup asks no source synchronously. `invalidate` drops every
+ASCII-case spelling from the resolved store and the plain-source map; `ConfigurationKeyError` has
+`__reduce__`. Cross-port: .NET's collection reads every source as a template and resolves async
+lookups as it likes; check its invalidate for the same case gap.
+
 ## Group 11. Format decisions shared with .NET and Java
 
 **Findings:** L6, and these informational items: one AAD namespace, key version not authenticated,

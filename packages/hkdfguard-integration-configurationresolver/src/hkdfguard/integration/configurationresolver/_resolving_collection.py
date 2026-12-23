@@ -15,7 +15,7 @@ from hkdfguard.integration.configurationresolver._protected_cache_value_provider
 from hkdfguard.integration.configurationresolver._reader import ConfigurationItemReader
 from hkdfguard.integration.configurationresolver._resolver import ConfigurationItemResolver
 from hkdfguard.integration.configurationresolver._tokens import ConfigurationItemTokenBase, DefaultToken
-from hkdfguard.integration.configurationresolver._value_providers import ValueProvider
+from hkdfguard.integration.configurationresolver._value_providers import ValueProvider, ValueStatus
 
 
 class _Location(Enum):
@@ -65,8 +65,9 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
 
     A source that raises fails the lookup, as in ``ProtectedCacheCollection``, and the same advice
     holds: add local sources before remote ones. decrypt_async and find_max_decrypted_length_async
-    find the value and every value its template names with each source's async members, so a remote
-    source doesn't block the event loop; the synchronous members block on a remote fetch.
+    find the value and every value its template names with each source's async members, then read
+    each from the source found holding it, which has it in hand, so no source - one ahead that
+    lacks the value included - blocks the event loop; the synchronous members block on a remote fetch.
     """
 
     DEFAULT_MAX_RESOLVED_LENGTH: Final = 1 << 20
@@ -150,17 +151,24 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         return self
 
     def invalidate(self, name: str) -> bool:
-        """Forgets ``name``'s resolved value, or which source holds it, so the next lookup reads it again.
+        """Forgets ``name``'s resolved value, or which source holds it, so the next lookup reads it
+        again - for every spelling of ``name`` that differs only in ASCII case, since each is looked
+        up and kept separately: after a rotation, ``invalidate("conn")`` leaves no ``Conn`` holding
+        the old value.
 
-        :returns: ``True`` if anything was remembered for ``name``
+        :returns: ``True`` if anything was remembered for ``name`` in any spelling
         :raises TypeError: ``name`` is ``None``
         """
-        key = _store_key(name)
+        if name is None:
+            raise TypeError("name must not be None.")
+        folded = _ascii_lower(name)
         with self._gate:
             self._generation += 1
-            resolved = self._resolved.remove(key)
-            plain = self._plain.pop(name, None) is not None
-            return plain or resolved
+            resolved = self._resolved.remove_spellings_of(folded)
+            spellings = [known for known in self._plain if _ascii_lower(known) == folded]
+            for known in spellings:
+                del self._plain[known]
+            return bool(spellings) or resolved
 
     def clear(self) -> None:
         """Forgets every resolved value, and every source a value was found in."""
@@ -248,9 +256,12 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
             return self._remember(name, source, generation), source
 
         try:
-            keys = reader.keys()
-            bound = len(template) + sum(self._find_source(sources, key)[1] for key in keys)
-            return self._resolve(name, template, reader, bound=bound, generation=generation, sources=sources, value_providers=value_providers), None
+            found: dict[str, tuple[ProtectedReadOnlyCache, int]] = {}
+            for key in dict.fromkeys(reader.keys()):
+                holder, key_length = self._find_source(sources, key)
+                if holder is not None:
+                    found[key] = holder, key_length
+            return self._resolve(name, template, reader, found=found, generation=generation, value_providers=value_providers), None
         finally:
             ArrayUtility.zero_memory(template)
 
@@ -273,11 +284,14 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
             return self._remember(name, source, generation), source
 
         try:
-            bound = len(template)
-            keys = reader.keys()
-            for key in keys:
-                bound += (await self._find_source_async(sources, key))[1]
-            return self._resolve(name, template, reader, bound=bound, generation=generation, sources=sources, value_providers=value_providers), None
+            # Each key's holder is found here, without blocking; the resolve then reads each key from
+            # its holder alone, which has it in hand, and asks no source ahead of it again.
+            found: dict[str, tuple[ProtectedReadOnlyCache, int]] = {}
+            for key in dict.fromkeys(reader.keys()):
+                holder, key_length = await self._find_source_async(sources, key)
+                if holder is not None:
+                    found[key] = holder, key_length
+            return self._resolve(name, template, reader, found=found, generation=generation, value_providers=value_providers), None
         finally:
             ArrayUtility.zero_memory(template)
 
@@ -335,15 +349,17 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         template: bytearray,
         reader: ConfigurationItemReader,
         *,
-        bound: int,
+        found: dict[str, tuple[ProtectedReadOnlyCache, int]],
         generation: int,
-        sources: tuple[ProtectedReadOnlyCache, ...],
         value_providers: tuple[ValueProvider, ...],
     ) -> _Location:
         """Resolves ``template`` and caches the result under ``name`` - unless invalidate or clear
         was called since ``generation`` was read, when the result is dropped for the lookup to
-        resolve again."""
-        resolver = ConfigurationItemResolver(self._token, reader, *(ProtectedCacheValueProvider(source) for source in sources), *value_providers)
+        resolve again. ``found`` maps each of the template's keys a source holds to the first such
+        source, and its bound: the key is read from that source alone, and a key no source holds
+        from the value providers."""
+        resolver = ConfigurationItemResolver(self._token, reader, _FoundValueProvider(found), *value_providers)
+        bound = len(template) + sum(key_length for _, key_length in found.values())
 
         # The sources' bounds cover their values; a value provider's can't be known up front, so a
         # value from one may need a larger buffer.
@@ -380,6 +396,43 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
             yield
 
 
+class _FoundValueProvider(ValueProvider):
+    """The template's keys, each read from the source already found holding it - so resolving asks
+    no other source, and in particular no remote source ahead of it, again."""
+
+    def __init__(self, found: dict[str, tuple[ProtectedReadOnlyCache, int]]) -> None:
+        self._providers = {key: ProtectedCacheValueProvider(source) for key, (source, _) in found.items()}
+
+    def try_get_bytes(self, key: str, destination: WritableBuffer) -> tuple[ValueStatus, int]:
+        provider = self._providers.get(key)
+        return (ValueStatus.NOT_FOUND, 0) if provider is None else provider.try_get_bytes(key, destination)
+
+    def try_get_value(self, key: str) -> tuple[ValueStatus, str | None]:
+        raise RuntimeError("A source's value isn't returned as a string.")
+
+
+def _ascii_lower(name: str) -> str:
+    """``name`` with ASCII A-Z lowered and nothing else changed, as the caches match names."""
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in name)
+
+
+def _name_of(key: str) -> str:
+    """The name :func:`_store_key` turned into ``key``."""
+    if "!" not in key:
+        return key
+    out: list[str] = []
+    marked = False
+    for c in key:
+        if marked:
+            out.append("!" if c == "!" else c.upper())
+            marked = False
+        elif c == "!":
+            marked = True
+        else:
+            out.append(c)
+    return "".join(out)
+
+
 def _store_key(name: str) -> str:
     """``name``'s key in the resolved store. The store matches names ignoring ASCII case, as every
     :class:`ProtectedCacheBase` does; this collection matches them exactly, as its sources may. So
@@ -401,6 +454,15 @@ class _ResolvedStore(ProtectedCacheBase):
 
     def remove(self, key: str) -> bool:
         return self._remove_entry(key)
+
+    def remove_spellings_of(self, folded: str) -> bool:
+        """Removes the value of every name whose ASCII-lowered spelling is ``folded``. The base keeps
+        each store key upper-cased; a store key holds no upper-case ASCII, so lowering it restores it."""
+        with self._lock:
+            keys = [key for key in self._data if _ascii_lower(_name_of(_ascii_lower(key))) == folded]
+            for key in keys:
+                del self._data[key]
+            return bool(keys)
 
     def _try_evict_retired(self, name: str, entry: KeyTrackingValue) -> bool:
         # A resolved value under a retired key is resolved again: dropping it makes the lookup a miss

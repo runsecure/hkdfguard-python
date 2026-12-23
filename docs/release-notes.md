@@ -327,6 +327,18 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   the pipeline writers now also refuse a name ending in `.`, and `CON`, `PRN`, `AUX`, `NUL`,
   `COM0`-`COM9` and `LPT0`-`LPT9`, in any case and with any extension (`aux.txt`), on every
   platform, matching .NET.
+- **Async template lookups no longer block on earlier sources.** `ResolvingProtectedCacheCollection`'s
+  `decrypt_async` found each of a template's values without blocking, then resolved it by asking
+  every source again synchronously, so a remote source ahead of the one holding a value made a
+  blocking fetch on the event loop. Each value is now read only from the source found holding it.
+- **`invalidate` forgets every case spelling.** The collection keeps `conn` and `Conn` apart, and
+  `invalidate("conn")` left `Conn` holding the value resolved before a rotation. It now forgets every
+  spelling of the name that differs only in ASCII case.
+- **`ConfigurationKeyError` can be pickled**, so it crosses a process pool with its key, code and
+  position.
+- **`max_resolution_depth` carries a security warning.** Above 1, whoever can write a value a
+  template uses can make it name another secret. The docstring and how-to now say so; the default
+  stays 1, and `ResolvingProtectedCacheCollection` always resolves one level.
 - **macOS checks the native library's revocation.** After the signature check, the loader runs it
   again with `kSecCSEnforceRevocationChecks`. A signing certificate or notarization macOS reports
   revoked is refused; any other result, such as no network, lets the library load, as on Windows.

@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from configurationresolver_test_support import FakeRemoteSecretCache, PlainSource, SettingsProvider, decrypt_text, decrypt_text_async, new_ring
+from configurationresolver_test_support import FakeRemoteSecretCache, PlainSource, SettingsProvider, decrypt_text, decrypt_text_async, new_cache, new_ring
 from hkdfguard.abstractions import AeadAlgorithm, ProtectedCacheBase
 from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, KeyRing
@@ -252,6 +252,48 @@ def test_invalidate_forgets_which_source_holds_a_plain_value(ring: KeyRing) -> N
     assert decrypt_text(collection, "password") == "first"
 
 
+def test_invalidate_forgets_every_case_spelling_of_a_resolved_value(ring: KeyRing) -> None:
+    cache = new_cache(ring, conn="Host=${host};Password=${password}", host="db.internal", password="s3cret")
+    collection = ResolvingProtectedCacheCollection(ring).add(cache, templates=True)
+    for spelling in ("conn", "Conn", "CONN"):
+        assert decrypt_text(collection, spelling) == CONN
+
+    cache.add_or_update("password", "rotated")
+    assert collection.invalidate("cOnN")
+
+    for spelling in ("conn", "Conn", "CONN"):
+        assert decrypt_text(collection, spelling) == "Host=db.internal;Password=rotated"
+
+
+def test_invalidate_forgets_every_case_spelling_of_a_plain_value(ring: KeyRing) -> None:
+    first = new_cache(ring)
+    second = new_cache(ring, password="second")
+    collection = ResolvingProtectedCacheCollection(ring).add(first).add(second)
+    assert decrypt_text(collection, "password") == "second"
+    assert decrypt_text(collection, "Password") == "second"
+
+    first.add("password", "first")
+    assert collection.invalidate("PASSWORD")
+
+    assert decrypt_text(collection, "password") == "first"
+    assert decrypt_text(collection, "Password") == "first"
+
+
+def test_invalidate_leaves_names_that_arent_a_case_spelling_of_it(ring: KeyRing) -> None:
+    source = PlainSource(conn="${host}!", Conn="${host}?", conns="${host}.", host="h")
+    collection = ResolvingProtectedCacheCollection(ring).add(source, templates=True)
+    for name in ("conn", "Conn", "conns"):
+        decrypt_text(collection, name)
+    source["host"] = "h2"
+
+    assert collection.invalidate("CONN")
+
+    assert decrypt_text(collection, "conn") == "h2!"
+    assert decrypt_text(collection, "Conn") == "h2?"
+    assert decrypt_text(collection, "conns") == "h."
+    assert not collection.invalidate("conn!")
+
+
 def test_clear_forgets_everything(ring: KeyRing) -> None:
     collection, source = create(ring)
     decrypt_text(collection, "conn")
@@ -432,3 +474,28 @@ def test_a_resolved_value_under_a_retired_key_is_resolved_again(ring: KeyRing) -
     assert source.decrypt_count("conn") == 2
     assert decrypt_text(collection, "conn") == "Host=db.internal;Password=rotated"
     assert source.decrypt_count("conn") == 2
+
+
+def test_async_resolve_never_asks_a_source_ahead_of_a_keys_holder_synchronously(ring: KeyRing) -> None:
+    # A remote source ahead that holds none of the template's keys: a blocking ask would fetch from it
+    # on the event loop, since a remote cache doesn't remember a name it hasn't got.
+    remote = FakeRemoteSecretCache(ring, unrelated="x")
+    local = PlainSource(conn="Host=${host};Password=${password}", host="db.internal", password="s3cret")
+    collection = ResolvingProtectedCacheCollection(ring).add(remote).add(local, templates=True)
+
+    assert asyncio.run(decrypt_text_async(collection, "conn")) == CONN
+
+    assert remote.fetches == []
+    assert sorted(remote.async_fetches) == ["conn", "host", "password"]
+
+
+def test_a_resolve_reads_each_key_from_the_source_found_holding_it_once(ring: KeyRing) -> None:
+    first = PlainSource(host="db.internal")
+    second = PlainSource(conn="Host=${host};Password=${password};Again=${password}", password="s3cret")
+    collection = ResolvingProtectedCacheCollection(ring).add(first).add(second, templates=True)
+
+    assert decrypt_text(collection, "conn") == "Host=db.internal;Password=s3cret;Again=s3cret"
+
+    # password is looked for once in the first source, while finding its holder, and not again.
+    assert first.length_lookup_count("password") == 1
+    assert first.decrypt_count("password") == 0
