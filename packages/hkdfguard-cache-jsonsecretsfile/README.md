@@ -42,12 +42,12 @@ The file is a single JSON object mapping each secret's name to its value, encryp
   it are owned and modifiable only by the operating system's administrators and the principals the
   `KeyFileTrust` adds. Add the account that deploys secrets, never the one the application runs as.
 - **Bound to its name.** Each value must be encrypted with the purpose
-  `ProtectedConfigurationPurpose.for_key(name)`, as `AesGcmPipelineDataProtector.encrypt(value, name)`
+  `ProtectedConfigurationPurpose.for_key(name)`, as `PipelineDataProtector.encrypt(value, name)`
   writes it. A value moved under another name fails the whole load with
   `AuthenticationTagMismatchError`, and one under a key version the ring doesn't hold with
   `KeyNotFoundError`; nothing is kept, so the file is read again on the next lookup.
 - **Exactly that object.** Each name must be a `FilePerSecretCache` name (1-255 ASCII letters,
-  digits, `-`, `_` and `.`, not starting with `.`), no name twice ignoring case, and each value a
+  digits, `-`, `_` and `.`, neither starting nor ending with `.`, and not a Windows device name such as `CON` or `com1.txt`), no name twice ignoring case, and each value a
   non-empty string, in strict JSON with nothing after the object; anything else is refused with
   `InvalidSecretDataError` (`hkdfguard-cache`), and a value that isn't a formatted value with
   `EncryptedFormatError`. A file longer than `max_file_length` (1 MiB by default) raises

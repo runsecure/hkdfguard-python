@@ -21,7 +21,7 @@ import asyncio
 import json
 import os
 import uuid
-from collections.abc import Buffer, Iterator
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -29,9 +29,9 @@ from typing import Any
 import botocore.configloader
 import botocore.session
 import pytest
-from hkdfguard.abstractions import KeyWrapper, ProtectedReadOnlyCache, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, ProtectedReadOnlyCache
 from hkdfguard.cache.awssecretsmanager import AwsSecretsManagerSecretCache
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 
@@ -101,24 +101,6 @@ def credentials() -> dict[str, str]:
     return keys
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 @pytest.fixture
 def secret_name() -> str:
     name = setting(SECRET_NAME_VARIABLE)
@@ -144,7 +126,7 @@ def client() -> Iterator[Any]:
 @pytest.fixture
 def cache(client: Any) -> Iterator[AwsSecretsManagerSecretCache]:
     with DefaultKeyRing(DefaultFormatProvider()) as ring:
-        ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+        ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
         yield AwsSecretsManagerSecretCache(client, ring)
 
 

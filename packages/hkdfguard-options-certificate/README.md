@@ -31,9 +31,13 @@ and underscores; enums by name, ignoring case, or by .NET's number; an unknown k
 
 `RequirePrivateKey` defaults to true; set it false for a certificate only to be trusted. A file's
 password never appears in configuration: `PasswordSecretName` names a secret in a
-`ProtectedReadOnlyCache` (a `FilePerSecretCache`, a remote secret cache), which the loader decrypts
+`ProtectedReadOnlyCache` (on Linux, `hkdfguard-native`'s `NativeSecretSource` over a file
+`hkdfguard protect` wrote; a `FilePerSecretCache`, a remote secret cache), which the loader decrypts
 into a `bytearray` and zeroes as soon as the key is read. An unprotected key file is refused unless
-`AllowUnprotectedPrivateKey` is set, for development. With `PasswordSecretName` set, a PKCS#12 file
+`AllowUnprotectedPrivateKey` is set: in a container, for a secret the orchestrator mounts (a
+Kubernetes secret or CSI secrets-store volume, a Docker secret) or a short-lived certificate a sidecar
+writes; elsewhere, for development. `TrustedFile` checks who can write the key, not who can read it:
+give the volume `defaultMode: 0400` and the pod a `runAsUser`, or the file mode `0400`. With `PasswordSecretName` set, a PKCS#12 file
 must be protected by that password: one without an integrity MAC (`openssl pkcs12 -nomac`), or holding
 its key outside encrypted contents (`-keypbe NONE`), is refused rather than loaded unchecked.
 
@@ -52,6 +56,19 @@ loader = CertificateOptionsLoader(passwords)  # passwords: a ProtectedReadOnlyCa
 with loader.load(options, "tls") as certificate:  # or: await loader.load_async(options, "tls")
     context = certificate.create_ssl_context(ssl.Purpose.CLIENT_AUTH)  # a server's TLS context (File and Linux sources)
     signature = certificate.sign(data, hashes.SHA256(), padding.PSS(padding.MGF1(hashes.SHA256()), padding.PSS.DIGEST_LENGTH))
+```
+
+Every certificate and key file - a PKCS#12 file, a PEM certificate and its key, a Linux provider's
+certificate file and TSS2 key file - is read through `hkdfguard-securefile`'s `TrustedFile`, at most 1 MiB of it. It
+is refused with `PermissionError` unless only the operating system's administrators, and the
+principals the loader's `file_trust` adds, could have written or replaced it and every folder above
+it: whoever can replace a certificate file chooses the certificate presented or trusted. Name the
+account that deploys the files when it isn't an administrator:
+
+```python
+from hkdfguard.securefile import KeyFileTrust
+
+loader = CertificateOptionsLoader(passwords, file_trust=KeyFileTrust(unix_user_ids=[1001]))  # None: administrators only
 ```
 
 `CertificateOptionsValidator` (also `options.validate()` / `options.require_valid()`) reports every
@@ -75,7 +92,12 @@ is `certificate.der` for `load_verify_locations(cadata=...)` into a context of y
 certificates a PKCS#12 or PEM file held, in file order), `has_private_key`, `key_location`,
 `public_key()`, `sign(data, algorithm, padding=None)` - `Prehashed(...)` for a digest; an RSA key
 needs `padding.PKCS1v15()` or `padding.PSS(...)`, an ECDSA key none and returns DER - and
-`decrypt(ciphertext, padding)`, returning a `bytearray` to zero once used. `close()` (or `with`)
+`decrypt(ciphertext, padding)`, returning a `bytearray` to zero once used. Decrypt with
+`padding.OAEP(...)`: `padding.PKCS1v15()` is there for data older systems wrote, and a service that
+decrypts what an attacker sends and lets them tell a padding failure from success is a Bleichenbacher
+oracle on the key, even one a store never lets out. A server's `create_ssl_context(ssl.Purpose.CLIENT_AUTH)`
+leaves `verify_mode` at `ssl.CERT_NONE`, as `ssl.create_default_context` does: for mutual TLS, set
+`ssl.CERT_REQUIRED` and load the client CAs yourself. `close()` (or `with`)
 waits for operations in flight, releases store handles and wipes what it holds; every later use raises
 `ObjectClosedError`. A TLS context keeps its own copy of a file key in OpenSSL and outlives `close()`.
 
@@ -104,19 +126,35 @@ for the moment it is matched to its certificate, signed or decrypted with.
 ### Linux OpenSSL providers
 
 Python's `ssl.SSLContext.load_cert_chain` reads its key file through OpenSSL 3's decoders, so a key a
-provider holds is used in place - every TLS signature is the TPM's or the token's. `KeyUri` is either
-a `pkcs11:` URI, which is written for pkcs11-provider into the private temporary directory as a
-`PKCS#11 PROVIDER URI` PEM, or the absolute path of a key file the provider decodes, such as the
-`TSS2 PRIVATE KEY` PEM that `openssl genpkey -provider tpm2 ...` writes. A persistent TPM handle
-(`handle:0x81000001`) has no such file and is refused by the validator. The loader loads the provider
+provider holds is used in place - every TLS signature is the TPM's or the token's. `Provider` is
+`tpm2` or `pkcs11`, and nothing else: another name would have OpenSSL load whatever provider it finds
+by it, and the `default` provider would decode a plaintext key with no password. With `pkcs11`,
+`KeyUri` is a `pkcs11:` URI, which is written for pkcs11-provider into the private temporary
+directory as a `PKCS#11 PROVIDER URI` PEM. With `tpm2`, it is the absolute path (optionally `file:`)
+of the `TSS2 PRIVATE KEY` PEM that `openssl genpkey -provider tpm2 ...` writes: read through
+`TrustedFile` like every other file, refused unless it holds that one block and nothing else, and
+handed to `ssl` as a copy in the private temporary directory, so OpenSSL decodes the bytes that were
+checked. A persistent TPM handle (`handle:0x81000001`) has no such file and is refused by the
+validator, as is a `pkcs11:` URI for tpm2 or a key file for pkcs11. `ssl` gets a password callback that
+refuses: a key that wants a password or PIN fails at load time rather than OpenSSL prompting on the
+terminal. The loader loads the provider
 into the libcrypto `ssl` itself uses (found among the process's mappings, and checked against
 `ssl.OPENSSL_VERSION_NUMBER`) with `OSSL_PROVIDER_load`, and opens the key once at load time so a
 missing or mismatched key fails there. That needs a Python linked against the system's OpenSSL 3 -
 the distribution's own `python3`; a Python with OpenSSL built in (python-build-standalone, which uv
 installs by default) is refused with that explanation. The provider's own settings - `TPM2OPENSSL_TCTI`,
 `PKCS11_PROVIDER_MODULE`, a token PIN (`pin-source=file:...` in the URI, or the provider's
-configuration; a `pin-value` in `KeyUri` is refused, as configuration is no place for a PIN) - come from its environment or
-`openssl.cnf`.
+configuration) - come from its environment or `openssl.cnf`. The provider runs inside this process,
+so before loading one the loader refuses, with `PermissionError`, an environment that could make it
+load code from anywhere but where only root can write: `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`,
+`OPENSSL_MODULES` and `OPENSSL_ENGINES` must name root-owned locations no one else can modify, all the
+way up from `/`; so must `PKCS11_PROVIDER_MODULE` and a `TPM2OPENSSL_TCTI` whose module is a path
+(`/opt/x/libtss2-tcti-y.so:...`), while a bare name (`device:/dev/tpmrm0`, `swtpm:...`,
+`libsofthsm2.so`) is found by the dynamic linker's search; and `LD_LIBRARY_PATH`, `LD_PRELOAD` and
+`LD_AUDIT` are held to the native loader's rules. Both the environment the process started with and
+the current one are checked. A location that doesn't exist passes if only root could create it. A `pin-value` anywhere in `KeyUri`, in
+the path or the query, in any case and percent-encoded or not, is refused, as configuration is no place
+for a PIN; no message repeats `KeyUri`.
 
 ## Differences from .NET
 
@@ -136,7 +174,10 @@ configuration; a `pin-value` in `KeyUri` is refused, as configuration is no plac
 - **What a load returns.** A `LoadedCertificate`, not an `X509Certificate2`: the certificate as a
   `cryptography` object, the rest of a PKCS#12 or PEM file's certificates as `chain` (.NET drops
   them), and the key's operations as methods. A file's key is held encrypted under a throwaway
-  password, where .NET imports it as a non-exportable, non-persisted key.
+  password, in memory; where .NET imports it into a temporary key container (Windows) or keychain
+  file (macOS) that stays until the certificate is disposed, Python creates neither. `ssl` gets it
+  only encrypted, from a file in a private temporary folder deleted once the context is made. A
+  store's key is used where it is, never imported or exported.
 - **Legacy files.** RC2/RC4 PKCS#12 files, PBMAC1 and public-key-protected PKCS#12 contents, and
   legacy OpenSSL-encrypted PEM keys (`Proc-Type`) are refused; .NET on Windows reads RC2/RC4.
   Iteration counts are capped (1,000,000 per derivation, 4,000,000 per file).
@@ -157,8 +198,9 @@ configuration; a `pin-value` in `KeyUri` is refused, as configuration is no plac
   `InvalidCertificateFileError` and `WrongPasswordError` (`CryptographicError`s),
   `UnsupportedCertificateError` - where .NET throws `InvalidOperationException`,
   `CryptographicException` and `KeyNotFoundException`. The validator also refuses, where the source is
-  otherwise usable, a macOS store other than My and a Linux `KeyUri` that is neither a `pkcs11:` URI
-  nor an absolute path.
+  otherwise usable, a macOS store other than My, a Linux `Provider` other than `tpm2` and `pkcs11`
+  (.NET's validator takes any provider name), and a Linux `KeyUri` that isn't its provider's kind:
+  a `pkcs11:` URI for pkcs11, an absolute path for tpm2.
 
 ## Tests
 

@@ -7,6 +7,8 @@ source index is always a byte index into the UTF-8 source.
 
 from __future__ import annotations
 
+import pickle
+
 import pytest
 from configurationresolver_core_test_support import (
     CAFE,
@@ -584,3 +586,13 @@ def test_resolve_items_in_values_are_written_without_reading_values_as_strings()
 
     assert spy.try_get_bytes_calls == ["Url", "Host", "Region", "Port"]
     assert spy.try_get_value_calls == []
+
+
+@pytest.mark.parametrize("source_index", [None, 7])
+def test_configuration_key_error_survives_pickling(source_index: int | None) -> None:
+    error = ConfigurationKeyError("db-password", ConfigurationKeyErrorCode.NOT_FOUND, source_index)
+
+    copy = pickle.loads(pickle.dumps(error))
+
+    assert type(copy) is ConfigurationKeyError
+    assert (copy.key, copy.error, copy.source_index, str(copy)) == (error.key, error.error, error.source_index, str(error))

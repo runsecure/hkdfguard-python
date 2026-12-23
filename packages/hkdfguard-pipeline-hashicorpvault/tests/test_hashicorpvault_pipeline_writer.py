@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -15,7 +16,7 @@ import pytest
 from hkdfguard import abstractions
 from hkdfguard.abstractions import KeyNotFoundError, ObjectClosedError, PipelineDataProtector
 from hkdfguard.cache import InvalidSecretDataError
-from hkdfguard.integration.hashicorpvault import MAX_RETRY_DELAY, StaticVaultTokenSource, VaultRequestError, VaultTokenSource
+from hkdfguard.integration.hashicorpvault import MAX_RETRY_DELAY, StaticVaultTokenSource, VaultRequestError, VaultTlsOptions, VaultTokenSource
 from hkdfguard.pipeline.hashicorpvault import HashiCorpVaultPipelineOptions, HashiCorpVaultSecretPipelineWriter, VaultKvVersion
 from pipeline_test_support import SecretPipelineWriterContract, run
 
@@ -217,8 +218,10 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
         self.vault.close()
 
     # No key ring anywhere: the token is a plain source, and the only key is the protector's.
-    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str]) -> abstractions.SecretPipelineWriter:
-        return self.create(protector, secret_names)
+    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+                           allow_partial: bool = False) -> abstractions.SecretPipelineWriter:
+        return HashiCorpVaultSecretPipelineWriter(self.vault.address, self.token, protector, secret_names,
+                                                  options=HashiCorpVaultPipelineOptions(retry_delay=timedelta(0)), allow_partial=allow_partial)
 
     # A name without a key reads the default key, "value".
     def set_text(self, name: str, text: str) -> None:
@@ -237,6 +240,14 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
                vault: FakeVault | None = None, token: VaultTokenSource | None = None) -> HashiCorpVaultSecretPipelineWriter:
         return HashiCorpVaultSecretPipelineWriter((vault or self.vault).address, token or self.token, protector, secret_names,
                                                   options=options or HashiCorpVaultPipelineOptions(retry_delay=timedelta(0)))
+
+    def test_a_writer_that_doesnt_verify_vaults_certificate_says_so(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.WARNING, logger="hkdfguard.integration.hashicorpvault"):
+            HashiCorpVaultSecretPipelineWriter("https://127.0.0.1:8200", self.token, self.protector, ["item"],
+                                               options=HashiCorpVaultPipelineOptions(tls=VaultTlsOptions(insecure_skip_verify=True))).close()
+        warnings = [record for record in caplog.records if "isn't verified" in record.getMessage()]
+        assert len(warnings) == 1
+        assert getattr(warnings[0], "event_id", None) == 3
 
     def test_every_read_sends_the_token_and_no_namespace(self) -> None:
         self.vault.set_data("myapp/db", {"username": "app"})
@@ -287,6 +298,9 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
         (403, '{"errors":["permission denied"]}', ": permission denied"),
         (404, '{"errors":["no handler for route \\"secret/data/item\\""]}', ': no handler for route "secret/data/item"'),
         (404, "<html>Not Found</html>", ""),
+        # A gateway's JSON 404 for a broken route: not Vault saying the secret isn't there.
+        (404, "{}", ""),
+        (404, '{"message":"no Route matched with those values"}', ""),
         (400, "", ""),
         (307, "", ""),
     ])

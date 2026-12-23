@@ -24,9 +24,10 @@ from urllib.parse import unquote, urljoin, urlsplit
 from hkdfguard.abstractions import ArrayUtility, DataProtector
 from hkdfguard.integration.hashicorpvault._connection import is_loopback, parse_address
 from hkdfguard.integration.hashicorpvault._duration import format_go_duration
-from hkdfguard.integration.hashicorpvault._errors import VaultJsonError, VaultRedirectError, VaultRequestError, reason_phrase
+from hkdfguard.integration.hashicorpvault._errors import VaultJsonError, VaultRedirectError, VaultRequestError, reason_phrase, without_query
 from hkdfguard.integration.hashicorpvault._generated import VaultApis
 from hkdfguard.integration.hashicorpvault._http import (
+    DEFAULT_LOGGER,
     NAMESPACE_HEADER,
     REQUEST_HEADER,
     Abandon,
@@ -55,7 +56,7 @@ from hkdfguard.integration.hashicorpvault._tls import check_tls_options
 from hkdfguard.integration.hashicorpvault._token_provider import StaticVaultToken, VaultTokenProvider
 
 _HEALTH_PATH: Final = "/v1/sys/health"
-_DEFAULT_LOGGER: Final = logging.getLogger("hkdfguard.integration.hashicorpvault")
+_DEFAULT_LOGGER: Final = DEFAULT_LOGGER
 _ABANDONED: Final = "The Vault request was abandoned: the task awaiting it was cancelled."
 _UNRESERVED: Final = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
 
@@ -152,9 +153,6 @@ class _Sent:
     sock: socket.socket
 
 
-_SINGLE_USE_PATHS: Final = frozenset({"/v1/sys/wrapping/unwrap", "/v1/sys/wrapping/rewrap"})
-"""Requests that use up the token they are made with: retrying one Vault acted on finds it gone."""
-
 _NOT_TAKEN_UP: Final = frozenset({412, 429})
 """Answers meaning Vault turned a request away before acting on it: a replication state it hadn't
 reached yet, and a rate limit."""
@@ -232,21 +230,15 @@ class VaultClient(VaultApis):
         check_tls_options(options.ssl_context, options.tls)
         if isinstance(options.redirect_hosts, str) or not all(isinstance(h, str) and h.strip() for h in options.redirect_hosts):
             raise TypeError("redirect_hosts must be a sequence of host names.")
-        self._redirect_hosts = frozenset(h.strip().strip("[]").lower() for h in options.redirect_hosts) | {self._host.strip("[]").lower()}
+        # Listed hosts on any port; Vault's own host only on its own port, where another service may listen.
+        self._redirect_hosts = frozenset(h.strip().strip("[]").lower() for h in options.redirect_hosts)
         # The TLS settings read once, here: a certificate that can't be read fails the constructor.
-        self._connector = VaultConnector(self._https, self._host, self._port, options.request_timeout, options.ssl_context, options.tls)
+        self._logger = logger if logger is not None else _DEFAULT_LOGGER
+        self._connector = VaultConnector(self._https, self._host, self._port, options.request_timeout, options.ssl_context, options.tls,
+                                         logger=self._logger)
 
         self._options = options
         self._token_protector = token_protector
-        self._logger = logger if logger is not None else _DEFAULT_LOGGER
-        # Set by VAULT_SKIP_VERIFY as readily as in code, so it is said every time a client is made: a
-        # stray variable in production would otherwise send every token to whoever answers.
-        unverified = (options.tls is not None and options.tls.insecure_skip_verify) or (
-            options.ssl_context is not None and options.ssl_context.verify_mode == ssl.CERT_NONE)
-        if self._https and unverified:
-            self._logger.warning("Vault's certificate isn't verified (insecure_skip_verify, VAULT_SKIP_VERIFY, or a context with CERT_NONE): "
-                                 "anyone between this process and %s can read every token and secret. Use this only in development.",
-                                 options.address, extra={"event_id": 3})
         self._closed = [False]
         self._owner = True
         retry = options.retry
@@ -532,7 +524,9 @@ class VaultClient(VaultApis):
         query = query_parameters(options)
 
         def work(abandon: Abandon) -> VaultRawResponse:
-            sent = self._send_core("GET", path, None, query, modifiers, _deadline(self._options.request_timeout), abandon)
+            deadline = _deadline(self._options.request_timeout)
+            with abandon.expire_at(deadline):
+                sent = self._send_core("GET", path, None, query, modifiers, deadline, abandon)
             # The body isn't bound by the timeout.
             if sent.connection.sock is not None:
                 sent.connection.sock.settimeout(None)
@@ -600,29 +594,35 @@ class VaultClient(VaultApis):
         deadline = _deadline(timeout)
         timed_out = f"Vault didn't answer {method} {path} within {timeout}."
         try:
-            sent = self._send_core(method, path, body, query, modifiers, deadline, abandon)
-            try:
-                lost = f"The connection was lost during Vault's response to {sent.request.method} {_without_query(sent.request.url)}."
-                body_stream = DeadlineBody(sent.response, sent.sock, deadline, _DeadlineExceededError, lost_message=lost, abandon=abandon)
-                length = sent.response.length
-                if length is not None and length > self.MAX_RESPONSE_LENGTH:
-                    raise VaultJsonError(f"Vault's response is {length} bytes, more than the {self.MAX_RESPONSE_LENGTH} this client reads.")
-                with SecureBuffer(length or 0) as content:
-                    content.read_from(body_stream.readinto, self.MAX_RESPONSE_LENGTH)
-                    # sys/health answers 429, 472, 473, 501 and 503 with the health status itself.
-                    # Only 2xx is success: a 3xx that isn't a redirect to follow or refuse (303, 304,
-                    # 308 - a proxy's, Vault sends none) would otherwise read as a write that was made.
-                    status = sent.response.status
-                    with content.view() as view:
-                        if not 200 <= status <= 299 and path != _HEALTH_PATH:
-                            raise response_error(status, view, sent.request.method, sent.request.url)
-                        return read_response(view, self._token_protector, reader)
-            finally:
-                abandon.track(None)
-                sent.response.close()
-                sent.connection.close()
+            with abandon.expire_at(deadline):
+                return self._send_within(method, path, body, query, modifiers, reader, deadline, abandon)
         except _DeadlineExceededError:
             raise TimeoutError(timed_out) from None
+
+    def _send_within[T](self, method: str, path: str, body: memoryview | None, query: Query | None, modifiers: _Modifiers,  # noqa: PLR0917 - private
+                        reader: Callable[[JsonValue], T | None], deadline: float, abandon: Abandon) -> VaultResponse[T] | None:
+        # _send's request, whose socket abandon shuts down at the deadline.
+        sent = self._send_core(method, path, body, query, modifiers, deadline, abandon)
+        try:
+            lost = f"The connection was lost during Vault's response to {sent.request.method} {without_query(sent.request.url)}."
+            body_stream = DeadlineBody(sent.response, sent.sock, deadline, _DeadlineExceededError, lost_message=lost, abandon=abandon)
+            length = sent.response.length
+            if length is not None and length > self.MAX_RESPONSE_LENGTH:
+                raise VaultJsonError(f"Vault's response is {length} bytes, more than the {self.MAX_RESPONSE_LENGTH} this client reads.")
+            with SecureBuffer(length or 0) as content:
+                content.read_from(body_stream.readinto, self.MAX_RESPONSE_LENGTH)
+                # sys/health answers 429, 472, 473, 501 and 503 with the health status itself.
+                # Only 2xx is success: a 3xx that isn't a redirect to follow or refuse (303, 304,
+                # 308 - a proxy's, Vault sends none) would otherwise read as a write that was made.
+                status = sent.response.status
+                with content.view() as view:
+                    if not 200 <= status <= 299 and path != _HEALTH_PATH:
+                        raise response_error(status, view, sent.request.method, sent.request.url)
+                    return read_response(view, self._token_protector, reader)
+        finally:
+            abandon.track(None)
+            sent.response.close()
+            sent.connection.close()
 
     def _send_core(self, method: str, path: str, body: memoryview | None, query: Query | None, modifiers: _Modifiers,  # noqa: PLR0917 - private
                    deadline: float, abandon: Abandon) -> _Sent:
@@ -665,7 +665,7 @@ class VaultClient(VaultApis):
                 return sent
 
             redirects -= 1
-            self._logger.info("Vault redirected %s %s to %s; following it.", method, _without_query(path), _without_query(location.url), extra={"event_id": 2})
+            self._logger.info("Vault redirected %s %s to %s; following it.", method, without_query(path), without_query(location.url), extra={"event_id": 2})
             sent.response.close()
             sent.connection.close()
             target = location
@@ -699,7 +699,9 @@ class VaultClient(VaultApis):
             raise VaultRedirectError(status, "the redirect would cause a protocol downgrade", location, request.method, request.url)
         if scheme != "https" and not (scheme == "http" and (is_loopback(parts.hostname) or self._options.allow_unencrypted_http)):
             raise VaultRedirectError(status, "the redirect would send the token over unencrypted http", location, request.method, request.url)
-        if parts.hostname.lower() not in self._redirect_hosts:
+        own = (parts.hostname.lower(), _port_or_default(scheme == "https", port)) == (
+            self._host.strip("[]").lower(), _port_or_default(self._https, self._port))
+        if not own and parts.hostname.lower() not in self._redirect_hosts:
             raise VaultRedirectError(status, "the redirect would carry the token to another host; list it in redirect_hosts to allow it",
                                      location, request.method, request.url)
 
@@ -711,9 +713,10 @@ class VaultClient(VaultApis):
         # One request, sent until it succeeds, fails in a way not worth retrying, or runs out of retries.
         # A request that uses up its token (unwrap, rewrap) is retried only when Vault can't have
         # acted on it: it never left this process, or Vault answered that it didn't take it up. Any
-        # other retry would find the token already used, and the wrapped secret lost.
-        single_use = path in _SINGLE_USE_PATHS
+        # other retry would find the token already used, and the wrapped secret lost. So is a POST,
+        # unless replay_writes: sent twice, it may create a second token or secret ID, or a version.
         retry = self._options.retry
+        single_use = is_single_use(path) or (method == "POST" and not retry.replay_writes)
         attempt = 0
         while True:
             request = self._create_request(method, target, body, modifiers, states)
@@ -751,7 +754,7 @@ class VaultClient(VaultApis):
             if delay.total_seconds() >= _remaining(deadline):
                 raise _DeadlineExceededError
 
-            self._logger.warning("Vault request %s %s failed (%s); retry %d of %d in %s.", method, _without_query(path),
+            self._logger.warning("Vault request %s %s failed (%s); retry %d of %d in %s.", method, without_query(path),
                                  repr(failure) if failure is not None else f"{status}{reason_phrase(status)}", attempt + 1, retry.retry_max, delay,
                                  extra={"event_id": 1})
             if abandon.wait(delay.total_seconds()):
@@ -769,29 +772,23 @@ class VaultClient(VaultApis):
         # Connecting may take what's left of the deadline, and no more.
         connection.timeout = None if remaining == float("inf") else remaining
         try:
+            # Tracked while connecting, so the deadline ends a TLS handshake fed a byte at a time.
+            abandon.track(connection)
             connection.connect()
             sock = connection.sock
             if sock is None:
                 raise ConnectionError("The connection to Vault was closed before the request was sent.")
             abandon.track(sock)
-            connection.putrequest(request.method, target.path, skip_accept_encoding=True)
-            for name, value in request.headers:
-                connection.putheader(name, value)
-            if body is not None:
-                connection.putheader("Content-Length", str(len(body)))
-            if protected_token is not None:
-                token, length = decrypt_token(self._token_protector, protected_token)
-                try:
-                    with memoryview(token) as view, view[:length] as header:
-                        put_token(connection, header)
-                finally:
-                    ArrayUtility.zero_memory(token)
+            self._put_request(connection, target, request, body, protected_token)
             set_remaining(sock, deadline, _DeadlineExceededError)
             # From here Vault may have the whole request, whatever happens to its answer.
             if on_the_wire is not None:
                 on_the_wire[0] = True
             connection.endheaders(body)
             response = connection.getresponse()
+            # Headers that arrived only after the deadline are as late as none.
+            if _remaining(deadline) <= 0:
+                raise _DeadlineExceededError
         except TimeoutError:
             connection.close()
             if abandon.abandoned:
@@ -805,6 +802,23 @@ class VaultClient(VaultApis):
                 raise _abandoned() from None
             raise
         return _Sent(request, connection, response, sock)
+
+    def _put_request(self, connection: http.client.HTTPConnection, target: _Target, request: VaultRequest, body: memoryview | None,
+                     protected_token: str | None) -> None:
+        # The request line and headers, with the token, if any, decrypted into a bytearray zeroed
+        # once http.client has copied it.
+        connection.putrequest(request.method, target.path, skip_accept_encoding=True)
+        for name, value in request.headers:
+            connection.putheader(name, value)
+        if body is not None:
+            connection.putheader("Content-Length", str(len(body)))
+        if protected_token is not None:
+            token, length = decrypt_token(self._token_protector, protected_token)
+            try:
+                with memoryview(token) as view, view[:length] as header:
+                    put_token(connection, header)
+            finally:
+                ArrayUtility.zero_memory(token)
 
     def _create_request(self, method: str, target: _Target, body: memoryview | None, modifiers: _Modifiers, states: tuple[str, ...]) -> VaultRequest:
         # A request carrying the client's headers, as vault-client-go's newRequest builds it; the
@@ -835,7 +849,8 @@ class VaultClient(VaultApis):
         if (target.https, target.host, target.port) == (self._https, self._host, self._port):
             return self._connector
         context = self._connector.ssl_context or (_default_context() if target.https else None)
-        return VaultConnector(target.https, target.host, target.port, self._options.request_timeout, context)
+        # The client's own connector has warned of a context that doesn't verify.
+        return VaultConnector(target.https, target.host, target.port, self._options.request_timeout, context, warn_unverified=False)
 
     def _get_token(self, provider: VaultTokenProvider, deadline: float, abandon: Abandon) -> str:
         # The protected token get_token returns, waited for within the deadline on a thread of its own.
@@ -1011,6 +1026,19 @@ def _deadline(timeout: timedelta) -> float:
     return float("inf") if not timeout else time.monotonic() + timeout.total_seconds()
 
 
+def _port_or_default(https: bool, port: int | None) -> int:
+    return port if port is not None else (443 if https else 80)
+
+
+def is_single_use(path: str) -> bool:
+    """Whether ``path`` (under /v1/) uses up the token it is sent with - sys/wrapping/unwrap or
+    rewrap - as Vault reads it: percent-decoded, with empty segments and a trailing slash ignored,
+    under any namespace given in the path (``/v1/ns1/sys/wrapping/unwrap``). A secret under a mount
+    that happens to end so is taken for one too: it is only retried less."""
+    segments = [segment for segment in unquote(path).split("/") if segment]
+    return len(segments) >= 4 and segments[0] == "v1" and segments[-3:-1] == ["sys", "wrapping"] and segments[-1] in {"unwrap", "rewrap"}
+
+
 def _remaining(deadline: float) -> float:
     return deadline - time.monotonic()
 
@@ -1021,10 +1049,6 @@ def _abandon() -> Abandon:
 
 def _abandoned() -> ConnectionAbortedError:
     return ConnectionAbortedError(_ABANDONED)
-
-
-def _without_query(url: str) -> str:
-    return url.split("?", 1)[0]
 
 
 def _default_context() -> ssl.SSLContext:

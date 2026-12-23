@@ -148,6 +148,20 @@ def test_from_environment_refuses_what_isnt_a_value() -> None:
             VaultClientOptions.from_environment(None, {name: value})
 
 
+def test_from_environment_names_a_variable_it_cant_read_but_never_quotes_it() -> None:
+    # VAULT_ADDR, for one, can hold credentials, and the message gets logged.
+    for name, value in (("VAULT_ADDR", "admin:s3cret@vault.example.com"), ("VAULT_AGENT_ADDR", "s3cret"), ("VAULT_CLIENT_TIMEOUT", "s3cret"),
+                        ("VAULT_MAX_RETRIES", "s3cret"), ("VAULT_SKIP_VERIFY", "s3cret"), ("VAULT_RATE_LIMIT", "s3cret"),
+                        ("VAULT_RATE_LIMIT", "1:s3cret"), ("VAULT_RETRY_WAIT_MIN", "1s3cret"), ("VAULT_DISABLE_REDIRECTS", "s3cret")):
+        with pytest.raises(ValueError, match=name) as raised:
+            VaultClientOptions.from_environment(None, {name: value})
+        # The chain as a traceback, and so a log, prints it.
+        error: BaseException | None = raised.value
+        while error is not None:
+            assert "s3cret" not in str(error)
+            error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+
+
 def test_from_environment_an_empty_variable_is_unset() -> None:
     assert VaultClientOptions.from_environment(None, {"VAULT_ADDR": "", "VAULT_NAMESPACE": ""}) == VaultClientOptions()
 

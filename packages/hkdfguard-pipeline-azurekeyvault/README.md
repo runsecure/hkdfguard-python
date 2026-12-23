@@ -7,21 +7,25 @@ Python port of hkdfguard-dotnet and hkdfguard-java: values encrypted by any of t
 the others. Every distribution installs one subpackage of the shared `hkdfguard` namespace package.
 
 ```
-pip install hkdfguard-pipeline-azurekeyvault hkdfguard-cryptoprovider-aesgcm256 hkdfguard-dataencryptionkey azure-identity
+pip install hkdfguard-pipeline-azurekeyvault hkdfguard-cryptoprovider-managed hkdfguard-dataencryptionkey azure-identity
 ```
 
 ```python
 from azure.identity import DefaultAzureCredential
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.abstractions import AeadAlgorithm
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 from hkdfguard.pipeline.azurekeyvault import AzureKeyVaultSecretPipelineWriter
 
-with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector,
+with (PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector,
       AzureKeyVaultSecretPipelineWriter("https://myvault.vault.azure.net/", DefaultAzureCredential(), protector,
                                         ["Db-Login#username", "Db-Login#password", "Api-Key"]) as writer):
     writer.pull_secrets()                                    # or: await writer.pull_secrets_async()
     writer.write_protected_secret_files("/etc/myapp/secrets")  # Db-Login__username, Db-Login__password, Api-Key
-    # Then hand protector.get_key_as_base64() to the wrap tool, and register the key at version 3.
+    # Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+    # for signed delivery - with protector.write_dek(stdin), and deploy the host's key_files
+    # entry with it: version 3, the key file's path, and algorithm protector.algorithm.
+    # The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
 ```
 
 No key ring is involved, and the writer is independent of `hkdfguard-cache-azurekeyvault`. Naming,
@@ -34,7 +38,7 @@ only reads.
   Names are 1-127 ASCII letters, digits and hyphens; any other is refused with `ValueError` when the
   writer is made. Key Vault compares names ignoring case, and so do file names, so two names
   differing only in case are refused too.
-- **Answers.** A secret that doesn't exist (404) or is empty is reported missing. Any other failure
+- **Answers.** A secret that doesn't exist (404) or is empty is reported missing (`KeyNotFoundError`), and then nothing is written unless the writer was made with `allow_partial=True`. Any other failure
   raises the Azure SDK's exception - `HttpResponseError` (with its `status_code`),
   `ClientAuthenticationError`, `ServiceRequestError` - and nothing is kept; a response body that
   can't be trusted as Key Vault's raises `InvalidSecretDataError`.
@@ -43,7 +47,11 @@ only reads.
   `per_retry_policies`), copied, so the caller's mapping is left as it is. Options that would put a
   policy closer to the network than the writer's capture policy, or replace the pipeline, are refused:
   `policies`, `generated_client`, `authentication_policy`, `custom_hook_policy`, `raw_response_hook`,
-  `logging_policy` and `http_logging_policy`. On AKS, Microsoft Entra Workload Identity supplies the
+  `logging_policy`, `http_logging_policy`, `verify_challenge_resource` (which turned off lets a
+  `vault_url` that isn't Key Vault's receive the bearer token) and `connection_verify`. The
+  `vault_url` must be the vault's https address alone, with no path, query, fragment or credentials.
+  An error response's top-level `value` is blanked before `SecretClient` quotes the body in its
+  error, and a body that isn't a JSON object is dropped. On AKS, Microsoft Entra Workload Identity supplies the
   credential through `DefaultAzureCredential` or `WorkloadIdentityCredential`. The client is
   synchronous, so `pull_secrets_async` makes each call in a worker thread.
 

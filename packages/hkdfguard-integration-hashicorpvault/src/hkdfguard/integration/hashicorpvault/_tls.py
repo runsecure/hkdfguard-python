@@ -7,7 +7,7 @@ import os
 import secrets
 import ssl
 import tempfile
-from collections.abc import Buffer
+from collections.abc import Buffer, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -17,6 +17,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, DataProtector
+from hkdfguard.securefile import KeyFileTrust, TrustedFile
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
@@ -29,6 +30,9 @@ PASSWORD_PURPOSE: Final = "HkdfGuard.Integration.HashiCorpVault.KeyStorePassword
 _JAVA_KEY_STORE_MAGIC: Final = (b"\xfe\xed\xfe\xed", b"\xce\xce\xce\xce")
 _MAX_CHAIN_LENGTH: Final = 10
 
+# A PEM file or PKCS#12 store this size holds far more than any certificate chain and key.
+_MAX_FILE_BYTES: Final = 1024 * 1024
+
 _OID_DATA: Final = bytes.fromhex("2a864886f70d010701")  # 1.2.840.113549.1.7.1
 _OID_KEY_BAG: Final = bytes.fromhex("2a864886f70d010c0a0101")  # 1.2.840.113549.1.12.10.1.1
 _OID_SHROUDED_KEY_BAG: Final = bytes.fromhex("2a864886f70d010c0a0102")  # 1.2.840.113549.1.12.10.1.2
@@ -37,8 +41,8 @@ _OID_FRIENDLY_NAME: Final = bytes.fromhex("2a864886f70d010914")  # 1.2.840.11354
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class VaultTlsOptions:
-    """Which certificates a Vault client - or the HashiCorp Vault transit key wrapper or secret cache
-    - trusts Vault's to be signed by, and which it presents for the cert auth method or a Vault
+    """Which certificates a Vault client - or the HashiCorp Vault secret cache or pipeline writer -
+    trusts Vault's to be signed by, and which it presents for the cert auth method or a Vault
     requiring mutual TLS: the Python counterpart of the .NET and Java ``VaultTlsOptions``. All unset,
     the system's trust store decides. Immutable; files are read by :meth:`create_ssl_context`, when
     the integration is created.
@@ -59,6 +63,13 @@ class VaultTlsOptions:
     temporary file only the current user can read, loaded, and deleted before
     :meth:`create_ssl_context` returns. The file never holds the key in the clear, and the one-time
     password never leaves the process.
+
+    Every file named here - the CA certificate file, each file in the CA directory, the client
+    certificate and key, and both key stores - is read through :class:`TrustedFile` with
+    :attr:`file_trust`: refused unless only the operating system's administrators, and the
+    principals file_trust names, could have written or replaced it and every folder above it.
+    Whoever can add a CA certificate can have the client trust a server of theirs, and send it the
+    Vault token. The client key and the key stores are read into a buffer zeroed once parsed.
     """
 
     server_certificate_file: str | os.PathLike[str] | None = None
@@ -115,6 +126,12 @@ class VaultTlsOptions:
     """The protector the key store passwords were protected by:
     ``key_ring.create_protector(PASSWORD_PURPOSE)``."""
 
+    file_trust: KeyFileTrust = KeyFileTrust.ADMINISTRATORS_ONLY
+    """Who besides the operating system's administrators may have written the files named here, and
+    the folders above them: :attr:`KeyFileTrust.ADMINISTRATORS_ONLY` by default. Add the account or
+    group that deploys them, never the account the application runs as, except on a developer
+    machine."""
+
     PASSWORD_PURPOSE = PASSWORD_PURPOSE
 
     @staticmethod
@@ -152,7 +169,8 @@ class VaultTlsOptions:
         it must send :attr:`server_name`, when set, as its ``server_hostname``.
 
         :raises TypeError: an option is of the wrong type
-        :raises ValueError: a certificate, key or key store can't be read; a client certificate has no
+        :raises ValueError: a certificate, key or key store can't be read, or its file isn't trusted
+            (:attr:`file_trust`; the cause is the ``PermissionError``); a client certificate has no
             key or a key no certificate; a key store has no password, or one
             :attr:`password_protector` didn't protect; a key store is JKS, or is combined with the PEM
             it replaces; or a client key store holds no key, or several and no alias names one
@@ -191,6 +209,8 @@ class VaultTlsOptions:
             raise TypeError("insecure_skip_verify must be a bool.")
         if self.password_protector is not None and not isinstance(self.password_protector, DataProtector):
             raise TypeError("password_protector must be a DataProtector.")
+        if not isinstance(self.file_trust, KeyFileTrust):
+            raise TypeError("file_trust must be a KeyFileTrust.")
 
     def _server_certificates(self) -> list[x509.Certificate] | None:
         if self.trust_store_file is not None:
@@ -200,17 +220,19 @@ class VaultTlsOptions:
 
         roots: list[x509.Certificate] = []
         if self.server_certificate_file is not None:
-            _import_certificates(roots, _read(self.server_certificate_file), str(self.server_certificate_file))
+            _import_certificates(roots, self._read_certificates(self.server_certificate_file), str(self.server_certificate_file))
         elif not _is_empty(self.server_certificate_pem):
             _import_certificates(roots, bytes(memoryview(self.server_certificate_pem).cast("B")), "server_certificate_pem")  # type: ignore[arg-type]
         elif self.server_certificate_directory is not None:
+            # Each file is checked with every folder above it, so the directory must be one only
+            # trusted principals can add a file to.
             directory = Path(self.server_certificate_directory)
             try:
                 files = sorted(f for f in directory.iterdir() if f.is_file())
             except OSError as error:
                 raise ValueError(f"Could not list the CA certificates in {directory}: {error}") from error
             for file in files:
-                _import_certificates(roots, _read(file), str(file))
+                _import_certificates(roots, self._read_certificates(file), str(file))
             # An empty list would not mean "trust nothing": ssl reads empty cadata as none given and
             # loads the system's roots, silently unpinning Vault's CA.
             if not roots:
@@ -245,25 +267,18 @@ class VaultTlsOptions:
         return self._client_key_from_pem()
 
     def _client_key_from_pem(self) -> tuple[PrivateKeyTypes, list[x509.Certificate]]:
-        certificate_pem = _read(self.client_certificate_file) if self.client_certificate_file is not None else _bytes(self.client_certificate_pem)
-        key_pem = bytearray(_read(self.client_certificate_key_file)) if self.client_certificate_key_file is not None else None
+        certificate_pem = (self._read_certificates(self.client_certificate_file) if self.client_certificate_file is not None
+                           else _bytes(self.client_certificate_pem))
         try:
-            try:
-                chain = x509.load_pem_x509_certificates(certificate_pem)
-            except ValueError as error:
-                raise ValueError(f"Could not read the client certificate and key: the certificate PEM holds no certificate ({error}).") from None
-            source = key_pem if key_pem is not None else memoryview(self.client_certificate_key_pem).cast("B")  # type: ignore[arg-type]
-            try:
-                key = serialization.load_pem_private_key(source, password=None)
-            except TypeError:
-                raise ValueError("Could not read the client certificate and key: the key is encrypted; give it unencrypted, "
-                                 "as vault-client-go reads it.") from None
-            except (ValueError, UnsupportedAlgorithm):
-                # Not chained: the parser's message could quote the key.
-                raise ValueError("Could not read the client certificate and key: the key PEM holds no private key that is RSA, EC or EdDSA.") from None
-            return key, chain
-        finally:
-            ArrayUtility.zero_memory(key_pem)
+            chain = x509.load_pem_x509_certificates(certificate_pem)
+        except ValueError as error:
+            raise ValueError(f"Could not read the client certificate and key: the certificate PEM holds no certificate ({error}).") from None
+        if self.client_certificate_key_file is not None:
+            # TrustedFile's buffer, zeroed once the key is parsed.
+            key = self._read_trusted(self.client_certificate_key_file, _load_private_key)
+        else:
+            key = _load_private_key(memoryview(self.client_certificate_key_pem).cast("B"))  # type: ignore[arg-type]
+        return key, chain
 
     def _client_key_from_store(self, file: str | os.PathLike[str]) -> tuple[PrivateKeyTypes, list[x509.Certificate]]:
         # The store's private key: the one named client_key_store_alias, or its only one.
@@ -290,36 +305,54 @@ class VaultTlsOptions:
             return key, _chain(leaf, certificates)
         finally:
             ArrayUtility.zero_memory(password)
+            _zero_bags(bags)
 
     def _load_key_store(self, file: str | os.PathLike[str], protected_password: str | None, what: str) -> pkcs12.PKCS12KeyAndCertificates:
-        store, _, password = self._load_key_store_keeping_password(file, protected_password, what)
+        store, bags, password = self._load_key_store_keeping_password(file, protected_password, what)
         ArrayUtility.zero_memory(password)
+        _zero_bags(bags)
         return store
 
     def _load_key_store_keeping_password(self, file: str | os.PathLike[str], protected_password: str | None,
                                          what: str) -> tuple[pkcs12.PKCS12KeyAndCertificates, list[_KeyBag] | None, bytearray]:
-        # Reads file, unlocked with the password protected_password holds, and returns it, its key
-        # bags, and the password in a bytearray the caller zeroes.
+        # Reads file through TrustedFile, unlocked with the password protected_password holds, and
+        # returns it, its key bags, and the password, in bytearrays the caller zeroes. The file's
+        # contents are read into a buffer zeroed once parsed.
         if not protected_password:
             raise ValueError(f"The {what} {file} needs its password, protected: VaultTlsOptions.protect_password.")
         if self.password_protector is None:
             raise ValueError(f"The {what}'s password needs the protector that protected it: set password_protector.")
-        data = _read(file)
-        if data[:4] in _JAVA_KEY_STORE_MAGIC:
-            raise ValueError(f"The {what} {file} is a JKS or JCEKS key store, which Python can't read: convert it to PKCS#12 "
-                             "(keytool -importkeystore -deststoretype PKCS12).")
 
-        password = self._decrypt_password(protected_password, what)
-        try:
+        def parse(data: memoryview) -> tuple[pkcs12.PKCS12KeyAndCertificates, list[_KeyBag] | None, bytearray]:
+            if data[:4].tobytes() in _JAVA_KEY_STORE_MAGIC:
+                raise ValueError(f"The {what} {file} is a JKS or JCEKS key store, which Python can't read: convert it to PKCS#12 "
+                                 "(keytool -importkeystore -deststoretype PKCS12).")
+            password = self._decrypt_password(protected_password, what)
             try:
-                store = pkcs12.load_pkcs12(data, password)  # type: ignore[arg-type]  # a bytearray, so it can be zeroed; cryptography reads any buffer
-            except ValueError as error:
-                # A wrong password is reported as a ValueError too.
-                raise ValueError(f"Could not read the {what} {file}: {error}") from None
-            return store, _key_bags(data), password
-        except BaseException:
-            ArrayUtility.zero_memory(password)
-            raise
+                try:
+                    store = pkcs12.load_pkcs12(data, password)  # type: ignore[arg-type]  # buffers, so they can be zeroed; cryptography reads any
+                except ValueError as error:
+                    # A wrong password is reported as a ValueError too.
+                    raise ValueError(f"Could not read the {what} {file}: {error}") from None
+                return store, _key_bags(data), password
+            except BaseException:
+                ArrayUtility.zero_memory(password)
+                raise
+
+        return self._read_trusted(file, parse)
+
+    def _read_certificates(self, file: str | os.PathLike[str]) -> bytes:
+        # A certificate file's contents, read through TrustedFile. Certificates aren't secret.
+        return self._read_trusted(file, bytes)
+
+    def _read_trusted[T](self, file: str | os.PathLike[str], parse: Callable[[memoryview], T]) -> T:
+        # file's contents through TrustedFile with file_trust, handed to parse in a buffer zeroed
+        # afterwards. Every way the file can't be read is a ValueError naming it, caused by the
+        # OSError (PermissionError for an untrusted file), as create_ssl_context's other failures are.
+        try:
+            return TrustedFile.read_with(file, self.file_trust, _MAX_FILE_BYTES, parse)
+        except OSError as error:
+            raise ValueError(f"Could not read {file}: {error}") from error
 
     def _decrypt_password(self, protected_password: str, what: str) -> bytearray:
         # The password protected_password holds, in a bytearray exactly its length that the caller
@@ -343,14 +376,17 @@ class VaultTlsOptions:
             ArrayUtility.zero_memory(decrypted)
 
 
-# (friendly name, bag type, the bag's DER value: an EncryptedPrivateKeyInfo or a PrivateKeyInfo)
-type _KeyBag = tuple[str | None, bytes, bytes]
+# (friendly name, bag type, the bag's DER value: an EncryptedPrivateKeyInfo or a PrivateKeyInfo,
+# copied into a bytearray the caller zeroes - an unshrouded bag holds the key in the clear)
+type _KeyBag = tuple[str | None, bytes, bytearray]
 
 
-def _key_bags(data: bytes) -> list[_KeyBag] | None:
+def _key_bags(data: memoryview) -> list[_KeyBag] | None:
     """The private key bags of a PKCS#12 store, in its unencrypted contents - where Java, OpenSSL and
     .NET put them - with their friendly names; ``None`` if the store isn't DER that can be walked.
-    cryptography's reader returns only the first key, so this is how a store of several is seen."""
+    cryptography's reader returns only the first key, so this is how a store of several is seen.
+    Each bag's value is a copy, since ``data`` is zeroed once read: zero them (:func:`_zero_bags`)."""
+    bags: list[_KeyBag] = []
     try:
         pfx = _Der(data).sequence()
         pfx.integer()
@@ -358,7 +394,6 @@ def _key_bags(data: bytes) -> list[_KeyBag] | None:
         if auth_safe.oid() != _OID_DATA:
             return None
         safes = _Der(auth_safe.explicit(0).octet_string()).sequence()
-        bags: list[_KeyBag] = []
         while not safes.done:
             info = safes.sequence()
             if info.oid() != _OID_DATA:
@@ -367,9 +402,9 @@ def _key_bags(data: bytes) -> list[_KeyBag] | None:
             while not contents.done:
                 bag = contents.sequence()
                 bag_type = bag.oid()
-                value = bag.explicit(0).raw()
                 if bag_type not in {_OID_KEY_BAG, _OID_SHROUDED_KEY_BAG}:
                     continue
+                value = bytearray(bag.explicit(0).raw())
                 name = None
                 if not bag.done:
                     attributes = bag.set()
@@ -380,13 +415,19 @@ def _key_bags(data: bytes) -> list[_KeyBag] | None:
                 bags.append((name, bag_type, value))
         return bags
     except ValueError:
+        _zero_bags(bags)
         return None
+
+
+def _zero_bags(bags: list[_KeyBag] | None) -> None:
+    for _, _, value in bags or ():
+        ArrayUtility.zero_memory(value)
 
 
 class _Der:
     """Just enough of a DER reader to walk a PKCS#12 store's bags."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: memoryview) -> None:
         self._data = data
         self._position = 0
 
@@ -413,7 +454,7 @@ class _Der:
         self._position = position + length
         return actual, position, position + length
 
-    def _contents(self, tag: int) -> bytes:
+    def _contents(self, tag: int) -> memoryview:
         _, start, end = self._next(tag)
         return self._data[start:end]
 
@@ -426,19 +467,19 @@ class _Der:
     def explicit(self, number: int) -> _Der:
         return _Der(self._contents(0xA0 | number))
 
-    def integer(self) -> bytes:
+    def integer(self) -> memoryview:
         return self._contents(0x02)
 
     def oid(self) -> bytes:
-        return self._contents(0x06)
+        return self._contents(0x06).tobytes()
 
-    def octet_string(self) -> bytes:
+    def octet_string(self) -> memoryview:
         return self._contents(0x04)
 
     def bmp_string(self) -> str:
-        return self._contents(0x1E).decode("utf-16-be")
+        return str(self._contents(0x1E), "utf-16-be")
 
-    def raw(self) -> bytes:
+    def raw(self) -> memoryview:
         # The next element, tag and length included.
         start = self._position
         self._next()
@@ -506,11 +547,15 @@ def _pem(certificate: x509.Certificate) -> str:
     return certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
 
 
-def _read(file: str | os.PathLike[str]) -> bytes:
+def _load_private_key(pem: memoryview) -> PrivateKeyTypes:
     try:
-        return Path(file).read_bytes()
-    except OSError as error:
-        raise ValueError(f"Could not read {file}: {error}") from error
+        return serialization.load_pem_private_key(pem, password=None)
+    except TypeError:
+        raise ValueError("Could not read the client certificate and key: the key is encrypted; give it unencrypted, "
+                         "as vault-client-go reads it.") from None
+    except (ValueError, UnsupportedAlgorithm):
+        # Not chained: the parser's message could quote the key.
+        raise ValueError("Could not read the client certificate and key: the key PEM holds no private key that is RSA, EC or EdDSA.") from None
 
 
 def _bytes(data: Buffer | None) -> bytes:

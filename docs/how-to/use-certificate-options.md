@@ -77,11 +77,16 @@ sudo apt-get install tpm2-openssl swtpm
 mkdir state && swtpm socket --tpm2 --tpmstate dir=state --server type=tcp,port=2321 --ctrl type=tcp,port=2322 \
   --flags not-need-init,startup-clear --daemon
 export TPM2OPENSSL_TCTI=swtpm:host=127.0.0.1,port=2321      # unset on a host with a real TPM, which uses /dev/tpmrm0
+# A TCTI module named by path (/opt/x/libtss2-tcti-y.so:...), PKCS11_PROVIDER_MODULE, OPENSSL_MODULES and
+# OPENSSL_CONF must name files only root can modify, or the certificate's loader refuses to load the provider.
 openssl genpkey -provider tpm2 -provider default -algorithm RSA -pkeyopt bits:2048 -out tls-key.pem   # a TSS2 PRIVATE KEY
 openssl req -provider tpm2 -provider default -new -x509 -key tls-key.pem -subj /CN=api.example.com -days 30 -out tls.crt
 ```
 
-`KeyUri` is the path of `tls-key.pem` - a key blob only that TPM can load, not the key itself. A
+`KeyUri` is the path of `tls-key.pem` - a key blob only that TPM can load, not the key itself -
+with `Provider` `tpm2`. The file is read through `TrustedFile`, like the certificate: keep both in a
+folder only root and the service's account can write. It must hold the one `TSS2 PRIVATE KEY` block
+and nothing else, and the key needs no password (a key with one is refused, not prompted for). A
 persistent handle (`handle:0x81000001`) can't be read by Python's `ssl` and is refused. For an EC key,
 have the certificate issued by a CA from a CSR (`openssl req -new ... -out tls.csr`, then
 `openssl x509 -req -CA ...`): tpm2-openssl writes a self-signed ECDSA certificate's signature
@@ -95,7 +100,58 @@ with `HKDFGUARD_TEST_OPENSSL_PROVIDER=tpm2` and the key file's path as the key U
 "Certificate": { "File": { "Path": "/etc/myapp/tls.crt", "Format": "Pem", "KeyPath": "/etc/myapp/tls.key", "PasswordSecretName": "tls-key-password" } }
 ```
 
-The password is a secret in the `ProtectedReadOnlyCache` given to the loader - a file in a
-`FilePerSecretCache` folder named `tls-pfx-password`, say. A PEM key must be encrypted PKCS#8
+The password is a secret in the `ProtectedReadOnlyCache` given to the loader. On Linux, protect it
+with the native library and read it with `hkdfguard-native`'s `NativeSecretSource`:
+
+```sh
+printf '%s' "$PFX_PASSWORD" | sudo hkdfguard protect -sn com.company.orders \
+    -sid tls-pfx-password --secret-stdin \
+    -kf /etc/hkdfguard/keys/com.company.orders/tls-pfx-password.secret -g orders
+```
+
+```python
+from hkdfguard.native import NativeSecretSource
+
+passwords = NativeSecretSource("com.company.orders", {
+    "tls-pfx-password": "/etc/hkdfguard/keys/com.company.orders/tls-pfx-password.secret",
+})
+loader = CertificateOptionsLoader(passwords)
+```
+
+The loader reads the certificate and key files through `TrustedFile`: each is refused with
+`PermissionError` unless only the operating system's administrators could have written it and the
+folders above it. When another account deploys them - `/etc/myapp` owned by a `deploy` user, say -
+name it: `CertificateOptionsLoader(passwords, file_trust=KeyFileTrust(unix_user_ids=[1001]))`
+(`KeyFileTrust` from `hkdfguard.securefile`; `windows_principals=[sid]` on Windows). Each file may be
+at most 1 MiB.
+
+## A container: a secret the orchestrator mounts
+
+A Kubernetes TLS secret, a CSI secrets-store volume or a Docker secret arrives as a plain PEM key the
+orchestrator writes from its own secret store. Accept it with `AllowUnprotectedPrivateKey`:
+
+```json
+"Certificate": { "File": { "Path": "/etc/tls/tls.crt", "Format": "Pem", "KeyPath": "/etc/tls/tls.key", "AllowUnprotectedPrivateKey": true } }
+```
+
+```yaml
+volumes:
+  - name: tls
+    secret: { secretName: api-tls, defaultMode: 0400 }   # readable by the pod's runAsUser alone
+containers:
+  - volumeMounts: [{ name: tls, mountPath: /etc/tls, readOnly: true }]
+```
+
+`TrustedFile` follows the volume's `..data` links, which root owns, and checks who can write the key
+and every folder above it - not who can read it, so set the mode as above. It refuses a key under a
+folder every user can write, sticky or not: check the mount folder with `ls -ld /etc/tls` in the
+container.
+
+The secret name is bound into the password's wrapping key exactly as given to `-sid`, so it must be
+1-64 lowercase ASCII letters, digits, `.`, `_` and `-`: rename a `PasswordSecretName` with uppercase
+letters. The file must lie beneath one of the native policy's key file roots, as a key file must.
+Any other `ProtectedReadOnlyCache` works too - a file in a `FilePerSecretCache` folder named
+`tls-pfx-password`, say. [Protect a certificate's password](protect-a-certificate-password.md)
+covers `hkdfguard protect` and what can go wrong. A PEM key must be encrypted PKCS#8
 (`openssl pkcs8 -topk8 -v2 aes-256-cbc`); re-export a legacy RC2/RC4 PKCS#12 with
 `openssl pkcs12 -export` (without `-legacy`).

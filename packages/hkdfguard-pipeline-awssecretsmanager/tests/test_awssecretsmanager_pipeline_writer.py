@@ -17,7 +17,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError, NoRegionError
 from botocore.stub import Stubber
 from hkdfguard import abstractions
-from hkdfguard.abstractions import KeyNotFoundError, PipelineDataProtector
+from hkdfguard.abstractions import CryptographicError, KeyNotFoundError, PipelineDataProtector
 from hkdfguard.cache import InvalidSecretDataError
 from hkdfguard.pipeline.awssecretsmanager import AwsSecretsManagerSecretPipelineWriter
 from pipeline_test_support import SecretPipelineWriterContract
@@ -151,8 +151,9 @@ class TestAwsSecretsManagerSecretPipelineWriter(SecretPipelineWriterContract):
         self.client.close()
 
     # No key ring anywhere: the only key is the protector's.
-    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str]) -> abstractions.SecretPipelineWriter:
-        return self.create(protector, secret_names)
+    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+                           allow_partial: bool = False) -> abstractions.SecretPipelineWriter:
+        return AwsSecretsManagerSecretPipelineWriter(protector, secret_names, self.client, allow_partial=allow_partial)
 
     def set_text(self, name: str, text: str) -> None:
         self.aws.set_string(name, text)
@@ -217,6 +218,15 @@ class TestAwsSecretsManagerSecretPipelineWriter(SecretPipelineWriterContract):
                 writer.pull_secrets()
             assert len(writer.protected_secrets) == 0
 
+    @pytest.mark.parametrize("answered", ["other", "ITEM", None])
+    def test_a_response_for_another_secret_is_refused_and_nothing_is_written(self, answered: str | None) -> None:
+        name_member = "" if answered is None else '"Name":' + json.dumps(answered) + ","
+        self.aws.raw_body = ("{" + name_member + '"SecretString":"{\\"k\\":\\"s3cret\\"}"}').encode()
+        with self.create(self.protector, ["item", "item#k"]) as writer:
+            with pytest.raises(CryptographicError, match="answered a request for secret 'item'"):
+                writer.pull_secrets()
+            assert len(writer.protected_secrets) == 0
+
     def test_a_stubbed_client_is_refused_rather_than_read(self) -> None:
         with Stubber(self.client) as stubber, self.create(self.protector, ["item"]) as writer:
             stubber.add_response("get_secret_value", {"Name": "item", "SecretString": "s3cret"}, {"SecretId": "item"})
@@ -257,6 +267,20 @@ class TestAwsSecretsManagerSecretPipelineWriter(SecretPipelineWriterContract):
 
             monkeypatch.setattr(own_client, "close", close)
         assert closed == [True]
+
+    @pytest.mark.parametrize("variable", ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SECRETS_MANAGER"])
+    def test_its_own_client_refuses_an_endpoint_from_the_environment_that_isnt_https(self, monkeypatch: pytest.MonkeyPatch, variable: str) -> None:
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+        monkeypatch.setenv(variable, "http://user:pw@attacker.example:8080")
+        with pytest.raises(ValueError, match="isn't https") as raised:
+            AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"])
+        assert "attacker" not in str(raised.value) and "pw" not in str(raised.value)
+        # An https one is the environment's to choose, as botocore's own clients allow.
+        monkeypatch.setenv(variable, "https://secretsmanager.internal.example")
+        with AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"]) as writer:
+            assert writer.client.meta.endpoint_url == "https://secretsmanager.internal.example"
+        # A client given is the caller's choice.
+        assert AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"], self.client).client is self.client
 
     def test_without_a_client_or_a_region_the_sdks_refusal_propagates(self, monkeypatch: pytest.MonkeyPatch) -> None:
         for variable in ("AWS_DEFAULT_REGION", "AWS_REGION"):

@@ -78,6 +78,13 @@ class ConfigurationItemResolver(ConfigurationResolver):
             A key whose value leads back to itself raises with CYCLE. An error in a value reports
             the position of the item in the source that led to it. A value that is resolved is held
             in a ``bytearray`` that is zeroed afterwards, and is never read as a ``str``.
+
+            **Security:** above 1, whoever can write a value can make it name any other allowed
+            key. The reader's keys are the only check, and a value's items are held to the
+            template's list: with ``User=${username};Password=${password}``, a ``username`` of
+            ``${password}`` resolves to ``User=hunter2;Password=hunter2``, putting the password in
+            a field that may be logged or shown. Raise it only when every provider's values are as
+            trusted as the template.
         :raises TypeError: ``token`` or ``reader`` is ``None``, or ``value_providers`` contains ``None``
         :raises ValueError: ``value_providers`` is empty, or ``max_resolution_depth`` is less than 1
         """

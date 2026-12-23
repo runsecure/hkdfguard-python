@@ -7,19 +7,23 @@ Python port of hkdfguard-dotnet and hkdfguard-java: values encrypted by any of t
 the others. Every distribution installs one subpackage of the shared `hkdfguard` namespace package.
 
 ```
-pip install hkdfguard-pipeline-awssecretsmanager hkdfguard-cryptoprovider-aesgcm256 hkdfguard-dataencryptionkey
+pip install hkdfguard-pipeline-awssecretsmanager hkdfguard-cryptoprovider-managed hkdfguard-dataencryptionkey
 ```
 
 ```python
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.abstractions import AeadAlgorithm
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 from hkdfguard.pipeline.awssecretsmanager import AwsSecretsManagerSecretPipelineWriter
 
-with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector,
+with (PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector,
       AwsSecretsManagerSecretPipelineWriter(protector, ["prod/app#username", "prod/app#password", "prod/api-key"]) as writer):
     writer.pull_secrets()                                    # or: await writer.pull_secrets_async()
     writer.write_protected_secret_files("/etc/myapp/secrets")  # prod__app__username, prod__app__password, prod__api-key
-    # Then hand protector.get_key_as_base64() to the wrap tool, and register the key at version 3.
+    # Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+    # for signed delivery - with protector.write_dek(stdin), and deploy the host's key_files
+    # entry with it: version 3, the key file's path, and algorithm protector.algorithm.
+    # The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
 ```
 
 No key ring is involved, and the writer is independent of `hkdfguard-cache-awssecretsmanager`.
@@ -34,7 +38,7 @@ package only reads.
   but 1-512 ASCII letters, digits and `/_+=.@-` - or holding `+`, `=` or `@`, which no file name can,
   is refused with `ValueError` when the writer is made.
 - **Values.** A `SecretBinary` is refused with `InvalidSecretDataError`: the protector encrypts text.
-  A secret that doesn't exist (`ResourceNotFoundException`) or is empty is reported missing.
+  A secret that doesn't exist (`ResourceNotFoundException`) or is empty is reported missing (`KeyNotFoundError`), and then nothing is written unless the writer was made with `allow_partial=True`.
 - **Failures.** Anything else - access denied, a secret scheduled for deletion, AWS unreachable, no
   credentials - raises botocore's exception (`ClientError`, or the client's modeled subclass, or a
   `BotoCoreError`), and nothing is kept; a response body that can't be trusted as Secrets Manager's
@@ -42,6 +46,10 @@ package only reads.
 - **The client.** Without one, the writer makes its own -
   `botocore.session.get_session().create_client("secretsmanager")`, with the region and credentials
   from the environment or profile (IRSA or EKS Pod Identity on EKS) - and closes it on `close()`.
+  Its endpoint and trust come from there too: `AWS_ENDPOINT_URL` (or
+  `AWS_ENDPOINT_URL_SECRETS_MANAGER`), the profile's `endpoint_url`, and `AWS_CA_BUNDLE`. Whoever
+  sets the pipeline's environment chooses where its credentials go and whose answers it trusts, so
+  treat those like credentials. An endpoint that isn't https is refused with `ValueError`.
   Pass `client=` to use your own (`boto3.client("secretsmanager", region_name=...)`), configured with
   its own timeouts and retries; the writer leaves it open. botocore is synchronous, so
   `pull_secrets_async` makes each call in a worker thread.

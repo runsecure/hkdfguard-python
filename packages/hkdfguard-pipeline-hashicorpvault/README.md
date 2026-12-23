@@ -7,25 +7,29 @@ Python port of hkdfguard-dotnet and hkdfguard-java: values encrypted by any of t
 the others. Every distribution installs one subpackage of the shared `hkdfguard` namespace package.
 
 ```
-pip install hkdfguard-pipeline-hashicorpvault hkdfguard-cryptoprovider-aesgcm256 hkdfguard-dataencryptionkey
+pip install hkdfguard-pipeline-hashicorpvault hkdfguard-cryptoprovider-managed hkdfguard-dataencryptionkey
 ```
 
 ```python
 import os
 
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.abstractions import AeadAlgorithm
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 from hkdfguard.integration.hashicorpvault import StaticVaultTokenSource
 from hkdfguard.pipeline.hashicorpvault import HashiCorpVaultPipelineOptions, HashiCorpVaultSecretPipelineWriter
 
 options = HashiCorpVaultPipelineOptions(mount_path="secret")  # KV version 2, reading "value" from a name without a key
-with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector,
+with (PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector,
       StaticVaultTokenSource(os.environ["VAULT_TOKEN"]) as token,
       HashiCorpVaultSecretPipelineWriter(os.environ["VAULT_ADDR"], token, protector,
                                          ["myapp/db#username", "myapp/db#password", "myapp/api"], options=options) as writer):
     writer.pull_secrets()                                    # or: await writer.pull_secrets_async()
     writer.write_protected_secret_files("/etc/myapp/secrets")  # myapp__db__username, myapp__db__password, myapp__api
-    # Then hand protector.get_key_as_base64() to the wrap tool, and register the key at version 3.
+    # Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+    # for signed delivery - with protector.write_dek(stdin), and deploy the host's key_files
+    # entry with it: version 3, the key file's path, and algorithm protector.algorithm.
+    # The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
 ```
 
 No key ring is involved, and the writer is independent of `hkdfguard-cache-hashicorpvault`. Naming,
@@ -39,24 +43,25 @@ only reads.
   it reads, never `list`. A path that isn't one - segments of ASCII letters, digits, `-`, `_` and
   `.`, no segment `.` or `..`, at most 512 characters, such as `ConnectionStrings:Admin` - is refused
   with `ValueError` when the writer is made.
-- **Answers.** A secret that doesn't exist (404 with no errors), whose latest version is deleted, or
-  that has no such key, is reported missing. Any other answer raises `VaultRequestError` with Vault's
-  status and errors, never the token: 403, a 404 naming an error (no such mount), a redirect, which
+- **Answers.** A secret that doesn't exist (404 with Vault's empty error list), whose latest version is deleted, or
+  that has no such key, is reported missing (`KeyNotFoundError`), and then nothing is written unless the writer was made with `allow_partial=True`. Any other answer raises `VaultRequestError` with Vault's
+  status and errors, never the token: 403, a 404 naming an error (no such mount) or without Vault's shape (a gateway's `{"message": ...}`), a redirect, which
   is never followed. Transient failures (no answer, a connection lost mid-response, a timed-out
   attempt, 429, a 5xx other than 501) are retried `retry_count` times (3-10), backing off from
   `retry_delay` up to 10 seconds plus a random 0-100 ms; once the retries are spent, a failure
   without an answer raises its `OSError`. A response that isn't Vault's JSON raises
   `InvalidSecretDataError`. Nothing is kept from a failed pull.
 - **The token** comes from a `VaultTokenSource` - `StaticVaultTokenSource` for one you hold - as the
-  transit key wrapper's does: in plaintext, since a pipeline has no key ring to protect it with. It
+  runtime cache's does: in plaintext, since a pipeline has no key ring to protect it with. It
   is asked for once per secret, copied into a bytearray, and zeroed once that secret's requests have
   been sent; a source's failure propagates unretried, and one that supplies no token, or one that
   isn't printable ASCII without spaces, fails the pull with `RuntimeError` before any request.
   `http.client` copies each header line into `bytes` of its own, which Python can't zero.
 - **The address** must be https, except on a loopback address (a local Vault Agent or dev server);
   a path is kept as a prefix. Set `tls` (a `VaultTlsOptions` from PEM files: a password-protected
-  PKCS#12 key store needs a key ring) or `ssl_context` to trust a private CA or present a client
-  certificate. Every request has a connection of its own, through no proxy.
+  PKCS#12 key store needs a key ring; each file is read through `TrustedFile` with its
+  `file_trust`, administrators only by default) or `ssl_context` to trust a private CA or present a
+  client certificate. Every request has a connection of its own, through no proxy.
 
 **The secret never becomes a `str`.** As `hkdfguard-cache-hashicorpvault` does, the response body
 is read straight off the socket into a bytearray of the library's own, and each key's value is
@@ -83,8 +88,8 @@ reading Vault; what it pulled can still be written.
 The token sources, `VaultTlsOptions`, `VaultRequestError` and the options' base,
 `VaultConnectionOptions`, are
 [hkdfguard-integration-hashicorpvault](https://pypi.org/project/hkdfguard-integration-hashicorpvault/)'s,
-which makes and reads each request the same way for this writer, the runtime cache, the transit key
-wrapper and the Vault client.
+which makes and reads each request the same way for this writer, the runtime cache and the Vault
+client.
 
 Requires Python 3.12 or later. See the
 [repository README](https://github.com/runsecure/hkdfguard-python#readme) for the full package list,

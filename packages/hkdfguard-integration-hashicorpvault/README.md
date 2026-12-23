@@ -31,7 +31,7 @@ See [Call Vault's API with the HashiCorp Vault client](https://github.com/runsec
 ## What the other Vault integrations share
 
 [hkdfguard-cache-hashicorpvault](https://pypi.org/project/hkdfguard-cache-hashicorpvault/) and
-[hkdfguard-keywrapping-hashicorpvault](https://pypi.org/project/hkdfguard-keywrapping-hashicorpvault/)
+[hkdfguard-pipeline-hashicorpvault](https://pypi.org/project/hkdfguard-pipeline-hashicorpvault/)
 depend on this distribution - though not on the client itself, since each makes its few requests its
 own way, never holding a secret in a `str`. Both make each attempt the same way: a connection of its
 own with the headers every Vault request carries, the token added from a bytearray that is zeroed,
@@ -54,8 +54,19 @@ one with `keytool -importkeystore -deststoretype PKCS12`. Python's `ssl` loads a
 a file, so the key is written PEM-encrypted under a one-time password held only in memory to a
 temporary file, loaded, and deleted at once; it never reaches the disk in the clear.
 
-An address must be https, except on loopback (a local Vault Agent or dev server), and must not hold
-credentials, a query or a fragment. A path is `/`-separated segments of letters, digits, `.`, `_` and
+Every file `VaultTlsOptions` names - the CA certificate file, each file in the CA directory, the
+client certificate and key, and both key stores - is read through `TrustedFile`
+(`hkdfguard-securefile`), and refused unless only the operating system's administrators, and the
+principals `file_trust` (a `KeyFileTrust`) names, could have written or replaced it and every folder
+above it: whoever can add a CA certificate can have the client trust their own server and send it
+the token. Add the account or group that deploys the files to `file_trust`, never the account the
+application runs as, except on a developer machine. `VaultClientOptions.from_environment` takes it
+as `tls_file_trust`. The client key and the key stores are read into a buffer zeroed once parsed.
+
+An address must be https, except on loopback (a local Vault Agent or dev server: a loopback IP
+address, or `localhost` when it resolves only to loopback addresses), and must not hold
+credentials, a query or a fragment. Errors never quote a response body that isn't Vault's, a URL's
+user info, query or fragment, or an environment variable's value. A path is `/`-separated segments of letters, digits, `.`, `_` and
 `-`, none `.` or `..`. A request that fails transiently is retried 3-10 times, waiting from the
 configured delay and doubling up to 10 seconds, plus a random 0-100 ms.
 

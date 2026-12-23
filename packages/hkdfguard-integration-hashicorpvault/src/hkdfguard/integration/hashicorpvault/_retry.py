@@ -58,6 +58,11 @@ class VaultRetryOptions:
     """Whether to retry; ``None`` for :func:`default_retry_policy`."""
     backoff: Backoff | None = None
     """How long to wait before a retry; ``None`` for :func:`linear_jitter_backoff`."""
+    replay_writes: bool = False
+    """Whether a POST that Vault may have acted on is sent again: after a 5xx, or a connection lost
+    once the request was sent. Off by default, unlike vault-client-go, since a write sent twice may be
+    made twice (a second token, secret ID or version). A POST that never left this process, or that
+    Vault answered 412 or 429, is retried either way; sys/wrapping/unwrap and rewrap never are."""
 
 
 class VaultRateLimiter:

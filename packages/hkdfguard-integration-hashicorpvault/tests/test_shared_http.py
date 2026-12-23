@@ -1,9 +1,8 @@
-"""The helpers the transit key wrapper and the secret cache share to make a request."""
+"""The helpers the secret cache and the pipeline writer share to make a request."""
 
 from __future__ import annotations
 
 import http.client
-import os
 import ssl
 import threading
 import time
@@ -12,8 +11,8 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from hkdfguard.abstractions import DataProtector, KeyWrapper, WritableBuffer
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.abstractions import AeadAlgorithm, DataProtector
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.integration.hashicorpvault import VaultRequestError, VaultTlsOptions
@@ -34,28 +33,10 @@ from hkdfguard.integration.hashicorpvault._tls import check_tls_options
 TOKEN = "hvs.example-token"
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Any, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Any, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 @pytest.fixture
 def protector() -> Iterator[DataProtector]:
     ring = DefaultKeyRing(DefaultFormatProvider())
-    ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+    ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
     yield ring.create_protector("HkdfGuard.Integration.HashiCorpVault.Token")
     ring.close()
 
@@ -285,6 +266,17 @@ def test_an_http_address_connects_in_the_clear_and_https_over_the_default_contex
     secure = VaultConnector(True, "vault.example.com", None, timedelta(seconds=3))
     assert type(secure.connect()) is http.client.HTTPSConnection
     assert secure.ssl_context is not None and secure.ssl_context.check_hostname
+
+
+@pytest.mark.parametrize(("https", "host", "port"), [
+    (False, "::1", 80), (False, "::ffff:7f00:1", 80), (True, "::1", 443), (True, "2001:db8::8200", 443),
+    (False, "127.0.0.1", 80), (True, "vault.example.com", 443),
+])
+def test_an_address_without_a_port_connects_to_its_schemes_port_on_the_whole_host(https: bool, host: str, port: int) -> None:
+    # Given no port, http.client would read one off the host: "::ffff:7f00:1" would become host
+    # "::ffff:7f00", port 1 - not the loopback address the address was checked as.
+    connection = VaultConnector(https, host, None, timedelta(seconds=3)).connect()
+    assert (connection.host, connection.port) == (host, port)
 
 
 def test_an_ssl_context_given_is_used_as_it_is() -> None:

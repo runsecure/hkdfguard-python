@@ -9,22 +9,20 @@ import re
 import secrets
 import shutil
 import sys
-from collections.abc import Buffer, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from hkdfguard.abstractions import (
+    AeadAlgorithm,
     AuthenticationTagMismatchError,
     KeyNotFoundError,
-    KeyTrackingValue,
-    KeyWrapper,
     ProtectedConfigurationPurpose,
     ProtectedReadOnlyCache,
-    WritableBuffer,
 )
 from hkdfguard.cache import FilePerSecretCache, ProtectedCache, ProtectedCacheCollection
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames
@@ -40,26 +38,8 @@ from opentelemetry.trace import StatusCode
 # --- Helpers ----------------------------------------------------------------------------------
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 def new_key() -> DataEncryptionKey:
-    return DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60))
+    return DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM))
 
 
 @pytest.fixture
@@ -235,7 +215,9 @@ def test_a_folder_removed_after_construction_reports_every_secret_missing(folder
     assert run(cache.decrypt_async("item", bytearray(16))) == 0
 
 
-@pytest.mark.parametrize("name", ["", ".hidden", "..", "../item", "sub/item", "sub\\item", "db:password", "café", "item\n", "a" * 256])
+@pytest.mark.parametrize("name", ["", ".hidden", "..", "../item", "sub/item", "sub\\item", "db:password", "café", "item\n", "a" * 256,
+                                  # Windows opens a device for these, and drops a trailing '.': refused on every platform.
+                                  "item.", "CON", "con", "Nul", "aux.txt", "prn.tar.gz", "COM1", "com0", "lpt9.log", "LPT5"])
 def test_a_name_that_cant_be_a_file_name_is_missing_without_reading_outside_the_folder(folder: Path, ring: DefaultKeyRing, name: str) -> None:
     (folder / "sub").mkdir()
     write(folder, ring, "item", "value")
@@ -250,25 +232,99 @@ def test_a_name_that_cant_be_a_file_name_is_missing_without_reading_outside_the_
 
 def test_is_valid_name_accepts_up_to_max_name_length_of_letters_digits_and_punctuation() -> None:
     assert FilePerSecretCache.is_valid_name("Db-Password_v2.txt")
+    # Only the device names themselves, with or without an extension.
+    for name in ("console", "nul-device", "COM10", "LPT", "com", "auxiliary.txt", "my.con", "a.b"):
+        assert FilePerSecretCache.is_valid_name(name), name
     assert FilePerSecretCache.is_valid_name("a" * FilePerSecretCache.MAX_NAME_LENGTH)
     assert not FilePerSecretCache.is_valid_name("a" * (FilePerSecretCache.MAX_NAME_LENGTH + 1))
     assert not FilePerSecretCache.is_valid_name(None)
     assert not FilePerSecretCache.is_valid_name(42)  # type: ignore[arg-type]
 
 
-def test_names_are_matched_exactly(folder: Path, ring: DefaultKeyRing) -> None:
+def folder_ignores_case(folder: Path) -> bool:
+    probe = folder / "case-probe"
+    probe.write_bytes(b"")
+    try:
+        return (folder / "CASE-PROBE").exists()
+    finally:
+        probe.unlink()
+
+
+def test_names_are_looked_up_as_the_filesystem_finds_them(folder: Path, ring: DefaultKeyRing) -> None:
     write(folder, ring, "item", "value")
     cache = create_cache(folder, ring)
     assert decrypt_string(cache, "item") == "value"
 
-    if sys.platform.startswith("linux"):
+    if folder_ignores_case(folder):
+        # Windows, and macOS by default, find the same file by another spelling; the spelling is
+        # loaded and authenticated for itself. ProtectedConfigurationPurpose ignores ASCII case, so
+        # the file's value is that spelling's too - and the one entry, spelled otherwise, is no twin.
+        assert decrypt_string(cache, "ITEM") == "value"
+    else:
         # Linux finds files exactly, so another spelling is another, missing, file.
         assert cache.decrypt("ITEM", bytearray(16)) == 0
-    elif sys.platform == "win32":
-        # Windows finds the same file by another spelling (as macOS does by default); the spelling is
-        # loaded and authenticated for itself. ProtectedConfigurationPurpose ignores ASCII case, so
-        # the file's value is that spelling's too.
-        assert decrypt_string(cache, "ITEM") == "value"
+
+
+def assert_refused_as_case_twins(cache: FilePerSecretCache, name: str) -> None:
+    lookups: list[Callable[[], object]] = [lambda: cache.decrypt(name, bytearray(64)), lambda: cache.find_max_decrypted_length(name),
+                                           lambda: run(cache.decrypt_async(name, bytearray(64))), lambda: run(cache.find_max_decrypted_length_async(name))]
+    for lookup in lookups:
+        with pytest.raises(PermissionError, match="differing only in case authenticate as each other"):
+            lookup()
+
+
+def test_a_folder_holding_two_spellings_of_a_name_refuses_both(folder: Path, ring: DefaultKeyRing) -> None:
+    if folder_ignores_case(folder):
+        pytest.skip("This filesystem ignores case, so a folder can't hold two spellings of a name.")
+    write(folder, ring, "db-password", "real")
+    # Bound to "db-password", and so to "DB-PASSWORD" too: the AAD ignores ASCII case.
+    write(folder, ring, "DB-PASSWORD", "planted")
+    cache = create_cache(folder, ring)
+
+    assert_refused_as_case_twins(cache, "db-password")
+    assert_refused_as_case_twins(cache, "DB-PASSWORD")
+    assert_refused_as_case_twins(cache, "Db-Password")
+
+    # Nothing was cached: with the twin gone the real value is read.
+    (folder / "DB-PASSWORD").unlink()
+    assert decrypt_string(cache, "db-password") == "real"
+
+
+def test_case_twins_are_refused_whatever_the_filesystem(folder: Path, ring: DefaultKeyRing, monkeypatch: pytest.MonkeyPatch) -> None:
+    # As a case-sensitive filesystem would list the folder; the files themselves are found as usual.
+    write(folder, ring, "item", "value")
+    write(folder, ring, "other", "value")
+    listdir = os.listdir
+
+    def listing(path: str | os.PathLike[str]) -> list[str]:
+        entries = listdir(path)
+        return [*entries, "ITEM"] if Path(path) == folder else entries
+
+    monkeypatch.setattr(os, "listdir", listing)
+    cache = create_cache(folder, ring)
+
+    assert_refused_as_case_twins(cache, "item")
+    assert decrypt_string(cache, "other") == "value"
+    with pytest.raises(PermissionError) as raised:
+        cache.decrypt("item", bytearray(64))
+    assert "2 files named 'item' ignoring case ('ITEM', 'item')" in str(raised.value)
+
+
+def test_a_missing_name_without_twins_is_reported_missing(folder: Path, ring: DefaultKeyRing) -> None:
+    write(folder, ring, "db-password", "real")
+    cache = create_cache(folder, ring)
+
+    assert cache.decrypt("absent", bytearray(16)) == 0
+    assert cache.find_max_decrypted_length("absent") is None
+
+
+def test_a_folder_removed_after_creation_reports_names_missing(folder: Path, ring: DefaultKeyRing) -> None:
+    removed = folder / "removed"
+    removed.mkdir(mode=0o700)
+    cache = create_cache(removed, ring)
+    removed.rmdir()
+
+    assert cache.decrypt("absent", bytearray(16)) == 0
 
 
 # --- Name binding -----------------------------------------------------------------------------
@@ -329,7 +385,7 @@ def test_a_value_under_an_older_key_version_still_decrypts_after_rotation(folder
 
 
 def test_a_value_under_a_key_version_the_ring_doesnt_hold_raises(folder: Path, ring: DefaultKeyRing) -> None:
-    (folder / "item").write_text(DefaultFormatProvider().format(KeyTrackingValue(7, os.urandom(40))))
+    (folder / "item").write_text(DefaultFormatProvider().format(7, base64.b64encode(os.urandom(40))))
     cache = create_cache(folder, ring)
 
     with pytest.raises(KeyNotFoundError):
