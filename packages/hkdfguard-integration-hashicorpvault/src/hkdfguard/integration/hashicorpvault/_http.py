@@ -11,6 +11,7 @@ import logging
 import secrets
 import socket
 import ssl
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -336,6 +337,17 @@ class Abandon:
             # Already closed, the read it would end fails anyway.
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
+            if sys.platform == "win32":
+                # On Windows a shutdown doesn't wake a read blocked on the socket - it waits on to the
+                # socket's timeout, or the server's answer - but closing its handle does: the read
+                # fails at once. close() won't do it while http.client's response file is open on the
+                # socket (it only marks it closed), so the handle is detached and closed itself. The
+                # socket, never used again, is left without one, so its owner's own close is a no-op
+                # and can't close a handle Windows has since reused.
+                with contextlib.suppress(OSError):
+                    handle = sock.detach()
+                    if handle != -1:
+                        socket.close(handle)
 
 
 def deadline_passed(deadline: float) -> bool:

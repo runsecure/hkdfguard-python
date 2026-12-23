@@ -8,6 +8,7 @@ import asyncio
 import dataclasses
 import http.server
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -258,7 +259,13 @@ def test_the_deadline_shuts_down_the_socket_in_flight_and_only_within_its_block(
         started = time.monotonic()
         with watch.expire_at(time.monotonic() + 0.2):
             left.settimeout(5)
-            assert left.recv(1) == b""
+            if sys.platform == "win32":
+                # Its handle closed as well: only that wakes a blocked read on Windows.
+                with pytest.raises(OSError) as raised:
+                    left.recv(1)
+                assert not isinstance(raised.value, TimeoutError)
+            else:
+                assert left.recv(1) == b""
         assert 0.15 < time.monotonic() - started < 2
         assert not watch.abandoned
     finally:
@@ -287,9 +294,9 @@ def test_an_abandoned_read_fails_with_the_abandons_error(server: VaultConnector)
     started = time.monotonic()
     with exchange(server, "GET", "/v1/a", None, TIMEOUT, abandon=abandon) as (_, body), pytest.raises(ConnectionAbortedError, match="cancelled here"):
         read_body(body, bytearray(16))
-    # Shut down, the socket doesn't wait for Vault - except on Windows, where that doesn't wake a
-    # blocked read, which runs on to Vault's answer.
-    assert time.monotonic() - started < 3
+    # Shut down (and on Windows its handle closed, as only that wakes a blocked read there), the socket doesn't
+    # wait for Vault's answer, two seconds away.
+    assert time.monotonic() - started < 1.5
 
 
 def test_an_abandoned_call_sends_no_request() -> None:

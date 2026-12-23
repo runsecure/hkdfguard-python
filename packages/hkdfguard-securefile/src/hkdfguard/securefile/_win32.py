@@ -329,12 +329,16 @@ class _AllowOrDenyAce(Structure):
 def security_descriptor_of(path: str) -> SecurityDescriptorInfo:
     """The owner and DACL of a file or folder, by path.
 
+    :raises FileNotFoundError: it, or a folder in its path, doesn't exist
     :raises PermissionError: this account may not read them
     :raises OSError: they could not be read
     """
     descriptor = c_void_p()
     error = _advapi32().GetNamedSecurityInfoW(path, _SE_FILE_OBJECT, _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
                                               None, None, None, None, byref(descriptor))
+    if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+        # A missing file or folder is missing, not unreadable: callers report it as absent (FileNotFoundError), as opening it would.
+        raise FileNotFoundError(f"'{path}' was not found.")
     if error == _ERROR_ACCESS_DENIED:
         raise PermissionError(f"This account may not read the permissions of '{path}'.")
     if error != 0:
