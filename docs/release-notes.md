@@ -336,6 +336,11 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   spelling of the name that differs only in ASCII case.
 - **`ConfigurationKeyError` can be pickled**, so it crosses a process pool with its key, code and
   position.
+- **`FilePerSecretCache` refuses names that differ only in case.** A value is bound to its name
+  ignoring ASCII case, so on Linux the files `db-password` and `DB-PASSWORD` authenticate as each
+  other, and a copy of one served as the other's secret. While the folder holds two such files,
+  looking up either name raises `PermissionError` and caches nothing. The docstring, which said each
+  spelling was authenticated separately, is corrected.
 - **`max_resolution_depth` carries a security warning.** Above 1, whoever can write a value a
   template uses can make it name another secret. The docstring and how-to now say so; the default
   stays 1, and `ResolvingProtectedCacheCollection` always resolves one level.

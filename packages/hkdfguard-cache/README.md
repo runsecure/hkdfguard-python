@@ -33,8 +33,11 @@ secrets = FilePerSecretCache("/etc/myapp/secrets", KeyFileTrust(unix_user_ids=[1
 ```
 
 A name is a file name - 1-255 ASCII letters, digits, `-`, `_` and `.`, neither starting nor ending with `.`, and not a Windows device name such as `CON` or `com1.txt` - and
-is matched exactly; any other name, a missing or empty file and a missing folder return 0 and aren't
-remembered. A file copied under another name fails with `AuthenticationTagMismatchError`, a file over
+is looked up as the filesystem finds it; any other name, a missing or empty file and a missing folder
+return 0 and aren't remembered. A file copied under another name fails with
+`AuthenticationTagMismatchError`. The binding ignores ASCII case, so a name whose folder also holds a
+file differing from it only in case (Linux tells `db-password` and `DB-PASSWORD` apart) raises
+`PermissionError` instead of being read. A file over
 64 KiB with `FileTooLargeError`, and neither is cached. `decrypt_async` reads a file in a worker
 thread. A changed file is picked up by a new instance.
 

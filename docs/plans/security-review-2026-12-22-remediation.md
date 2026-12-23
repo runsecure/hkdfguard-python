@@ -365,6 +365,15 @@ no freshness.
 - **Later, across the three ports:** whether the AAD should carry the exact name, the key version, or
   a namespace per use. Any of these is a format version step.
 
+**Status: done (the "now" part).** Decision taken: refuse case twins. `FilePerSecretCache._load`,
+after the trusted read, lists the folder and raises `PermissionError` when more than one entry equals
+the name ignoring ASCII case; nothing is cached. Counting entries works on both kinds of filesystem:
+one that ignores case lists one entry, perhaps spelled otherwise. A missing name lists nothing. The
+docstring and READMEs now say the binding ignores case. The real-filesystem test runs only where the
+folder is case-sensitive (Linux CI); a patched listing covers every platform. Cross-port: .NET's
+`FilePerSecretCache` needs the same check. The format questions (exact name, key version or a
+namespace in the AAD; freshness) stay open for a joint decision across .NET, Java and Python.
+
 ## Group 12. Scripts
 
 **Findings:** L25.

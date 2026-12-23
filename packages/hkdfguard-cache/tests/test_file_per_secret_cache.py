@@ -9,7 +9,7 @@ import re
 import secrets
 import shutil
 import sys
-from collections.abc import Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -241,19 +241,81 @@ def test_is_valid_name_accepts_up_to_max_name_length_of_letters_digits_and_punct
     assert not FilePerSecretCache.is_valid_name(42)  # type: ignore[arg-type]
 
 
-def test_names_are_matched_exactly(folder: Path, ring: DefaultKeyRing) -> None:
+def folder_ignores_case(folder: Path) -> bool:
+    probe = folder / "case-probe"
+    probe.write_bytes(b"")
+    try:
+        return (folder / "CASE-PROBE").exists()
+    finally:
+        probe.unlink()
+
+
+def test_names_are_looked_up_as_the_filesystem_finds_them(folder: Path, ring: DefaultKeyRing) -> None:
     write(folder, ring, "item", "value")
     cache = create_cache(folder, ring)
     assert decrypt_string(cache, "item") == "value"
 
-    if sys.platform.startswith("linux"):
+    if folder_ignores_case(folder):
+        # Windows, and macOS by default, find the same file by another spelling; the spelling is
+        # loaded and authenticated for itself. ProtectedConfigurationPurpose ignores ASCII case, so
+        # the file's value is that spelling's too - and the one entry, spelled otherwise, is no twin.
+        assert decrypt_string(cache, "ITEM") == "value"
+    else:
         # Linux finds files exactly, so another spelling is another, missing, file.
         assert cache.decrypt("ITEM", bytearray(16)) == 0
-    elif sys.platform == "win32":
-        # Windows finds the same file by another spelling (as macOS does by default); the spelling is
-        # loaded and authenticated for itself. ProtectedConfigurationPurpose ignores ASCII case, so
-        # the file's value is that spelling's too.
-        assert decrypt_string(cache, "ITEM") == "value"
+
+
+def assert_refused_as_case_twins(cache: FilePerSecretCache, name: str) -> None:
+    lookups: list[Callable[[], object]] = [lambda: cache.decrypt(name, bytearray(64)), lambda: cache.find_max_decrypted_length(name),
+                                           lambda: run(cache.decrypt_async(name, bytearray(64))), lambda: run(cache.find_max_decrypted_length_async(name))]
+    for lookup in lookups:
+        with pytest.raises(PermissionError, match="differing only in case authenticate as each other"):
+            lookup()
+
+
+def test_a_folder_holding_two_spellings_of_a_name_refuses_both(folder: Path, ring: DefaultKeyRing) -> None:
+    if folder_ignores_case(folder):
+        pytest.skip("This filesystem ignores case, so a folder can't hold two spellings of a name.")
+    write(folder, ring, "db-password", "real")
+    # Bound to "db-password", and so to "DB-PASSWORD" too: the AAD ignores ASCII case.
+    write(folder, ring, "DB-PASSWORD", "planted")
+    cache = create_cache(folder, ring)
+
+    assert_refused_as_case_twins(cache, "db-password")
+    assert_refused_as_case_twins(cache, "DB-PASSWORD")
+    assert_refused_as_case_twins(cache, "Db-Password")
+
+    # Nothing was cached: with the twin gone the real value is read.
+    (folder / "DB-PASSWORD").unlink()
+    assert decrypt_string(cache, "db-password") == "real"
+
+
+def test_case_twins_are_refused_whatever_the_filesystem(folder: Path, ring: DefaultKeyRing, monkeypatch: pytest.MonkeyPatch) -> None:
+    # As a case-sensitive filesystem would list the folder; the files themselves are found as usual.
+    write(folder, ring, "item", "value")
+    write(folder, ring, "other", "value")
+    listdir = os.listdir
+
+    def listing(path: str | os.PathLike[str]) -> list[str]:
+        entries = listdir(path)
+        return [*entries, "ITEM"] if Path(path) == folder else entries
+
+    monkeypatch.setattr(os, "listdir", listing)
+    cache = create_cache(folder, ring)
+
+    assert_refused_as_case_twins(cache, "item")
+    assert decrypt_string(cache, "other") == "value"
+    with pytest.raises(PermissionError) as raised:
+        cache.decrypt("item", bytearray(64))
+    assert "2 files named 'item' ignoring case ('ITEM', 'item')" in str(raised.value)
+
+
+def test_a_missing_name_isnt_checked_for_twins(folder: Path, ring: DefaultKeyRing, monkeypatch: pytest.MonkeyPatch) -> None:
+    def listing(path: str | os.PathLike[str]) -> list[str]:
+        raise AssertionError("listed")
+
+    monkeypatch.setattr(os, "listdir", listing)
+    assert create_cache(folder, ring).decrypt("absent", bytearray(16)) == 0
 
 
 # --- Name binding -----------------------------------------------------------------------------

@@ -50,17 +50,21 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     a file copied under any other name fails authentication with an
     :class:`AuthenticationTagMismatchError <hkdfguard.abstractions.AuthenticationTagMismatchError>`
     when it is loaded, rather than decrypting as that name's value. A file that fails is not cached,
-    so it is read again on the next lookup.
+    so it is read again on the next lookup. The binding ignores ASCII case, as every HkdfGuard cache's
+    does - ``db-password`` and ``DB-PASSWORD`` authenticate as each other - so on a filesystem that
+    tells them apart, a name is refused with a ``PermissionError`` while the folder holds another file
+    whose name differs from it only in case: a copy of one secret under the other's name would
+    otherwise be served as that secret.
 
     A name is a file name: 1-:attr:`MAX_NAME_LENGTH` ASCII letters, digits, ``-``, ``_`` and ``.``,
     not starting with ``.`` (see :meth:`is_valid_name`), so it can never reach outside the folder. Any
     other name, a missing file, a missing folder and an empty file are all reported missing - decrypt
     returns 0 - so the cache can sit in a :class:`ProtectedCacheCollection
     <hkdfguard.cache.ProtectedCacheCollection>` beside sources with other naming rules. A missing
-    secret isn't remembered: its file is looked for again on the next lookup. Unlike the other caches,
-    names are matched exactly, since each spelling is bound - and authenticated - separately; files
-    are found as the filesystem finds them: exactly on Linux, ignoring case on Windows and, by
-    default, macOS. A file longer than :attr:`MAX_FILE_LENGTH` bytes is refused with a
+    secret isn't remembered: its file is looked for again on the next lookup. Names are looked up as
+    the filesystem finds them: exactly on Linux, ignoring case on Windows and, by default, macOS; on
+    those two, each spelling of a name reads the one file. A file longer than
+    :attr:`MAX_FILE_LENGTH` bytes is refused with a
     :class:`FileTooLargeError <hkdfguard.securefile.FileTooLargeError>` (an ``OSError``), reading no
     more than one byte past that; any other failure to read or parse it propagates, and nothing is
     cached.
@@ -122,8 +126,8 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         self._key_ring = key_ring
         self._format_provider = format_provider
         self._logger = logger if logger is not None else _DEFAULT_LOGGER
-        # Each loaded secret's value as its file held it: encrypted, bound to its name. Exact names,
-        # since each spelling is bound - and authenticated - separately.
+        # Each loaded secret's value as its file held it: encrypted, bound to its name. Keyed by the
+        # name as asked for: each spelling is loaded - and its folder checked for case twins - once.
         self._values: dict[str, KeyTrackingValue] = {}
         self._lock = threading.Lock()
 
@@ -150,7 +154,8 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     def decrypt(self, name: str, result: WritableBuffer) -> int:
         """:raises TypeError: ``name`` is ``None``
         :raises AuthenticationTagMismatchError: the file's value wasn't encrypted for this name, or was altered
-        :raises PermissionError: the file's location isn't trusted, or this account may not read it
+        :raises PermissionError: the file's location isn't trusted, or this account may not read it, or
+            the folder holds another file whose name differs from it only in case
         :raises KeyNotFoundError: the value's key version is no longer in the ring
         :raises FileTooLargeError: the file is longer than :attr:`MAX_FILE_LENGTH`
         :raises EncryptedFormatError: the file doesn't hold a formatted value
@@ -162,7 +167,8 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     def find_max_decrypted_length(self, name: str) -> int | None:
         """:raises TypeError: ``name`` is ``None``
         :raises AuthenticationTagMismatchError: the file's value wasn't encrypted for this name, or was altered
-        :raises PermissionError: the file's location isn't trusted, or this account may not read it
+        :raises PermissionError: the file's location isn't trusted, or this account may not read it, or
+            the folder holds another file whose name differs from it only in case
         """
         value = self._get_value(name)
         return None if value is None else AeadValue.get_max_plaintext_length(len(value.value))
@@ -233,6 +239,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
                 if encrypted is None:
                     _record_operation("not_found")
                     return None
+                self._refuse_case_twins(name)
 
                 value = self._format_provider.parse(encrypted)
                 self._authenticate(name, value)
@@ -244,6 +251,16 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
                 HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, exception)
                 _record_operation("error")
                 raise
+
+    def _refuse_case_twins(self, name: str) -> None:
+        # The AAD ignores ASCII case, so two files whose names differ only in case authenticate as
+        # each other. Listed after the trusted read, which has vetted the folder. On a filesystem that
+        # ignores case the folder can't hold two, and the one entry may be spelled otherwise than name.
+        folded = _ascii_lower(name)
+        twins = sorted(entry for entry in os.listdir(self._folder_path) if _ascii_lower(entry) == folded)
+        if len(twins) > 1:
+            raise PermissionError(f"The secrets folder holds {len(twins)} files named {name!r} ignoring case ({', '.join(map(repr, twins))}): "
+                                  "names differing only in case authenticate as each other, so none of them is read. Remove all but one.")
 
     def _authenticate(self, name: str, value: KeyTrackingValue) -> None:
         # Decrypts value once into a buffer that is zeroed at once, so only a value that authenticates
@@ -274,6 +291,11 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
 
 def _record_operation(result: str) -> None:
     CacheMetrics.operations().add(1, {AttributeNames.OPERATION_NAME: SpanNames.Cache.POPULATE, AttributeNames.RESULT: result})
+
+
+def _ascii_lower(name: str) -> str:
+    # ASCII A-Z lowered, nothing else changed: the case the AAD ignores.
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in name)
 
 
 def _is_reserved_device_name(name: str) -> bool:
