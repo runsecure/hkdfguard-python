@@ -382,6 +382,19 @@ namespace in the AAD; freshness) stay open for a joint decision across .NET, Jav
   `chgrp -h`.
 - Windows: remove the test account's ACE before deleting, so it can't swap in a junction.
 
+**Status: done; the Windows half is untested.** Linux: `require_root_only` refuses `KEY_DIR` and
+`KEY_FILE_ROOT` unless they and every folder above them are real folders, root-owned, with no group
+or other write (checked before `--remove` acts too); `require_regular_or_absent` refuses a
+`.tpmauth` or `.tpmkey` that is a link or not a regular file before `chgrp -h` or `shred`. Checked
+in an Ubuntu 24.04 container (11 cases) and with shellcheck, which also found `in_group`'s
+`grep -q` in a pipe under `pipefail` (a spurious "not in group"): it reads a here-string now.
+Windows: `Lock-Entry` makes a folder Administrators' and writable by SYSTEM and Administrators
+alone (`icacls /L`: owner, `/inheritance:r`, every other explicit entry removed); `-Remove` locks the
+test folder, then `Remove-TreeWithoutFollowingLinks` locks each folder before listing it, so the
+test account can't add a link anywhere it is deleting. It parses under PowerShell 7; it has not run on
+Windows (group 13). Not covered: a handle the test account opened before the lock keeps its access.
+Cross-port: .NET's two scripts are the same and need the same change.
+
 ## Group 13. Coverage gaps
 
 Checks from the review's "Not covered" list, run alongside the groups above:

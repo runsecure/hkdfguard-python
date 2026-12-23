@@ -23,7 +23,9 @@
     The test account has full control of its folder, so everything in it is that account's to
     change. Run elevated, the script never follows a link there: it refuses the folder itself if it
     is a junction or symbolic link, sets its ACL with icacls /L, and removes it (-Remove) entry by
-    entry, deleting a link as a link rather than what it points to.
+    entry, deleting a link as a link rather than what it points to. Before -Remove lists a folder
+    it takes the folder from the test account - owned by Administrators, writable by SYSTEM and
+    Administrators alone - so nothing in it can be swapped for a link while it is emptied.
 
     The library trusts the test account's own folders and key files only under the developer
     security model (SecurityModel = 1), or, under the production model (the default), when the
@@ -312,16 +314,38 @@ function New-ProtectedFolder([string] $Path, [hashtable] $Grants) {
     }
 }
 
+# Makes the entry $Path itself - a folder, or a link, never what a link points to (/L) - owned by
+# Administrators and writable by SYSTEM and Administrators alone: ownership first, since an owner
+# may always rewrite an ACL, then no inherited entries and no explicit one for anyone else. After
+# that no one else may add an entry to a folder, so nothing in it can be swapped for a link while it
+# is emptied; an entry whose owner can still delete it can only disappear.
+function Lock-Entry([string] $Path) {
+    Invoke-Icacls $Path /L /setowner '*S-1-5-32-544'
+    Invoke-Icacls $Path /L /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+    foreach ($rule in (Get-Acl -LiteralPath $Path).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
+        $sid = $rule.IdentityReference.Value
+        if ($sid -ne 'S-1-5-18' -and $sid -ne 'S-1-5-32-544') {
+            Invoke-Icacls $Path /L /remove "*$sid"
+        }
+    }
+}
+
 # Deletes $Path and everything beneath it without following a link: a junction or symbolic link is
 # deleted as the link, never descended into, so a link the test account planted in its folder can't
 # turn an elevated delete onto what it points to. (Remove-Item -Recurse in Windows PowerShell
-# follows directory junctions.)
+# follows directory junctions.) Each folder is locked (Lock-Entry) before what is in it is listed,
+# so the test account, which had full control of everything here, can't replace an entry with a
+# link between its check and its deletion. Lock $Path itself before calling this: the folder above
+# it may let the test account create entries.
 function Remove-TreeWithoutFollowingLinks([string] $Path) {
     $attributes = [IO.File]::GetAttributes($Path)
     $isDirectory = [bool]($attributes -band [IO.FileAttributes]::Directory)
     if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
         if ($isDirectory) { [IO.Directory]::Delete($Path, $false) } else { [IO.File]::Delete($Path) }
         return
+    }
+    if ($isDirectory) {
+        Lock-Entry $Path
     }
     # Read-only or hidden entries delete as any other, as Remove-Item -Force deleted them.
     [IO.File]::SetAttributes($Path, [IO.FileAttributes]::Normal)
@@ -381,6 +405,10 @@ if ($Remove) {
         Assert-TrustedKeyRoot $keyRoots[0]
         Assert-NoReparsePoint $testFolder
         if ($PSCmdlet.ShouldProcess($testFolder, 'Remove the test key file folder and everything in it')) {
+            # The test account may delete its folder and, as a deployer, create entries in the root,
+            # so it could swap a junction in after the check above. Locked first - the folder, or a
+            # junction swapped in, itself - it can do neither, and the delete sees what is there.
+            Lock-Entry $testFolder
             Remove-TreeWithoutFollowingLinks $testFolder
             Write-Host "Removed $testFolder."
         }

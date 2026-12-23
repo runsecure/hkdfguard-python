@@ -86,6 +86,31 @@ readonly KNOWN_MARKERS=(
 die() { echo "error: $*" >&2; exit 1; }
 note() { echo "==> $*"; }
 
+# Dies unless the folder $1 and every folder above it is a folder itself, not a symbolic link,
+# owned by root and writable by root alone. This script acts as root on the files in KEY_DIR and
+# KEY_FILE_ROOT; an account that could write one of those folders, or one above them, could swap a
+# link in for a file or folder between a check and the chgrp, shred or rm that follows it.
+require_root_only() {
+    local path=$1 owner mode
+    while :; do
+        [[ ! -L ${path} ]] || die "${path} is a symbolic link; this script acts as root only in real folders, so fix it by hand"
+        [[ -d ${path} ]] || die "${path} is not a folder"
+        read -r owner mode < <(stat -c '%u %a' -- "${path}")
+        if [[ ${owner} != 0 ]] || (( (8#${mode} & 8#022) != 0 )); then
+            die "${path} is owned by uid ${owner} with mode ${mode}; it must be root-owned and writable by root alone, since this script changes and deletes files beneath it as root"
+        fi
+        [[ ${path} != / ]] || return 0
+        path="$(dirname -- "${path}")"
+    done
+}
+
+# Dies if the key file $1 exists as anything but a regular file: a link, or a folder, planted by
+# whoever could write KEY_DIR would have chgrp or shred act on what it points to.
+require_regular_or_absent() {
+    [[ ! -L $1 ]] || die "$1 is a symbolic link; remove it by hand and run this again"
+    [[ ! -e $1 || -f $1 ]] || die "$1 is not a regular file; remove it by hand and run this again"
+}
+
 mode=provision
 GROUP=""
 while (($# > 0)); do
@@ -153,16 +178,20 @@ retire() {
         note "${svc}: retired KEK ${fingerprint}"
         return
     fi
-    [[ -e ${KEY_DIR}/${svc}.tpmauth ]] && shred -u -- "${KEY_DIR}/${svc}.tpmauth"
+    require_regular_or_absent "${KEY_DIR}/${svc}.tpmauth"
+    require_regular_or_absent "${KEY_DIR}/${svc}.tpmkey"
+    if [[ -e ${KEY_DIR}/${svc}.tpmauth ]]; then shred -u -- "${KEY_DIR}/${svc}.tpmauth"; fi
     rm -f -- "${KEY_DIR}/${svc}.tpmkey"
     note "${svc}: its key wouldn't load to be retired, so its key file and authValue file were deleted"
 }
 
 if [[ ${mode} == remove ]]; then
+    if [[ -e ${KEY_DIR} || -L ${KEY_DIR} ]]; then require_root_only "${KEY_DIR}"; fi
     for svc in "${SERVICES[@]}"; do retire "${svc}"; done
     # Holds nothing but the tests' own key files, which are useless once the KEKs are gone.
     tests_dir="${KEY_FILE_ROOT}/${SUDO_USER-}-tests"
     if [[ -n ${SUDO_USER-} && -d ${tests_dir} && ! -L ${tests_dir} ]]; then
+        require_root_only "${KEY_FILE_ROOT}"
         rm -rf --one-file-system -- "${tests_dir}"
         note "removed ${tests_dir}"
     fi
@@ -211,13 +240,15 @@ else
     die "neither dpkg nor rpm is here, so the installed hkdfguard packages can't be checked"
 fi
 
-in_group() { id -nG -- "$1" | tr ' ' '\n' | grep -qx -- "$2"; }
+# grep reads a here-string, not a pipe: with pipefail, grep -q quitting early could fail the pipe.
+in_group() { grep -qx -- "$2" <<<"$(id -nG -- "$1" | tr ' ' '\n')"; }
 
 [[ -c ${TPM_DEVICE} ]] || die "${TPM_DEVICE} is not present; this host has no usable TPM 2.0 resource manager"
 in_group "${TEST_USER}" tss \
     || die "${TEST_USER} is not in the tss group, so it can't open ${TPM_DEVICE}: sudo usermod -aG tss ${TEST_USER}, then sign out and in"
 
-[[ -d ${KEY_DIR} ]] || die "${KEY_DIR} is missing; the hkdfguard package creates it - reinstall the package"
+[[ -e ${KEY_DIR} || -L ${KEY_DIR} ]] || die "${KEY_DIR} is missing; the hkdfguard package creates it - reinstall the package"
+require_root_only "${KEY_DIR}"
 key_group="$(stat -c '%G' -- "${KEY_DIR}")"
 in_group "${TEST_USER}" "${key_group}" \
     || die "${TEST_USER} is not in ${key_group}, the group that may read ${KEY_DIR}: sudo usermod -aG ${key_group} ${TEST_USER}, then sign out and in"
@@ -311,8 +342,9 @@ echo "         the library, not only the tests. Keep this host for development; 
 # unless that is the group policy names.
 for svc in "${SERVICES[@]}"; do
     auth="${KEY_DIR}/${svc}.tpmauth"
+    require_regular_or_absent "${auth}"
     if [[ -e ${auth} && $(stat -c '%G' -- "${auth}") != "${GROUP}" ]]; then
-        chgrp -- "${GROUP}" "${auth}"
+        chgrp -h -- "${GROUP}" "${auth}"
         note "${svc}: its authValue file is now readable by ${GROUP}"
     fi
 done
@@ -357,9 +389,8 @@ if [[ -L ${KEY_FILE_ROOT} ]]; then
     die "${KEY_FILE_ROOT} is a symbolic link; the library compares key file roots as written, so fix it by hand"
 fi
 [[ -d ${KEY_FILE_ROOT} ]] || install -d -m 0755 -o root -g root "${KEY_FILE_ROOT}"
-read -r root_owner root_mode < <(stat -c '%U %a' -- "${KEY_FILE_ROOT}")
-[[ ${root_owner} == root ]] && (( (8#${root_mode} & 8#022) == 0 )) \
-    || die "${KEY_FILE_ROOT} is ${root_owner} ${root_mode}; it must be root-owned and writable by root alone, or the library trusts no key file in it"
+# The library trusts no key file in a root anyone else can write, and the chown below acts on it.
+require_root_only "${KEY_FILE_ROOT}"
 
 tests_dir="${KEY_FILE_ROOT}/${TEST_USER}-tests"
 if [[ -L ${tests_dir} ]]; then
