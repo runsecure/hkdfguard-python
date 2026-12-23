@@ -142,7 +142,11 @@ def test_an_empty_plaintext_round_trips(service: str, directory: Path) -> None:
 
 def test_encrypting_twice_gives_different_values(service: str, directory: Path) -> None:
     key_file = shared_fresh_key_file(service, AeadAlgorithm.AES_256_GCM)
-    assert encrypt(service, key_file, AeadAlgorithm.AES_256_GCM, b"", b"same") != encrypt(service, key_file, AeadAlgorithm.AES_256_GCM, b"", b"same")
+
+    first = encrypt(service, key_file, AeadAlgorithm.AES_256_GCM, b"", b"same")
+    second = encrypt(service, key_file, AeadAlgorithm.AES_256_GCM, b"", b"same")
+
+    assert first != second
 
 
 def test_another_aad_or_another_algorithm_or_a_flipped_character_fails_authentication_and_zeroes_the_output(service: str, directory: Path) -> None:

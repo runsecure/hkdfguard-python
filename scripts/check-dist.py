@@ -76,7 +76,8 @@ def subpackage(name: str) -> str:
 
 
 SUBPACKAGES = {name: subpackage(name) for name in EXPECTED - {"hkdfguard"}}
-_REQUIREMENT = re.compile(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?P<rest>.*)$")
+# Only the name: the rest of the requirement is sliced off after it, so the pattern has nothing to backtrack over.
+_REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def check_installs_only_its_subpackage(wheel_name: str, name: str, member: str) -> str | None:
@@ -130,17 +131,19 @@ def check_requirements(wheel_name: str, requirements: list[str], version: str, p
     """The distributions ``requirements`` name; each sibling must be published, and pinned exactly to ``version``."""
     dependencies = set()
     for requirement in requirements:
-        match = _REQUIREMENT.match(requirement.strip())
+        stripped = requirement.strip()
+        match = _REQUIREMENT_NAME.match(stripped)
         if match is None:
             problems.append(f"{wheel_name}: can't read the requirement {requirement!r}.")
             continue
-        dependency = normalize(match["name"])
+        rest = stripped[match.end():]
+        dependency = normalize(match[0])
         dependencies.add(dependency)
         if not dependency.startswith("hkdfguard"):
             continue
         if dependency not in EXPECTED:
             problems.append(f"{wheel_name}: requires {dependency}, which this project does not publish.")
-        elif match["rest"].replace(" ", "") != f"=={version}":
+        elif rest.replace(" ", "") != f"=={version}":
             problems.append(f"{wheel_name}: requires {requirement!r}; a sibling must be pinned to exactly =={version}, "
                             "the build's version (scripts/set-version.py writes the pins).")
     return dependencies

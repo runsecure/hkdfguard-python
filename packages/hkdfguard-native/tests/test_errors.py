@@ -26,53 +26,55 @@ KEY_FILE = NativeKeyIdentity("my.service", "/etc/hkdfguard/keys/a.key", AeadAlgo
 WRAPPED = NativeKeyIdentity("my.service", None, AeadAlgorithm.AES_256_GCM)
 OPERATIONS = [Phase.ENCRYPT, Phase.DECRYPT]
 
-ROWS: list[tuple[NativeStatus, Phase, type[Exception], type[Exception] | None]] = []
+Row = tuple[NativeStatus, Phase, type[Exception], type[Exception] | None]
 
 
-def _row(status: NativeStatus, on_open: type[Exception], on_operation: type[Exception], cause_on_operation: type[Exception] | None) -> None:
-    ROWS.append((status, Phase.OPEN, on_open, None))
-    ROWS.extend((status, phase, on_operation, cause_on_operation) for phase in OPERATIONS)
+def _row(status: NativeStatus, on_open: type[Exception], on_operation: type[Exception], cause_on_operation: type[Exception] | None) -> list[Row]:
+    return [(status, Phase.OPEN, on_open, None), *((status, phase, on_operation, cause_on_operation) for phase in OPERATIONS)]
 
 
-def _file_row(status: NativeStatus, error: type[Exception]) -> None:
-    _row(status, error, CryptographicError, error)
+def _file_row(status: NativeStatus, error: type[Exception]) -> list[Row]:
+    return _row(status, error, CryptographicError, error)
 
 
-def _same(status: NativeStatus, error: type[Exception]) -> None:
-    _row(status, error, error, None)
+def _same(status: NativeStatus, error: type[Exception]) -> list[Row]:
+    return _row(status, error, error, None)
 
 
-_file_row(NativeStatus.FILE_NOT_FOUND, FileNotFoundError)
-_file_row(NativeStatus.FILE_ACCESS_DENIED, PermissionError)
-_file_row(NativeStatus.FILE_UNTRUSTED, PermissionError)
-_file_row(NativeStatus.FILE_OUTSIDE_ROOTS, PermissionError)
-_file_row(NativeStatus.FILE_TOO_SHORT, InvalidKeyFileError)
-_file_row(NativeStatus.FILE_TOO_LONG, InvalidKeyFileError)
-_file_row(NativeStatus.FILE_PLAINTEXT_KEY, InvalidKeyFileError)
-_file_row(NativeStatus.FILE_MALFORMED, InvalidKeyFileError)
-_file_row(NativeStatus.FILE_IO, OSError)
+ROWS: list[Row] = [
+    *_file_row(NativeStatus.FILE_NOT_FOUND, FileNotFoundError),
+    *_file_row(NativeStatus.FILE_ACCESS_DENIED, PermissionError),
+    *_file_row(NativeStatus.FILE_UNTRUSTED, PermissionError),
+    *_file_row(NativeStatus.FILE_OUTSIDE_ROOTS, PermissionError),
+    *_file_row(NativeStatus.FILE_TOO_SHORT, InvalidKeyFileError),
+    *_file_row(NativeStatus.FILE_TOO_LONG, InvalidKeyFileError),
+    *_file_row(NativeStatus.FILE_PLAINTEXT_KEY, InvalidKeyFileError),
+    *_file_row(NativeStatus.FILE_MALFORMED, InvalidKeyFileError),
+    *_file_row(NativeStatus.FILE_IO, OSError),
 
-_same(NativeStatus.SESSION_SUSPENDED, CryptographicError)
-_same(NativeStatus.SESSION_LIMIT_REACHED, CryptographicError)
-_same(NativeStatus.ENCRYPTION_LIMIT_REACHED, EncryptionLimitReachedError)
-_same(NativeStatus.KEY_ROTATION_REQUIRED, EncryptionLimitReachedError)
-_same(NativeStatus.PAYLOAD_EXPIRED, CryptographicError)
-_row(NativeStatus.ALGORITHM_UNSUPPORTED, PlatformNotSupportedError, CryptographicError, None)
-_same(NativeStatus.CIPHERTEXT_MALFORMED, CryptographicError)
-_same(NativeStatus.CIPHERTEXT_AUTH_FAILED, AuthenticationTagMismatchError)
-_same(NativeStatus.PAYLOAD_AUTH_FAILED, CryptographicError)
-_same(NativeStatus.PAYLOAD_MALFORMED, CryptographicError)
-_same(NativeStatus.PAYLOAD_UNSUPPORTED, CryptographicError)
-_same(NativeStatus.KEK_FINGERPRINT_MISMATCH, CryptographicError)
-_same(NativeStatus.KEK_NOT_FOUND, CryptographicError)
-_same(NativeStatus.KEK_ACCESS_DENIED, CryptographicError)
-_same(NativeStatus.MEMORY_PROTECTION_FAILED, CryptographicError)
-_same(NativeStatus.NOT_SUPPORTED, PlatformNotSupportedError)
-_same(NativeStatus.INVALID_ARGUMENT, CryptographicError)
-_same(NativeStatus.BUFFER_TOO_SMALL, CryptographicError)
-_same(NativeStatus.INTERNAL_ERROR, CryptographicError)
-_same(NativeStatus.PROVIDER_UNAVAILABLE, CryptographicError)
-_same(NativeStatus(-200), CryptographicError)  # a status this package doesn't know
+    *_same(NativeStatus.SESSION_SUSPENDED, CryptographicError),
+    *_same(NativeStatus.SESSION_LIMIT_REACHED, CryptographicError),
+    *_same(NativeStatus.ENCRYPTION_LIMIT_REACHED, EncryptionLimitReachedError),
+    *_same(NativeStatus.KEY_ROTATION_REQUIRED, EncryptionLimitReachedError),
+    *_same(NativeStatus.PAYLOAD_EXPIRED, CryptographicError),
+    *_row(NativeStatus.ALGORITHM_UNSUPPORTED, PlatformNotSupportedError, CryptographicError, None),
+    *_same(NativeStatus.CIPHERTEXT_MALFORMED, CryptographicError),
+    *_same(NativeStatus.CIPHERTEXT_AUTH_FAILED, AuthenticationTagMismatchError),
+    *_same(NativeStatus.PAYLOAD_AUTH_FAILED, CryptographicError),
+    *_same(NativeStatus.PAYLOAD_MALFORMED, CryptographicError),
+    *_same(NativeStatus.PAYLOAD_UNSUPPORTED, CryptographicError),
+    *_same(NativeStatus.KEK_FINGERPRINT_MISMATCH, CryptographicError),
+    *_same(NativeStatus.KEK_NOT_FOUND, CryptographicError),
+    *_same(NativeStatus.KEK_ACCESS_DENIED, CryptographicError),
+    *_same(NativeStatus.MEMORY_PROTECTION_FAILED, CryptographicError),
+    *_same(NativeStatus.NOT_SUPPORTED, PlatformNotSupportedError),
+    *_same(NativeStatus.INVALID_ARGUMENT, CryptographicError),
+    *_same(NativeStatus.BUFFER_TOO_SMALL, CryptographicError),
+    *_same(NativeStatus.INTERNAL_ERROR, CryptographicError),
+    *_same(NativeStatus.PROVIDER_UNAVAILABLE, CryptographicError),
+    *_same(NativeStatus(-200), CryptographicError),  # a status this package doesn't know
+]
+
 
 IDS = [f"{status.name}-{phase.value}" for status, phase, _, _ in ROWS]
 
