@@ -171,7 +171,7 @@ def test_a_key_file_without_a_path_fails(path: str) -> None:
 
 def test_a_version_registered_twice_across_key_files_and_ephemeral_keys_fails() -> None:
     options = valid_options()
-    options.key_files = [KeyFileOptions(1, "/tmp/dek.bin")]
+    options.key_files = [KeyFileOptions(1, f"{ROOT}tmp/dek.bin")]
     assert any("Version 1 is registered more than once" in f for f in options.validate())
 
 
@@ -184,19 +184,19 @@ def test_a_version_repeated_within_ephemeral_keys_fails() -> None:
 def test_unique_versions_across_key_files_and_ephemeral_keys_succeed() -> None:
     options = valid_options()
     options.ephemeral_keys = [2]
-    options.key_files = [KeyFileOptions(1, "/tmp/dek.bin")]
+    options.key_files = [KeyFileOptions(1, f"{ROOT}tmp/dek.bin")]
     assert options.validate() == []
 
 
 def test_a_key_file_above_every_ephemeral_key_fails_while_rotation_is_on() -> None:
     options = valid_options()
-    options.key_files = [KeyFileOptions(5, "/tmp/dek.bin")]
+    options.key_files = [KeyFileOptions(5, f"{ROOT}tmp/dek.bin")]
     assert any("key_files version 5 is above every ephemeral key version" in f for f in options.validate())
 
 
 def test_a_key_file_above_every_ephemeral_key_succeeds_with_rotation_disabled() -> None:
     options = valid_options()
-    options.key_files = [KeyFileOptions(5, "/tmp/dek.bin")]
+    options.key_files = [KeyFileOptions(5, f"{ROOT}tmp/dek.bin")]
     options.disable_ephemeral_key_rotation = True
     assert options.validate() == []
 
@@ -306,18 +306,18 @@ def test_require_valid_raises_with_every_failure() -> None:
 
 # --- from_mapping ----------------------------------------------------------------------------
 
-DOTNET_APPSETTINGS = """
-{
-  "HkdfGuard": {
+DOTNET_APPSETTINGS = f"""
+{{
+  "HkdfGuard": {{
     "ServiceName": "com.example.orders",
     "Algorithm": "ChaCha20Poly1305",
     "EphemeralKeyStorage": "Native",
     "EphemeralKeyRotationHours": 12,
     "EphemeralKeyRetentionHours": 48,
-    "KeyFiles": [ { "Version": 1, "Path": "/etc/myapp/wrapped-dek-v1.bin", "Algorithm": "Aes256Gcm" } ],
+    "KeyFiles": [ {{ "Version": 1, "Path": "{ROOT}etc/myapp/wrapped-dek-v1.bin", "Algorithm": "Aes256Gcm" }} ],
     "EphemeralKeys": [ 2 ]
-  }
-}
+  }}
+}}
 """
 
 
@@ -327,7 +327,7 @@ def test_from_mapping_reads_a_dotnet_appsettings_section() -> None:
     assert options == HkdfGuardOptions(service_name="com.example.orders", algorithm=AeadAlgorithm.CHACHA20_POLY1305,
                                        ephemeral_key_storage=EphemeralKeyStorage.NATIVE,
                                        ephemeral_key_rotation_hours=12, ephemeral_key_retention_hours=48,
-                                       key_files=[KeyFileOptions(1, "/etc/myapp/wrapped-dek-v1.bin", AeadAlgorithm.AES_256_GCM)],
+                                       key_files=[KeyFileOptions(1, f"{ROOT}etc/myapp/wrapped-dek-v1.bin", AeadAlgorithm.AES_256_GCM)],
                                        ephemeral_keys=[2])
     assert options.validate() == []
 
