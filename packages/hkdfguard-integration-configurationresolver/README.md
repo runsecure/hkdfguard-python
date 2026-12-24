@@ -55,7 +55,8 @@ resolving reads only from memory instead of blocking on a fetch.
 `ResolvingProtectedCacheCollection` is a `ProtectedReadOnlyCache` over several sources, checked in
 order. A value holding items, found in a source added with `templates=True`, is resolved on its
 first lookup, from every source (then any value providers added with `add_value_provider`),
-encrypted under the key ring, and kept until `invalidate(name)` or `clear()`. A value without
+encrypted under the key ring, and kept until `invalidate(name)` or `clear()`, or until the ring
+retires the key it was encrypted under, when it is resolved again on its next lookup. A value without
 items, or from any other source, is answered by its source.
 
 ```python

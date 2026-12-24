@@ -51,7 +51,14 @@ after your per-retry policies, so they see only redacted bodies. `logging_enable
 captured response is streamed, which azure-core's logging policy logs as "Body is streamable".
 Options that would put one of your policies closer to the network than the capture, or replace its
 pipeline, are refused with `ValueError`: `policies`, `generated_client`, `authentication_policy`,
-`custom_hook_policy`, `raw_response_hook`, `logging_policy` and `http_logging_policy`.
+`custom_hook_policy`, `raw_response_hook`, `logging_policy` and `http_logging_policy`. So are
+`verify_challenge_resource`, which turned off lets a `vault_url` that isn't Key Vault's receive the
+bearer token, and `connection_verify`, which turns off or replaces certificate verification. The
+`vault_url` must be the vault's https address alone (`https://my-vault.vault.azure.net/`): no path,
+query, fragment or credentials.
+
+An error response is read for `SecretClient`'s error, which quotes up to 2 KiB of it and gets
+logged: any top-level `value` in it is blanked first, and a body that isn't a JSON object is dropped.
 
 `decrypt_async` and `find_max_decrypted_length_async` run the same synchronous client in a worker
 thread, so they never block the event loop, work from any event loop, and need no asyncio HTTP

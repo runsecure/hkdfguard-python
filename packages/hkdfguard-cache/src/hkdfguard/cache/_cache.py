@@ -19,7 +19,11 @@ class ProtectedCache(ProtectedCacheBase, abstractions.ProtectedCache):
     """The default :class:`hkdfguard.abstractions.ProtectedCache`, backed by a :class:`KeyRing`:
     every add/add_or_update encrypts under the ring's current key and records its version, and every
     decrypt reveals under the version the entry recorded (see :class:`ProtectedCacheBase`), so the
-    cache follows key rotation while values stored earlier stay readable. add's insert-if-absent is
+    cache follows key rotation while values stored earlier stay readable. When the ring rotates,
+    every value is re-encrypted under the new key while the old one still decrypts
+    (:meth:`KeyRing.add_rotation_callback`), so values outlive the retirement of the key they were
+    stored under; a value that can't be re-encrypted keeps its key, is logged as an error, and raises
+    :class:`KeyNotFoundError` once that key retires. add's insert-if-absent is
     atomic, so a duplicate name is rejected even under concurrent callers. Nothing here ever holds
     plaintext beyond the duration of a single call.
 
@@ -31,11 +35,25 @@ class ProtectedCache(ProtectedCacheBase, abstractions.ProtectedCache):
     def __init__(self, key_ring: KeyRing, logger: logging.Logger | None = None) -> None:
         """:param key_ring: supplies the current key for every add and the recorded version's key for
             every decrypt; owned by the caller - the cache never closes keys
-        :param logger: receives debug entries for sensitive operations and errors for failures;
-            ``None`` for the ``hkdfguard.cache`` logger
+        :param logger: receives debug entries for sensitive operations and errors for failures,
+            including each value that couldn't be re-encrypted after a rotation; ``None`` for the
+            ``hkdfguard.cache`` logger
         """
         super().__init__(key_ring)
         self._logger = logger if logger is not None else _DEFAULT_LOGGER
+        # Held here because the ring holds it only weakly: it lives exactly as long as this cache.
+        self._on_rotated: Callable[[int], None] = lambda _version: self._re_encrypt_after_rotation()
+        key_ring.add_rotation_callback(self._on_rotated)
+
+    def _re_encrypt_after_rotation(self) -> None:
+        # A value that fails keeps its old key, and raises KeyNotFoundError once that key retires.
+        operation = SpanNames.Cache.RE_ENCRYPT
+        with HkdfGuardTelemetry.CACHE.start_span(operation) as span:
+            failures = self._re_encrypt_under_current_key()
+            for failure in failures:
+                span.record_exception(failure)
+                HkdfGuardLog.operation_failed(self._logger, operation, failure)
+            _record_operation(operation, success=not failures)
 
     def add(self, name: str, plaintext: WritableBuffer | str) -> None:
         """:raises TypeError: ``name`` or ``plaintext`` is ``None``, or ``plaintext`` is immutable bytes
@@ -63,7 +81,7 @@ class ProtectedCache(ProtectedCacheBase, abstractions.ProtectedCache):
                 entry: KeyTrackingValue = self._encrypt_any(name, plaintext)
                 if only_if_absent:
                     if not self._put_entry_if_absent(name, entry):
-                        raise ValueError(f"An item with the name '{name}' has already been added.")
+                        raise ValueError(f"An item with the name {name!r} has already been added.")
                 else:
                     self._put_entry(name, entry)
                 _record_operation(operation, success=True)

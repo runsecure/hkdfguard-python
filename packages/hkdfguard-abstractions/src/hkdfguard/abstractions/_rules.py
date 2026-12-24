@@ -14,25 +14,6 @@ def ascii_upper(text: str) -> str:
     return text.translate(_ASCII_UPPER)
 
 
-class RefreshFailurePolicy:
-    """The refresh-failure policy's shared default: after this many consecutive failed attempts to
-    re-reveal a key, a provider fails closed - zeroes the key and refuses every operation until a
-    refresh succeeds - so revoking the KEK reaches a running process. ``None`` opts into failing open."""
-
-    DEFAULT_MAX_REFRESH_FAILURES: Final = 3
-
-    MAX_ALLOWED_REFRESH_FAILURES: Final = 100
-    """The largest fail-closed limit accepted. 100 failures at the longest, 300-second refresh interval is
-    about 8 h 20 min before a revoked KEK suspends key access; a larger value would quietly turn
-    fail-closed into fail-open. To fail open, say so explicitly with ``None``."""
-
-
-class WrappedKeyLimits:
-    """Size limits for a wrapped DEK - the bytes a key file holds and a key wrapper produces."""
-
-    MAX_BYTES: Final = 512
-
-
 class KeyVersions:
     """The range of a key ring version: a signed 32-bit integer, as in every port. The wire format
     parses nothing outside it, so a key registered outside it could encrypt but never decrypt."""

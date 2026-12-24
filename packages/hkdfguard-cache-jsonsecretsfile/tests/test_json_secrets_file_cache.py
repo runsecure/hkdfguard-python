@@ -10,25 +10,24 @@ import os
 import secrets
 import shutil
 import sys
-from collections.abc import Buffer, Coroutine, Iterator, MutableMapping, Sequence
+from collections.abc import Coroutine, Iterator, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from hkdfguard.abstractions import (
+    AeadAlgorithm,
     AuthenticationTagMismatchError,
     EncryptedFormatError,
     KeyNotFoundError,
-    KeyTrackingValue,
-    KeyWrapper,
     PipelineDataProtector,
     ProtectedConfigurationPurpose,
     ProtectedReadOnlyCache,
-    WritableBuffer,
 )
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError, ProtectedCacheCollection
 from hkdfguard.cache.jsonsecretsfile import JsonSecretsFileReadOnlyCache
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider, AesGcmPipelineDataProtector
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector as ManagedPipelineDataProtector
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames
@@ -42,24 +41,6 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 # --- Helpers ----------------------------------------------------------------------------------
-
-
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
 
 
 class InMemoryWriter(SecretPipelineWriter):
@@ -78,7 +59,7 @@ class InMemoryWriter(SecretPipelineWriter):
 
 
 def new_key(key: bytes | None = None) -> DataEncryptionKey:
-    return DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(key if key is not None else os.urandom(32)), b"wrapped", 60))
+    return DataEncryptionKey(InMemoryCryptoProvider._from_dek(AeadAlgorithm.AES_256_GCM, bytearray(key if key is not None else os.urandom(32))))
 
 
 @pytest.fixture
@@ -133,7 +114,7 @@ def run[T](coroutine: Coroutine[Any, Any, T]) -> T:
 
 
 def test_what_a_pipeline_writes_decrypts_under_the_key_it_wraps(path: Path) -> None:
-    with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 1) as protector,
+    with (ManagedPipelineDataProtector(DefaultFormatProvider(), 1) as protector,
           InMemoryWriter(protector, {"db-password": "pässwörd", "api-key": "key"}) as writer):
         writer.pull_secrets()
         writer.write_json_secrets(path)
@@ -292,7 +273,7 @@ def test_a_value_moved_under_another_name_fails_the_whole_file(path: Path, ring:
 
 def test_a_value_under_a_key_version_the_ring_doesnt_hold_fails_the_whole_file(path: Path, ring: DefaultKeyRing) -> None:
     write_raw(path, json.dumps({"item": encrypt(ring, "item", "fine"),
-                                "old": DefaultFormatProvider().format(KeyTrackingValue(7, secrets.token_bytes(40)))}))
+                                "old": DefaultFormatProvider().format(7, base64.b64encode(secrets.token_bytes(40)))}))
 
     with pytest.raises(KeyNotFoundError):
         create_cache(path, ring).decrypt("item", bytearray(16))
@@ -366,7 +347,7 @@ def test_the_cache_sits_in_a_collection_beside_sources_with_other_names(path: Pa
 
 
 def test_the_json_a_pipeline_writes_and_the_files_it_writes_hold_the_same_values(folder: Path) -> None:
-    with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 1) as protector,
+    with (ManagedPipelineDataProtector(DefaultFormatProvider(), 1) as protector,
           InMemoryWriter(protector, {"db-password": "pässwörd", "api-key": "key"}) as writer):
         writer.pull_secrets()
         writer.write_json_secrets(folder / "secrets.json")

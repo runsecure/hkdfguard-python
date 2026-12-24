@@ -39,14 +39,15 @@ segment, at most 512 characters - such as `ConnectionStrings:Admin`, returns 0 w
 the cache can go last in a `ProtectedCacheCollection`. The token's policy needs only `read` on the
 paths it reads; the cache never lists.
 
-**Answers.** A secret that doesn't exist (404 with no errors), or whose latest version is deleted,
+**Answers.** A secret that doesn't exist (404 with Vault's empty error list), or whose latest version is deleted,
 returns 0 and is looked up again next time. Any other failure raises `VaultRequestError` with
-Vault's status and errors, never the token: 403, a 404 naming an error (no such mount), a redirect,
+Vault's status and errors, never the token: 403, a 404 naming an error (no such mount) or without Vault's shape (a gateway's `{"message": ...}`), a redirect,
 which is never followed. Transient failures (no answer, a connection lost mid-response, a timed-out
 attempt, 429, a 5xx other than 501) are retried `retry_count` times (3-10), backing off from
 `retry_delay` up to 10 seconds plus a random 0-100 ms; once the retries are spent, a failure without
 an answer raises its `OSError` (`TimeoutError` for a timed-out attempt). `timeout` (30 seconds)
-bounds each attempt: the connection, the response's headers and its whole body.
+bounds each attempt as a deadline: the connection, the response's headers and its whole body, however
+slowly they arrive.
 
 **The token.** Authentication is left to a `VaultTokenProvider`, asked on every fetch - `get_token`
 for `decrypt`, `get_token_async` for `decrypt_async` - so a provider can log in (AppRole,
@@ -59,12 +60,13 @@ decrypted into a bytearray for each request and zeroed once its headers are sent
 becomes a `str` in the cache; `http.client` copies each header line into `bytes` of its own, which
 Python can't zero, and drops it once the request is sent.
 
-**The address** must be https, except on a loopback address (`localhost`, `127.0.0.0/8`, `[::1]`:
-a local Vault Agent or dev server), and must not hold credentials, a query or a fragment; a path is
+**The address** must be https, except on a loopback address (`127.0.0.0/8`, `[::1]`, or
+`localhost` when it resolves only to those: a local Vault Agent or dev server), and must not hold credentials, a query or a fragment; a path is
 kept as a prefix (Vault behind a reverse proxy). Set `tls` to trust a private CA or present a client
 certificate: a `VaultTlsOptions`, from PEM files or PKCS#12 stores whose passwords are held protected
 by the key ring (`VaultTlsOptions.protect_password`, with
-`key_ring.create_protector(VaultTlsOptions.PASSWORD_PURPOSE)` as its `password_protector`) - or an
+`key_ring.create_protector(VaultTlsOptions.PASSWORD_PURPOSE)` as its `password_protector`), each
+file read through `TrustedFile` with its `file_trust` (administrators only by default) - or an
 `ssl_context` of your own instead. Otherwise the system's trust store verifies the certificate and
 host name. Every request has a connection of its
 own, through no proxy. `namespace` sends `X-Vault-Namespace` (Vault Enterprise).
@@ -98,8 +100,8 @@ there is nothing to refuse, and `tls` or `ssl_context` covers what a supplied cl
 The token providers, `VaultTlsOptions`, `VaultRequestError` and the options' base,
 `VaultConnectionOptions`, are
 [hkdfguard-integration-hashicorpvault](https://pypi.org/project/hkdfguard-integration-hashicorpvault/)'s,
-which makes and reads each request the same way for this cache, the Vault transit key wrapper and
-the Vault client.
+which makes and reads each request the same way for this cache, the pipeline writer and the Vault
+client.
 
 Requires Python 3.12 or later. See the
 [repository README](https://github.com/runsecure/hkdfguard-python#readme) for the full package list,

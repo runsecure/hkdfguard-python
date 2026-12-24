@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import ipaddress
-import os
 import ssl
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -17,12 +16,12 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-from hkdfguard.abstractions import DataProtector
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.abstractions import AeadAlgorithm, DataProtector
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.integration.hashicorpvault import StaticVaultToken, VaultClient, VaultClientOptions, VaultRetryOptions
-from vault_client_test_support import TOKEN, FakeVault, FixedKeyWrapper, MakeClient, Tls
+from vault_client_test_support import TOKEN, FakeVault, MakeClient, Tls
 
 
 @pytest.fixture
@@ -31,7 +30,7 @@ def make_ring() -> Iterator[Callable[[], DefaultKeyRing]]:
 
     def make() -> DefaultKeyRing:
         ring = DefaultKeyRing(DefaultFormatProvider())
-        ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+        ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
         rings.append(ring)
         return ring
 

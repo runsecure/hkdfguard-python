@@ -131,8 +131,9 @@ class TestGoogleSecretManagerSecretPipelineWriter(SecretPipelineWriterContract):
         return versions
 
     # No key ring anywhere: the only key is the protector's.
-    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str]) -> abstractions.SecretPipelineWriter:
-        return self.create(protector, secret_names)
+    def create_writer_with(self, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+                           allow_partial: bool = False) -> abstractions.SecretPipelineWriter:
+        return GoogleSecretManagerSecretPipelineWriter(self.google.client, PROJECT_ID, protector, secret_names, timeout=10, allow_partial=allow_partial)
 
     def set_text(self, name: str, text: str) -> None:
         self.google.set(name, text)
