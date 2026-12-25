@@ -1302,3 +1302,14 @@ def test_static_vault_token_protect_holds_only_the_protected_token(make_ring: Ca
     assert FakeVault.TOKEN not in held
     revealed = bytearray(protector.get_max_decrypted_length(held))
     assert revealed[: protector.decrypt(held, revealed)].decode() == FakeVault.TOKEN
+
+
+def test_a_static_token_outlives_the_key_it_was_protected_under(vault: FakeVault, create: Create, make_ring: Callable[..., DefaultKeyRing]) -> None:
+    ring = make_ring()
+    cache = create(ring=ring)
+    ring.add(2, new_key())
+    with ring._lock:
+        del ring._keys[1]
+
+    # A fetch made once the token's first key has retired still sends the token: a refused one would raise.
+    assert cache.decrypt("no/such/secret", bytearray(8)) == 0

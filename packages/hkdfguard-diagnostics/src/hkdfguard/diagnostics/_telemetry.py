@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import ClassVar, Final
 
 from hkdfguard.diagnostics._names import AttributeNames, EventNames, MetricNames
+from hkdfguard.diagnostics._redact import quoted_names, redacted
 from opentelemetry import metrics, trace
 from opentelemetry.metrics import Counter, Meter, MeterProvider
 from opentelemetry.trace import Span, Status, StatusCode, Tracer, TracerProvider
@@ -57,16 +58,47 @@ class ComponentTelemetry:
             self._sensitive_logging_enabled = enabled
 
     @contextmanager
-    def start_span(self, name: str) -> Iterator[Span]:
+    def start_span(self, name: str, names: Callable[[], Iterable[str]] | None = None) -> Iterator[Span]:
         """Starts a span under this component's tracer and makes it current for the ``with``
         block. An exception escaping the block is recorded on the span, which is marked as
-        errored, and then re-raised."""
+        errored, and then re-raised as it is.
+
+        :param names: returns every secret's name such an exception could quote, called only once
+            there is one; the span shows it as :meth:`logged_error` does. ``None`` when no failure
+            in the block names a secret.
+        """
         with self.tracer.start_as_current_span(name, record_exception=False, set_status_on_exception=False) as span:
             try:
                 yield span
             except Exception as exception:
-                record_exception(span, exception)
+                if names is not None or quoted_names(exception):
+                    record_exception(span, self.logged_error(exception, *(names() if names is not None else ())))
+                else:
+                    record_exception(span, exception)
                 raise
+
+    def logged_error(self, error: BaseException, *names: str) -> BaseException:
+        """``error`` as a failure log record or span may show it: ``error`` itself while this
+        component's sensitive logging is on; otherwise an exception that is never raised, showing
+        ``error``'s type and its message with every occurrence of each of ``names`` replaced by
+        ``[redacted]``, so a failure never names a secret unless sensitive logging is on. Pass every
+        name the failure could quote: the name looked up, and any secret or member name it involved;
+        names :func:`quotes_names` noted on ``error`` are removed too.
+
+        A name is matched ignoring ASCII case, as written, URL-escaped, and as Python's repr, Go's %q
+        and JSON encoders escape it, wherever it appears - also inside a longer word, since a service
+        may quote a name with something of its own attached (AWS Secrets Manager's ARNs end
+        ``name-AbCdEf``). So a message can lose more than the name: ``db-password`` becomes
+        ``db-[redacted]word`` for a secret named ``pass``. Only a name of one or two bytes is matched
+        as a whole token - where neither neighbouring character is an ASCII letter, digit, ``-`` or
+        ``_`` - because replacing it everywhere would leave nothing of the message to read.
+
+        The result has no cause, context, notes or traceback: a handler that follows them would find
+        the original message. Raise and catch ``error``; log and trace what this returns.
+        """
+        if self.sensitive_logging_enabled:
+            return error
+        return redacted(error, (*names, *quoted_names(error)))
 
     def log_sensitive_operation(self, span: Span | None, operation_name: str, details: Mapping[str, AttributeValue] | None = None) -> None:
         """Adds a fixed-name (:attr:`EventNames.SENSITIVE_OPERATION`) event to the span when

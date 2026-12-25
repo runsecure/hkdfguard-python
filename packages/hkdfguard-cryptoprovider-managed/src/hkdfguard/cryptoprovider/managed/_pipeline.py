@@ -243,7 +243,7 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
         :raises ObjectClosedError: the protector has been closed
         """
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
-        with telemetry.start_span(SpanNames.DataProtection.PROTECTOR_ENCRYPT) as span:
+        with telemetry.start_span(SpanNames.DataProtection.PROTECTOR_ENCRYPT, lambda: [secret_identifier]) as span:
             text = plaintext if isinstance(plaintext, str) else None
             source = None if text is not None else _utf8_view(plaintext)
             if telemetry.sensitive_logging_enabled:
@@ -266,7 +266,7 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
     def decrypt(self, encrypted: str, secret_identifier: str, result: WritableBuffer) -> int:
         """:raises KeyNotFoundError: the value was protected under a different key version"""
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
-        with telemetry.start_span(SpanNames.DataProtection.PROTECTOR_DECRYPT) as span:
+        with telemetry.start_span(SpanNames.DataProtection.PROTECTOR_DECRYPT, lambda: [secret_identifier]) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.DataProtection.PROTECTOR_DECRYPT,
                                                   {AttributeNames.NAME: str(secret_identifier), AttributeNames.ENCRYPTED_LENGTH: len(encrypted)})

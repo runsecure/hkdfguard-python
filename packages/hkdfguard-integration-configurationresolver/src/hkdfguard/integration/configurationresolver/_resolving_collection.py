@@ -9,7 +9,7 @@ from enum import Enum, auto
 from typing import Final, Self
 
 from hkdfguard.abstractions import ArrayUtility, KeyRing, KeyTrackingValue, ProtectedCacheBase, ProtectedReadOnlyCache, WritableBuffer
-from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
+from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames, logged_names, quotes_names
 from hkdfguard.integration.configurationresolver._errors import DestinationTooSmallError
 from hkdfguard.integration.configurationresolver._protected_cache_value_provider import ProtectedCacheValueProvider
 from hkdfguard.integration.configurationresolver._reader import ConfigurationItemReader
@@ -262,6 +262,10 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
                 if holder is not None:
                     found[key] = holder, key_length
             return self._resolve(name, template, reader, found=found, generation=generation, value_providers=value_providers), None
+        except Exception as error:
+            # The failure may be about reading one of the template's items, not name.
+            quotes_names(error, *_names_of_items(reader, sources))
+            raise
         finally:
             ArrayUtility.zero_memory(template)
 
@@ -292,6 +296,10 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
                 if holder is not None:
                     found[key] = holder, key_length
             return self._resolve(name, template, reader, found=found, generation=generation, value_providers=value_providers), None
+        except Exception as error:
+            # The failure may be about reading one of the template's items, not name.
+            quotes_names(error, *_names_of_items(reader, sources))
+            raise
         finally:
             ArrayUtility.zero_memory(template)
 
@@ -386,11 +394,17 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
             finally:
                 ArrayUtility.zero_memory(resolved)
 
+    def logged_names(self, name: str) -> list[str]:
+        """Every name a failure looking ``name`` up in this collection could quote: ``name``, and what
+        each source derives from it (:class:`hkdfguard.diagnostics.NameDeriver`). A failure about an
+        item in ``name``'s template carries that item's names itself."""
+        return logged_names(name, *self._sources)
+
     @contextmanager
     def _decrypt_span(self, name: str) -> Iterator[None]:
         # Current across an await too: OpenTelemetry's context lives in contextvars, which follow the task.
         telemetry = HkdfGuardTelemetry.CACHE
-        with telemetry.start_span(SpanNames.Cache.DECRYPT) as span:
+        with telemetry.start_span(SpanNames.Cache.DECRYPT, lambda: self.logged_names(name)) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.DECRYPT, {AttributeNames.NAME: str(name)})
             yield
@@ -409,6 +423,11 @@ class _FoundValueProvider(ValueProvider):
 
     def try_get_value(self, key: str) -> tuple[ValueStatus, str | None]:
         raise RuntimeError("A source's value isn't returned as a string.")
+
+
+def _names_of_items(reader: ConfigurationItemReader, sources: tuple[ProtectedReadOnlyCache, ...]) -> list[str]:
+    """Every name a failure reading the items ``reader`` read could quote."""
+    return [name for key in dict.fromkeys(reader.keys()) for name in logged_names(key, *sources)]
 
 
 def _ascii_lower(name: str) -> str:

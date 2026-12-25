@@ -11,6 +11,7 @@ from hkdfguard.abstractions import DataProtector, KeyRing, ObjectClosedError
 from hkdfguard.cache import RemoteSecretCache, SecretJsonBody, SecretNameMatching, SecretValueSink
 from hkdfguard.cache.hashicorpvault._options import HashiCorpVaultSecretCacheOptions, VaultKvVersion
 from hkdfguard.integration.hashicorpvault import (
+    StaticVaultToken,
     VaultRequestError,
     VaultTokenProvider,
     api_base,
@@ -95,7 +96,8 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
             as VAULT_ADDR. Must be https, except on a loopback address (a local Vault Agent or dev
             server). A path, if any, is kept as a prefix (Vault behind a reverse proxy).
         :param token_provider: supplies the token every read is made with, protected by
-            ``token_protector``
+            ``token_protector``. A :class:`StaticVaultToken` is encrypted again each time ``key_ring``
+            rotates (:meth:`StaticVaultToken.keep_current`), so it outlives the key it was protected under
         :param token_protector: decrypts the token ``token_provider`` supplies: a protector on the key
             ring, ``key_ring.create_protector(TOKEN_PURPOSE)``
         :param key_ring: supplies the key every fetched secret is encrypted under; owned by the
@@ -124,6 +126,9 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
 
         self._token_provider = token_provider
         self._token_protector = token_protector
+        if isinstance(token_provider, StaticVaultToken):
+            # Without this, every fetch fails once the key the token was protected under retires.
+            token_provider.keep_current(token_protector, key_ring)
         self._timeout = options.timeout
         self._retry_count = options.retry_count
         self._retry_delay = options.retry_delay

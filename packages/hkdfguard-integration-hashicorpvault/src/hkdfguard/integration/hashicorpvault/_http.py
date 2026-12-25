@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 from datetime import timedelta
 from typing import Final, Protocol
 
-from hkdfguard.abstractions import ArrayUtility, CryptographicError, DataProtector
+from hkdfguard.abstractions import ArrayUtility, CryptographicError, DataProtector, KeyNotFoundError
 from hkdfguard.integration.hashicorpvault._connection import TOKEN_HEADER, is_valid_token, retry_delay
 from hkdfguard.integration.hashicorpvault._errors import VaultRequestError
 from hkdfguard.integration.hashicorpvault._tls import VaultTlsOptions, check_tls_options
@@ -138,17 +138,27 @@ def decrypt_token(protector: DataProtector, protected_token: str) -> tuple[bytea
     it authenticates under the protector's purpose - and it is a token. Raised outside the
     protector's exceptions, so nothing is chained: a parser handed an unprotected token could quote it.
 
-    :raises RuntimeError: ``protected_token`` isn't protected by ``protector``, or isn't a token
+    :raises RuntimeError: ``protected_token`` isn't protected by ``protector``, or isn't a token; or
+        the key version it is protected under is no longer on the ring
     """
     token: bytearray | None = None
     length = -1
+    retired = False
     try:
         max_length = protector.get_max_decrypted_length(protected_token)
         if max_length >= 0:
             token = bytearray(max_length)
             length = protector.decrypt(protected_token, token)
+    except KeyNotFoundError:
+        retired = True
     except (ValueError, LookupError, CryptographicError):
         length = -1
+    if retired:
+        ArrayUtility.zero_memory(token)
+        # Usually a token protected once, under a key the ring has since retired.
+        raise RuntimeError("The Vault token is protected under a key version the key ring no longer holds: retired since the token was "
+                           "protected, or from another ring. Protect it with StaticVaultToken.protect(token_protector, token, key_ring), "
+                           "or call keep_current, so it is encrypted again as the ring rotates.")
     if token is None or length < 0:
         ArrayUtility.zero_memory(token)
         raise RuntimeError("The Vault token isn't protected by the token protector: hand over token_protector.encrypt(token), "

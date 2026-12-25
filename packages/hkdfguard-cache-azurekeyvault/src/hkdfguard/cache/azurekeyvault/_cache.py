@@ -171,7 +171,7 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
         # it returns.
         answered = _secret_name_of(getattr(secret, "id", None))
         if answered is None or answered.lower() != name.lower():
-            raise CryptographicError(f"Key Vault answered a request for secret {name!r} with {str(answered or getattr(secret, 'id', None))[:256]!r}.")
+            raise CryptographicError(f"Key Vault answered a request for secret {name!r} with another secret.")
 
     def close(self) -> None:
         """Closes the cache's Key Vault client and its HTTP session. Values already cached stay readable."""

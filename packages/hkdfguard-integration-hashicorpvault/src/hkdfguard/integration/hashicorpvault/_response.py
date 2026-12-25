@@ -10,6 +10,7 @@ from datetime import datetime
 from email.message import Message
 from types import TracebackType
 from typing import Self
+from urllib.parse import unquote, urlsplit
 
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, DataProtector, JsonReader, JsonToken, MalformedJsonError
 from hkdfguard.integration.hashicorpvault._connection import is_valid_token
@@ -177,6 +178,57 @@ class VaultRawResponse:
 
     def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None:
         self.close()
+
+
+def is_token_lookup(url: str) -> bool:
+    """Whether ``url`` - where a request was finally sent, after any redirect - is auth/token/lookup or
+    lookup-self, under any namespace prefix: the two endpoints that answer with the token itself, as
+    data.id. Unescaped as Vault unescapes it: ``auth%2Ftoken`` reaches the same endpoint."""
+    path = unquote(urlsplit(url).path).rstrip("/")
+    return path.endswith(("/auth/token/lookup", "/auth/token/lookup-self"))
+
+
+def find_data_ids(body: memoryview) -> list[tuple[int, int]]:
+    """Where each data.id string's escaped text sits in ``body``, and its length: a top-level "data"
+    object's "id" members that are strings, nothing nested deeper. Overwriting one keeps its length, so
+    the JSON stays as it was. A body that isn't JSON has none; malformed, those before the fault."""
+    ids: list[tuple[int, int]] = []
+    try:
+        reader = JsonReader(body)
+        if not reader.read() or reader.token() is not JsonToken.START_OBJECT:
+            return ids
+        while reader.read() and reader.token() is JsonToken.PROPERTY_NAME:
+            is_data = reader.value_text_equals("data")
+            reader.read()
+            if not is_data or reader.token() is not JsonToken.START_OBJECT:
+                reader.skip()
+                continue
+            while reader.read() and reader.token() is JsonToken.PROPERTY_NAME:
+                is_id = reader.value_text_equals("id")
+                reader.read()
+                if is_id and reader.token() is JsonToken.STRING:
+                    ids.append((reader.token_start + 1, reader.value_length))
+                else:
+                    reader.skip()
+    except MalformedJsonError:
+        pass  # What was found before the fault is still overwritten; read_response refuses the body next.
+    return ids
+
+
+def redact_ids_equal_to(body: memoryview, ids: list[tuple[int, int]], token: memoryview) -> None:
+    """Overwrites with ``*`` each of ``ids`` whose string, unescaped into a bytearray zeroed after, is ``token``."""
+    for start, length in ids:
+        reader = JsonReader(body[start - 1:start + length + 1])
+        reader.read()
+        value = bytearray(length)
+        try:
+            written = reader.copy_string(value)
+            with memoryview(value) as whole, whole[:written] as unescaped:
+                equal = unescaped == token
+        finally:
+            ArrayUtility.zero_memory(value)
+        if equal:
+            body[start:start + length] = b"*" * length
 
 
 def read_response[T](body: memoryview, token_protector: DataProtector, reader: Callable[[JsonValue], T | None]) -> VaultResponse[T] | None:  # noqa: PLR0912 - one per member

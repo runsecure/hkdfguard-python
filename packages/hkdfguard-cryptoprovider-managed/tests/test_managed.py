@@ -1035,3 +1035,20 @@ def test_a_decrypt_that_fails_other_than_by_its_tag_still_zeroes_the_result(algo
     with pytest.raises(MemoryError):
         session.decrypt(bytes(12 + 16 + 16), result)
     assert result == bytearray(16)
+
+
+def test_pipeline_failures_are_traced_without_the_secret_identifier(spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(name: str) -> bytes:
+        raise ValueError(f"{name!r} is refused")
+
+    with pipeline() as protector:
+        monkeypatch.setattr("hkdfguard.cryptoprovider.managed._pipeline.ProtectedConfigurationPurpose.aad_for", refuse)
+        with pytest.raises(ValueError, match="Orders:Db"):
+            protector.encrypt("x", "Orders:Db")
+        with pytest.raises(ValueError, match="Orders:Db"):
+            protector.decrypt("enc::v1::AAAA", "Orders:Db", bytearray(8))
+
+    for name in (SpanNames.DataProtection.PROTECTOR_ENCRYPT, SpanNames.DataProtection.PROTECTOR_DECRYPT):
+        (span,) = finished(spans, name)
+        assert span.status.description == "'[redacted]' is refused"
+        assert "Orders:Db" not in span.to_json()

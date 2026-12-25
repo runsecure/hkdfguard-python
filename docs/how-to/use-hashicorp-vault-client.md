@@ -44,10 +44,12 @@ Or take every setting from the environment variables vault-client-go and the `va
 (`VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`, `VAULT_CACERT` and the rest):
 
 ```python
-vault = VaultClient(token_protector, VaultClientOptions.from_environment(token_protector))
+vault = VaultClient(token_protector, VaultClientOptions.from_environment(token_protector, key_ring=key_ring))
 ```
 
-`from_environment` protects `VAULT_TOKEN` with the protector you pass. Given `None`, it ignores
+`from_environment` protects `VAULT_TOKEN` with the protector you pass. Given the key ring too, it keeps
+the token encrypted under the ring's current key as the ring rotates; see
+[Authenticate](#3-authenticate). Given `None`, it ignores
 `VAULT_TOKEN`. The options are a frozen dataclass: change what it read with `dataclasses.replace`.
 
 The client is a context manager. Close it when you're done with it. Each request opens a connection
@@ -102,11 +104,18 @@ Hand it straight to the client:
 from hkdfguard.integration.hashicorpvault.schema import AppRoleLoginRequest
 
 login = vault.auth.app_role_login(AppRoleLoginRequest(role_id=role_id, secret_id=secret_id))
-vault.set_token(login.auth.client_token)
+vault.set_token(login.auth.client_token.keep_current(token_protector, key_ring))
 ```
 
-For a token you already hold, `vault.set_token(token)` protects it and keeps only the protected
-form. Python can't erase a `str`, so read the token once and keep no other reference to it.
+A protected token is encrypted under the key ring's current key. A ring with an ephemeral key retires
+that key about two days later by default, and the token would then stop decrypting. `keep_current` has
+the ring encrypt the token again under each new key. Leave it out only if the token won't outlive the
+key.
+
+For a token you already hold, use
+`vault.set_token(StaticVaultToken.protect(token_protector, token, key_ring))`, which does the same.
+`vault.set_token(token)` protects it once, under the current key. Either keeps only the protected form.
+Python can't erase a `str`, so read the token once and keep no other reference to it.
 
 To log in, renew and replace tokens on your own schedule, implement `VaultTokenProvider`. The client
 asks it for a protected token on every request.
@@ -139,6 +148,11 @@ takes:
 It returns a `VaultResponse` whose `data` is a typed model from `schema`. Where Vault's spec
 doesn't type the response, `data` is a `dict[str, JsonValue]`. Every method has an `_async`
 counterpart (`kv_v2_read_async`) for asyncio.
+
+`token_look_up` and `token_look_up_self` return the token's properties with the token itself (`id`)
+overwritten by `*`: it is the token you passed in, and returning it as plain data would make it an
+ordinary `str`. The generic methods do the same for those two paths. `read_raw` doesn't: it gives
+Vault's response as it was sent.
 
 None of these prints what it holds. A model's `repr()` names only the fields that are set
 (`AppRoleLoginRequest(set: role_id, secret_id)`), a `JsonValue`'s only its kind and size
@@ -236,6 +250,7 @@ except VaultResponseError as error:
 |---|---|---|
 | Tokens | Plain strings (`SetToken(string)`) | Protected by the token protector; decrypted only into the request's header |
 | Login and wrapping tokens in responses | Strings | Protected as they're read (`StaticVaultToken`) |
+| Token lookup | Returns the token (`id`) | `id` overwritten with `*` |
 | Address | Any scheme | `https`, or `http` on loopback; any other `http` needs `allow_unencrypted_http` |
 | Unix domain sockets | Yes | No |
 | Redirects | Follows one, never `https` to `http`, to any host | Refused (`VaultRedirectError`) unless `follow_redirects` is set; then one, never `https` to `http`, and only to the address's own host and port or a host listed in `redirect_hosts` (an HA cluster's other nodes) |

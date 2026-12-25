@@ -13,7 +13,7 @@ from email.message import Message
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
-from hkdfguard.abstractions import DataProtector
+from hkdfguard.abstractions import DataProtector, KeyRing
 from hkdfguard.integration.hashicorpvault._connection import is_valid_token
 from hkdfguard.integration.hashicorpvault._duration import parse_go_duration
 from hkdfguard.integration.hashicorpvault._replication import ReplicationForwardingMode
@@ -134,7 +134,7 @@ class VaultClientOptions:
 
     @staticmethod
     def from_environment(token_protector: DataProtector | None = None, environ: Mapping[str, str] | None = None,  # noqa: PLR0912, PLR0915 - one per variable
-                         *, tls_file_trust: KeyFileTrust | None = None) -> VaultClientOptions:
+                         *, tls_file_trust: KeyFileTrust | None = None, key_ring: KeyRing | None = None) -> VaultClientOptions:
         """Options from the environment variables vault-client-go reads, over the defaults:
 
         - VAULT_ADDR, VAULT_AGENT_ADDR - :attr:`address` (VAULT_AGENT_ADDR wins if both are set)
@@ -153,9 +153,15 @@ class VaultClientOptions:
         :param tls_file_trust: who besides administrators may have written the files VAULT_CACERT,
             VAULT_CAPATH, VAULT_CLIENT_CERT and VAULT_CLIENT_KEY name (:attr:`VaultTlsOptions.file_trust`);
             ``None`` for administrators only
+        :param key_ring: the ring ``token_protector`` is on, to keep VAULT_TOKEN encrypted under its
+            current key as it rotates (:meth:`StaticVaultToken.keep_current`); ``None`` to protect it
+            once, which with a ring that retires keys lasts only as long as the current key
         :raises ValueError: a variable is set to a value that isn't one
-        :raises TypeError: ``tls_file_trust`` isn't a KeyFileTrust
+        :raises TypeError: ``tls_file_trust`` isn't a KeyFileTrust, or ``key_ring`` is given without
+            ``token_protector``
         """
+        if key_ring is not None and token_protector is None:
+            raise TypeError("token_protector must not be None when key_ring is given.")
         if tls_file_trust is not None and not isinstance(tls_file_trust, KeyFileTrust):
             raise TypeError("tls_file_trust must be a KeyFileTrust.")
         variables = os.environ if environ is None else environ
@@ -188,7 +194,7 @@ class VaultClientOptions:
         if token is not None:
             if not is_valid_token(token.encode("utf-8", "surrogatepass")):
                 raise ValueError("VAULT_TOKEN isn't a token: printable ASCII, with no spaces.")
-            settings["token"] = StaticVaultToken.protect(token_protector, token)  # type: ignore[arg-type]  # checked above
+            settings["token"] = StaticVaultToken.protect(token_protector, token, key_ring)  # type: ignore[arg-type]  # checked above
 
         tls: dict[str, Any] = {}
         skip_verify = value("VAULT_SKIP_VERIFY")

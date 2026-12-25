@@ -725,12 +725,11 @@ def test_the_constructor_refuses_a_none_client_or_ring_or_a_client_without_an_ev
     assert AwsSecretsManagerSecretCache(client, ring, None).decrypt("missing", bytearray(16)) == 0
 
 
-def test_a_store_supplied_name_in_a_refusal_is_quoted_and_bounded(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache) -> None:
+def test_a_store_supplied_name_in_a_refusal_is_not_quoted(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache) -> None:
     aws.raw_body = ('{"Name":' + json.dumps("x\r\nERROR forged" + "y" * 10_000) + ',"SecretString":"s3cret","VersionId":"v"}').encode()
-    with pytest.raises(CryptographicError, match="answered a request for secret 'prod/Db' with 'x") as raised:
+    with pytest.raises(CryptographicError, match="answered a request for secret 'prod/Db' with another secret") as raised:
         cache.decrypt("prod/Db", bytearray(64))
-    message = str(raised.value)
-    assert "\n" not in message and "\r" not in message and len(message) < 400
+    assert "forged" not in str(raised.value)
 
 
 @pytest.mark.parametrize("answered", ["prod/other", "Prod/Db", None])

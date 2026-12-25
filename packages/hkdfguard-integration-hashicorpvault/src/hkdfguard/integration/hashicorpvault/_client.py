@@ -50,7 +50,15 @@ from hkdfguard.integration.hashicorpvault._options import (
     merge_headers,
 )
 from hkdfguard.integration.hashicorpvault._replication import INDEX_HEADER, ReplicationForwardingMode, ReplicationStateCache
-from hkdfguard.integration.hashicorpvault._response import VaultRawResponse, VaultResponse, read_response, response_error
+from hkdfguard.integration.hashicorpvault._response import (
+    VaultRawResponse,
+    VaultResponse,
+    find_data_ids,
+    is_token_lookup,
+    read_response,
+    redact_ids_equal_to,
+    response_error,
+)
 from hkdfguard.integration.hashicorpvault._retry import default_retry_policy, linear_jitter_backoff
 from hkdfguard.integration.hashicorpvault._tls import check_tls_options
 from hkdfguard.integration.hashicorpvault._token_provider import StaticVaultToken, VaultTokenProvider
@@ -151,6 +159,8 @@ class _Sent:
     response: http.client.HTTPResponse
     # Taken before the response is read: http.client drops the connection's once one that closes it is.
     sock: socket.socket
+    # The token it was sent with, protected; None for none.
+    protected_token: str | None = None
 
 
 _NOT_TAKEN_UP: Final = frozenset({412, 429})
@@ -281,6 +291,9 @@ class VaultClient(VaultApis):
     def protect_token(self, token: str) -> StaticVaultToken:
         """``token``, protected by the client's token protector: for :meth:`set_token` or
         :attr:`VaultRequestOptions.token`. A ``str`` can't be erased: keep no other reference to it.
+        It is protected once, under the ring's current key: with a ring that retires keys, call
+        :meth:`StaticVaultToken.keep_current` on the result, or it stops decrypting when that key
+        retires.
 
         :raises ValueError: ``token`` is empty, or isn't printable ASCII without spaces
         """
@@ -288,7 +301,7 @@ class VaultClient(VaultApis):
 
     def set_token(self, token: VaultTokenProvider | str) -> None:
         """Makes every later request with ``token`` - protected first if it is a ``str`` (see
-        :meth:`protect_token`) - unless the request sets its own; see
+        :meth:`protect_token`, for one that must outlive the ring's current key) - unless the request sets its own; see
         https://developer.hashicorp.com/vault/docs/concepts/tokens."""
         if token is None:
             raise TypeError("token must not be None.")
@@ -420,7 +433,9 @@ class VaultClient(VaultApis):
     def read_raw(self, path: str, options: VaultRequestOptions | None = None) -> VaultRawResponse:
         """Reads ``path`` (GET /v1/path) and returns Vault's response as it is: not parsed, not
         checked for an error status, and its body not bound by
-        :attr:`VaultClientOptions.request_timeout` - for a large or streamed body. Close it once read."""
+        :attr:`VaultClientOptions.request_timeout` - for a large or streamed body. Close it once read.
+        Nothing in it is protected or redacted: a login's token, or the one a token lookup returns, is
+        there as Vault sent it."""
         work = self._raw(v1_path(_require_str(path, "path")), options)
         return work(_abandon())
 
@@ -618,11 +633,44 @@ class VaultClient(VaultApis):
                 with content.view() as view:
                     if not 200 <= status <= 299 and path != _HEALTH_PATH:
                         raise response_error(status, view, sent.request.method, sent.request.url)
+                    self._redact_tokens(view, sent, modifiers, deadline, abandon)
                     return read_response(view, self._token_protector, reader)
         finally:
             abandon.track(None)
             sent.response.close()
             sent.connection.close()
+
+    def _redact_tokens(self, body: memoryview, sent: _Sent, modifiers: _Modifiers, deadline: float, abandon: Abandon) -> None:
+        # Overwrites with '*', in place and before the body is parsed, every data.id string in a token
+        # lookup's response, and in any other response every data.id string equal to the token the
+        # request was sent with or the client's own (an unwrapped lookup's response, or a lookup
+        # reached by a path is_token_lookup doesn't recognise). Every other token a response carries is
+        # protected as it's read; this one comes back as plain data, which would leave a token the
+        # caller only holds protected as an ordinary str.
+        ids = find_data_ids(body)
+        if not ids:
+            return
+        if is_token_lookup(sent.request.url):
+            for start, length in ids:
+                body[start:start + length] = b"*" * length
+            return
+
+        candidates = [sent.protected_token]
+        own = self._modifiers.token
+        if own is not None and own is not modifiers.token:
+            candidates.append(self._get_token(own, deadline, abandon))
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            try:
+                token, token_length = decrypt_token(self._token_protector, candidate)
+            except RuntimeError:
+                continue  # No token this client could have sent.
+            try:
+                with memoryview(token) as whole, whole[:token_length] as held:
+                    redact_ids_equal_to(body, ids, held)
+            finally:
+                ArrayUtility.zero_memory(token)
 
     def _send_core(self, method: str, path: str, body: memoryview | None, query: Query | None, modifiers: _Modifiers,  # noqa: PLR0917 - private
                    deadline: float, abandon: Abandon) -> _Sent:
@@ -801,7 +849,7 @@ class VaultClient(VaultApis):
             if abandon.abandoned:
                 raise _abandoned() from None
             raise
-        return _Sent(request, connection, response, sock)
+        return _Sent(request, connection, response, sock, protected_token)
 
     def _put_request(self, connection: http.client.HTTPConnection, target: _Target, request: VaultRequest, body: memoryview | None,
                      protected_token: str | None) -> None:

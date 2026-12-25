@@ -10,7 +10,7 @@ from typing import Final, Self
 
 from hkdfguard import abstractions
 from hkdfguard.abstractions import KeyRing, KeyTrackingValue, ProtectedCacheBase, ProtectedReadOnlyCache, WritableBuffer
-from hkdfguard.diagnostics import AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, SpanNames
+from hkdfguard.diagnostics import AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, SpanNames, logged_names, record_exception
 
 _DEFAULT_LOGGER: Final = logging.getLogger("hkdfguard.cache")
 
@@ -51,8 +51,9 @@ class ProtectedCache(ProtectedCacheBase, abstractions.ProtectedCache):
         with HkdfGuardTelemetry.CACHE.start_span(operation) as span:
             failures = self._re_encrypt_under_current_key()
             for failure in failures:
-                span.record_exception(failure)
-                HkdfGuardLog.operation_failed(self._logger, operation, failure)
+                logged = HkdfGuardTelemetry.CACHE.logged_error(failure)
+                record_exception(span, logged)
+                HkdfGuardLog.operation_failed(self._logger, operation, logged)
             _record_operation(operation, success=not failures)
 
     def add(self, name: str, plaintext: WritableBuffer | str) -> None:
@@ -70,7 +71,7 @@ class ProtectedCache(ProtectedCacheBase, abstractions.ProtectedCache):
 
     def _run(self, operation: str, name: str, plaintext: WritableBuffer | str, *, only_if_absent: bool) -> None:
         telemetry = HkdfGuardTelemetry.CACHE
-        with telemetry.start_span(operation) as span:
+        with telemetry.start_span(operation, lambda: [name]) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, operation, {AttributeNames.NAME: str(name),
                                                                     AttributeNames.PLAINTEXT_LENGTH: _length(plaintext)})
@@ -87,7 +88,7 @@ class ProtectedCache(ProtectedCacheBase, abstractions.ProtectedCache):
                 _record_operation(operation, success=True)
             except Exception as exception:
                 # The span records the exception as it escapes.
-                HkdfGuardLog.operation_failed(self._logger, operation, exception)
+                HkdfGuardLog.operation_failed(self._logger, operation, telemetry.logged_error(exception, name))
                 _record_operation(operation, success=False)
                 raise
 
@@ -185,11 +186,16 @@ class ProtectedCacheCollection(ProtectedReadOnlyCache):
                     return value
             return None
 
+    def logged_names(self, name: str) -> list[str]:
+        """Every name a failure looking ``name`` up in this collection could quote: ``name``, and what
+        each source derives from it (:class:`hkdfguard.diagnostics.NameDeriver`)."""
+        return logged_names(name, *self._sources)
+
     @contextmanager
     def _decrypt_span(self, name: str) -> Iterator[None]:
         # Current across an await too: OpenTelemetry's context lives in contextvars, which follow the task.
         telemetry = HkdfGuardTelemetry.CACHE
-        with telemetry.start_span(SpanNames.Cache.DECRYPT) as span:
+        with telemetry.start_span(SpanNames.Cache.DECRYPT, lambda: self.logged_names(name)) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.DECRYPT, {AttributeNames.NAME: str(name)})
             yield

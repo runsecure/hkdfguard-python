@@ -24,7 +24,7 @@ from hkdfguard.abstractions import (
     WritableBuffer,
 )
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError
-from hkdfguard.diagnostics import AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, SpanNames
+from hkdfguard.diagnostics import AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, SpanNames, quotes_names
 from hkdfguard.securefile import KeyFileTrust, TrustedFile
 
 _DEFAULT_LOGGER: Final = logging.getLogger("hkdfguard.cache.jsonsecretsfile")
@@ -192,7 +192,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
     def _decrypt_span(self, name: str) -> Iterator[None]:
         # Current across an await too: OpenTelemetry's context lives in contextvars, which follow the task.
         telemetry = HkdfGuardTelemetry.CACHE
-        with telemetry.start_span(SpanNames.Cache.DECRYPT) as span:
+        with telemetry.start_span(SpanNames.Cache.DECRYPT, lambda: [name]) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.DECRYPT, {AttributeNames.NAME: str(name)})
             yield
@@ -236,7 +236,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
 
             telemetry = HkdfGuardTelemetry.CACHE
             # The span records the exception as it escapes.
-            with telemetry.start_span(SpanNames.Cache.POPULATE) as span:
+            with telemetry.start_span(SpanNames.Cache.POPULATE, lambda: ()) as span:
                 if telemetry.sensitive_logging_enabled:
                     telemetry.log_sensitive_operation(span, SpanNames.Cache.POPULATE, {AttributeNames.NAME: self._file_path})
                     HkdfGuardLog.sensitive_operation_logged(self._logger, SpanNames.Cache.POPULATE, self._file_path)
@@ -258,7 +258,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
                     self._values = values
                     return values
                 except Exception as exception:
-                    HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, exception)
+                    HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, telemetry.logged_error(exception))
                     _record_operation("error")
                     raise
 
@@ -290,16 +290,16 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
 
                 name = reader.get_string()
                 if not FilePerSecretCache.is_valid_name(name):
-                    raise self._invalid(f"names a secret '{name}', which isn't a secret's name")
+                    raise quotes_names(self._invalid(f"names a secret '{name}', which isn't a secret's name"), name)
 
                 reader.read()
                 encrypted = reader.get_string().strip() if reader.token() is JsonToken.STRING else ""
                 if not encrypted:
-                    raise self._invalid(f"holds no value for '{name}': each must be a non-empty string")
+                    raise quotes_names(self._invalid(f"holds no value for '{name}': each must be a non-empty string"), name)
                 value = self._format_provider.parse(encrypted)
                 key = name.lower()
                 if key in values:
-                    raise self._invalid(f"names '{name}' more than once")
+                    raise quotes_names(self._invalid(f"names '{name}' more than once"), name)
                 values[key] = value
 
             # Anything after the object - a second value, stray text - raises here.
@@ -320,6 +320,9 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
         plaintext = bytearray(AeadValue.get_max_plaintext_length(len(value.value)))
         try:
             self._decrypt_value(key, value, plaintext)
+        except Exception as exception:
+            quotes_names(exception, key)
+            raise
         finally:
             ArrayUtility.zero_memory(plaintext)
 

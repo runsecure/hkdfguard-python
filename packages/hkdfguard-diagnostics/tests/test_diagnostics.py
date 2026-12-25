@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import traceback
 from collections.abc import Iterator
 
 import pytest
@@ -14,6 +15,8 @@ from hkdfguard.diagnostics import (
     HkdfGuardTelemetry,
     MetricNames,
     SpanNames,
+    logged_names,
+    quotes_names,
     record_exception,
 )
 from opentelemetry.sdk.metrics import MeterProvider
@@ -292,3 +295,86 @@ def test_entries_below_the_loggers_level_and_a_none_logger_write_nothing() -> No
     HkdfGuardLog.native_key_access_suspended(None, "K")
 
     assert handler.records == []
+
+
+# --- Redacted names -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("name", "message", "expected"), [
+    ("db-password", "Can't read DB-Password", "Can't read [redacted]"),
+    ("db-password", "arn:aws:secretsmanager:us-east-1:1:secret:db-password-AbCdEf", "arn:aws:secretsmanager:us-east-1:1:secret:[redacted]-AbCdEf"),
+    ("prod/db:x y", "GET /v1/prod%2Fdb%3Ax%20y failed", "GET /v1/[redacted] failed"),
+    ("prod/db:x y", "GET /v1/prod%2fdb:x%20y failed", "GET /v1/[redacted] failed"),
+    ("prod/db:x y", "GET /v1/prod/db%3Ax%20y failed", "GET /v1/[redacted] failed"),
+    ("prod/db:x y", "?name=prod%2Fdb%3Ax+y", "?name=[redacted]"),
+    ("prod/db", r'{"name":"prod\/db"}', '{"name":"[redacted]"}'),
+    ("a-b/c", r'{"name":"a\u002db\u002Fc"}', '{"name":"[redacted]"}'),
+    ("caf\u00e9", r'{"name":"caf\u00e9"}', '{"name":"[redacted]"}'),
+    ("key\U0001f511", r'{"name":"key\ud83d\udd11"}', '{"name":"[redacted]"}'),
+    ("a<b>&c", r'{"name":"a\u003cb\u003e\u0026c"}', '{"name":"[redacted]"}'),
+    ("a\nb\\c", f"name {'a' + chr(10) + 'b' + chr(92) + 'c'!r} is taken", "name '[redacted]' is taken"),
+    ("it's", repr("it's \"it's\""), "'[redacted] \"[redacted]\"'"),
+    ("caf\u00e9", ascii("caf\u00e9"), "'[redacted]'"),
+    ("a\x01b\x07", r'no secret "a\x01b\a"', 'no secret "[redacted]"'),
+    # One or two bytes: only as a whole token.
+    ("db", "db: no db-password, adbc or (db)", "[redacted]: no db-password, adbc or ([redacted])"),
+    ("", "nothing", "nothing"),
+])
+def test_logged_error_removes_a_name_however_it_is_quoted(name: str, message: str, expected: str) -> None:
+    assert str(HkdfGuardTelemetry.CACHE.logged_error(ValueError(message), name)) == expected
+
+
+def test_logged_error_replaces_longer_names_first() -> None:
+    assert str(HkdfGuardTelemetry.CACHE.logged_error(ValueError("app-config#key"), "app", "app-config")) == "[redacted]#key"
+
+
+def test_logged_error_shows_the_type_but_leads_back_to_nothing() -> None:
+    try:
+        try:
+            raise KeyError("secret-name")
+        except KeyError as inner:
+            raise ValueError("no secret-name") from inner
+    except ValueError as caught:
+        error = caught
+    error.add_note("secret-name")
+
+    logged = HkdfGuardTelemetry.CACHE.logged_error(error, "secret-name")
+
+    assert type(logged).__name__ == "ValueError"
+    assert logged.__cause__ is None and logged.__context__ is None and logged.__traceback__ is None
+    assert "secret-name" not in "".join(traceback.format_exception(logged))
+    assert str(error) == "no secret-name"
+
+
+@pytest.mark.usefixtures("sensitive")
+def test_logged_error_is_the_error_itself_only_while_its_own_components_sensitive_logging_is_on() -> None:
+    error = ValueError("secret-name")
+    HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.sensitive_logging_enabled = True
+    assert HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.logged_error(error, "secret-name") is error
+    assert str(HkdfGuardTelemetry.CACHE.logged_error(error, "secret-name")) == "[redacted]"
+
+    HkdfGuardTelemetry.ROOT.sensitive_logging_enabled = True
+    assert HkdfGuardTelemetry.CACHE.logged_error(error, "secret-name") is error
+
+
+def test_names_an_error_carries_are_removed_from_every_span_it_escapes(spans: InMemorySpanExporter) -> None:
+    error = quotes_names(quotes_names(ValueError("member-a, member-b, name-c"), "member-a"), "member-b")
+    with pytest.raises(ValueError, match="member-a, member-b, name-c"), HkdfGuardTelemetry.CACHE.start_span("outer"):
+        with HkdfGuardTelemetry.CACHE.start_span("inner", lambda: ["name-c"]):
+            raise error
+
+    inner, outer = spans.get_finished_spans()
+    assert inner.status.description == "[redacted], [redacted], [redacted]"
+    assert outer.status.description == "[redacted], [redacted], name-c"
+    for span in (inner, outer):
+        (event,) = span.events
+        assert event.attributes is not None and "member" not in str(dict(event.attributes))
+        assert event.attributes["exception.type"] == "ValueError"
+
+
+def test_logged_names_are_the_name_and_what_each_source_derives_from_it() -> None:
+    class Prefixing:
+        def logged_names(self, name: str) -> list[str]:
+            return [name, "prod/" + name]
+
+    assert logged_names("db", object(), Prefixing(), Prefixing()) == ["db", "prod/db"]

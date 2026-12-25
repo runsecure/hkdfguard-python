@@ -194,7 +194,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     def _decrypt_span(self, name: str) -> Iterator[None]:
         # Current across an await too: OpenTelemetry's context lives in contextvars, which follow the task.
         telemetry = HkdfGuardTelemetry.CACHE
-        with telemetry.start_span(SpanNames.Cache.DECRYPT) as span:
+        with telemetry.start_span(SpanNames.Cache.DECRYPT, lambda: [name]) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.DECRYPT, {AttributeNames.NAME: str(name)})
             yield
@@ -229,7 +229,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         # Concurrent misses may each load the file; the first stored is kept.
         telemetry = HkdfGuardTelemetry.CACHE
         # The span records the exception as it escapes.
-        with telemetry.start_span(SpanNames.Cache.POPULATE) as span:
+        with telemetry.start_span(SpanNames.Cache.POPULATE, lambda: [name]) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.POPULATE, {AttributeNames.NAME: name})
                 HkdfGuardLog.sensitive_operation_logged(self._logger, SpanNames.Cache.POPULATE, name)
@@ -250,7 +250,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
                 _record_operation("success")
                 return stored
             except Exception as exception:
-                HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, exception)
+                HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, telemetry.logged_error(exception, name))
                 _record_operation("error")
                 raise
 

@@ -10,7 +10,7 @@ from hkdfguard.abstractions._aead_value import AeadValue
 from hkdfguard.abstractions._buffers import ArrayUtility, Utf8, WritableBuffer
 from hkdfguard.abstractions._interfaces import KeyRing, KeyTrackingValue, ProtectedReadOnlyCache
 from hkdfguard.abstractions._rules import ascii_upper
-from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
+from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames, quotes_names
 
 
 class ProtectedCacheBase(ProtectedReadOnlyCache):
@@ -149,7 +149,8 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
         and its exception returned; the rest are still re-encrypted. Each plaintext is held in a
         ``bytearray`` zeroed afterwards, as in decrypt.
 
-        :returns: the failures, one per entry; empty when every entry was re-encrypted
+        :returns: the failures, one per entry, each noting the entry's name for logged_error to
+            remove; empty when every entry was re-encrypted
         """
         try:
             current = self._key_ring.current_version
@@ -163,7 +164,7 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
             try:
                 replacement = self._re_encrypt(key, entry)
             except Exception as failure:
-                failures.append(failure)
+                failures.append(quotes_names(failure, key))
                 continue
             with self._lock:
                 if self._data.get(key) is entry:
@@ -224,10 +225,17 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
         entry = await self._find_entry_async(name)
         return None if entry is None else AeadValue.get_max_plaintext_length(len(entry.value))
 
+    def _names_in(self, name: str) -> list[str]:
+        """Every name a failure looking ``name`` up could quote, removed from what its span shows unless
+        sensitive logging is on (:meth:`ComponentTelemetry.logged_error
+        <hkdfguard.diagnostics.ComponentTelemetry.logged_error>`). Override when ``name`` is derived
+        from others."""
+        return [name]
+
     @contextmanager
     def _decrypt_span(self, name: str) -> Iterator[None]:
         telemetry = HkdfGuardTelemetry.ROOT
-        with telemetry.start_span(SpanNames.Cache.DECRYPT) as span:
+        with telemetry.start_span(SpanNames.Cache.DECRYPT, lambda: self._names_in(name)) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.DECRYPT, {AttributeNames.NAME: str(name)})
             yield

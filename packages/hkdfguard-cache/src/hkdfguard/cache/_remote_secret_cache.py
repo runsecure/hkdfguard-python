@@ -176,6 +176,25 @@ class RemoteSecretCache(ProtectedReadOnlyCache):
         secret_entry_name = _secret_names.entry_name(secret_name) if exact else secret_name
         return secret_entry_name if key is None else secret_entry_name + _secret_names.KEY_SEPARATOR + _secret_names.entry_name(key)
 
+    def logged_names(self, name: str) -> list[str]:
+        """Every name a failure looking ``name`` up could quote (:class:`hkdfguard.diagnostics.NameDeriver`):
+        ``name``, the secret it belongs to as the secret store is asked for it, and its key. A
+        collection this cache is a source of removes them all from the failure it records."""
+        if not isinstance(name, str):
+            return []
+        secret, separator, key_part = name.partition(_secret_names.KEY_SEPARATOR)
+        key = key_part if separator else self._default_key()
+        names = [name, secret] if key is None else [name, secret, key]
+        entry_name = self._entry_name_for(name)
+        return names if entry_name is None else names + self._names_in(entry_name)
+
+    def _names_in(self, entry_name: str) -> list[str]:
+        # Every name a failure looking up entry_name could quote: the entry name, the secret's entry
+        # name and its own, and the key, case-escaped and as given.
+        secret_entry_name, separator, key = entry_name.partition(_secret_names.KEY_SEPARATOR)
+        names = [entry_name, secret_entry_name, self._secret_name_of(secret_entry_name)]
+        return [*names, key, _secret_names.secret_name(key)] if separator else names
+
     def _secret_name_of(self, secret_entry_name: str) -> str:
         return _secret_names.secret_name(secret_entry_name) if self._matching is SecretNameMatching.EXACT else secret_entry_name
 
@@ -237,8 +256,9 @@ class RemoteSecretCache(ProtectedReadOnlyCache):
 
     def _fail(self, sink: SecretValueSink, span: Span, exception: BaseException) -> None:
         sink._close()
-        record_exception(span, exception)
-        HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, exception)
+        logged = HkdfGuardTelemetry.CACHE.logged_error(exception, *self._names_in(sink._secret_entry_name))
+        record_exception(span, logged)
+        HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, logged)
         _record_operation("error")
 
 
@@ -263,6 +283,9 @@ class _Store(ProtectedCacheBase):
         # concurrent.futures.Future, so threads and every event loop can share one.
         self._fetches: dict[str, concurrent.futures.Future[bool]] = {}
         self._fetches_lock = threading.Lock()
+
+    def _names_in(self, name: str) -> list[str]:
+        return self._owner._names_in(name)
 
     def _encrypt_entry(self, entry_name: str, plaintext: WritableBuffer) -> KeyTrackingValue:
         return self._encrypt(entry_name, plaintext)

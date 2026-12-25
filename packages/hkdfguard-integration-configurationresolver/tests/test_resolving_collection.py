@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from configurationresolver_test_support import FakeRemoteSecretCache, PlainSource, SettingsProvider, decrypt_text, decrypt_text_async, new_cache, new_ring
-from hkdfguard.abstractions import AeadAlgorithm, ProtectedCacheBase
+from hkdfguard.abstractions import AeadAlgorithm, ProtectedCacheBase, WritableBuffer
+from hkdfguard.cache import ProtectedCacheCollection
 from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, KeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
@@ -499,3 +500,33 @@ def test_a_resolve_reads_each_key_from_the_source_found_holding_it_once(ring: Ke
     # password is looked for once in the first source, while finding its holder, and not again.
     assert first.length_lookup_count("password") == 1
     assert first.decrypt_count("password") == 0
+
+
+class _FailingSource(PlainSource):
+    def decrypt(self, name: str, result: WritableBuffer) -> int:
+        if name == "db-password":
+            raise ConnectionError(f"GET /{name} failed")
+        return super().decrypt(name, result)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_failure_reading_an_item_is_traced_without_its_name(ring: KeyRing, use_async: bool) -> None:
+    source = _FailingSource(conn="Password=${db-password}")
+    source["db-password"] = "s3cret"
+    # Nested, so the outer collection's span doesn't know the template's items.
+    collection = ProtectedCacheCollection().add(ResolvingProtectedCacheCollection(ring).add(source, templates=True))
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    HkdfGuardTelemetry.set_tracer_provider(provider)
+    try:
+        with pytest.raises(ConnectionError, match="db-password"):
+            if use_async:
+                asyncio.run(collection.decrypt_async("conn", bytearray(64)))
+            else:
+                collection.decrypt("conn", bytearray(64))
+    finally:
+        HkdfGuardTelemetry.set_tracer_provider(None)
+
+    shown = "".join(span.to_json() for span in exporter.get_finished_spans())
+    assert "db-password" not in shown and "GET /[redacted] failed" in shown
