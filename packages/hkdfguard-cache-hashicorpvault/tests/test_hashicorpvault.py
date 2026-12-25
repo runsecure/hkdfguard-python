@@ -902,13 +902,13 @@ def test_numbers_and_booleans_are_cached_as_their_text_and_other_values_are_miss
 
 def test_a_duplicated_key_is_refused(vault: FakeVault, create: Create) -> None:
     cache = create()
-    vault.answer = Answer(200, '{"data":{"data":{"k":"a","k":"b"}}}')
+    vault.answer = Answer(200, '{"data":{"data":{"k":"a","k":"b"},"metadata":{}}}')
 
     with pytest.raises(InvalidSecretDataError):
         cache.decrypt("item#k", bytearray(16))
 
 
-@pytest.mark.parametrize("body", ["not json", '["value"]', '{"data":{"data":{"value":"a","value":"b"}}}', ""])
+@pytest.mark.parametrize("body", ["not json", '["value"]', '{"data":{"data":{"value":"a","value":"b"},"metadata":{}}}', ""])
 def test_a_response_that_cant_be_trusted_is_refused_and_not_retried(vault: FakeVault, create: Create, body: str) -> None:
     cache = create()
     vault.answer = Answer(200, body)
@@ -916,6 +916,36 @@ def test_a_response_that_cant_be_trusted_is_refused_and_not_retried(vault: FakeV
     with pytest.raises(InvalidSecretDataError):
         cache.decrypt("item", bytearray(16))
     assert len(vault.reads) == 1
+
+
+@pytest.mark.parametrize(("version", "body"), [
+    (VaultKvVersion.V2, "{}"),
+    (VaultKvVersion.V2, '{"data":null}'),
+    (VaultKvVersion.V2, '{"data":{"data":{"value":"a"}}}'),
+    (VaultKvVersion.V2, '{"status":"ok"}'),
+    (VaultKvVersion.V1, "{}"),
+    (VaultKvVersion.V1, '{"data":null}'),
+])
+def test_a_success_without_vaults_data_is_an_error_not_a_missing_secret(
+        vaults: Callable[..., FakeVault], create: Create,
+        make_ring: Callable[..., DefaultKeyRing], version: VaultKvVersion, body: str) -> None:
+    vault = vaults("secret", version)
+    fallback = ProtectedCache(make_ring())
+    fallback.add("item", "a later source's value")
+    collection = ProtectedCacheCollection().add(create(on=vault, kv_version=version)).add(fallback)
+    vault.answer = Answer(200, body)
+
+    missing = "data.metadata" if version is VaultKvVersion.V2 else "data"
+    with pytest.raises(InvalidSecretDataError, match=f"The response body has no '{missing}' object"):
+        collection.decrypt("item", bytearray(64))
+    with pytest.raises(InvalidSecretDataError):
+        asyncio.run(collection.decrypt_async("item", bytearray(64)))
+    assert len(vault.reads) == 2
+
+
+def test_a_version_with_metadata_and_no_data_is_missing(vault: FakeVault, create: Create) -> None:
+    vault.answer = Answer(200, '{"data":{"data":null,"metadata":{"version":3}}}')
+    assert create().decrypt("item", bytearray(16)) == 0
 
 
 def test_a_cache_that_doesnt_verify_vaults_certificate_says_so(vault: FakeVault, create: Create, caplog: pytest.LogCaptureFixture) -> None:

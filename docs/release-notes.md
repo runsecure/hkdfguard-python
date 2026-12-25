@@ -435,6 +435,24 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   a no-op by default, lets any cache do the same: the ring holds each callback weakly and runs it
   on the thread that added the new key.
 
+- **A Vault 200 without the secret's data is an error.** A body such as `{}`, `{"data":null}` or a
+  proxy's own JSON read as a secret with no keys, so a `ProtectedCacheCollection` went on to answer
+  from its next source. `HashiCorpVaultSecretCache` and `HashiCorpVaultSecretPipelineWriter` now
+  raise `InvalidSecretDataError` unless the body holds `data.metadata` (KV version 2) or `data`
+  (version 1). A version whose `data` is null beside its metadata is still missing.
+  `SecretJsonBody.capture_keys` takes the object to require as `required_object`.
+
+- **Cache decrypts are counted and logged.** Every decrypt of a `ProtectedCache` or a
+  `RemoteSecretCache` counts once in `hkdfguard.cache.operations`, with operation
+  `hkdfguard.cache.decrypt` and result `success`, `not_found` or `error`, so a dashboard that sums the
+  counter without filtering by operation will rise. A value that was found but doesn't decrypt is
+  logged as `OPERATION_FAILED` (event 2). Collections and the file caches count no decrypts.
+
+- **"Completed" (event 1) is logged only once it has.** With sensitive logging on, a cache logged
+  it before the operation ran, so a failed add or fetch logged both "completed" and "failed". It now
+  follows a successful add or add_or_update, or a fetch or file load that returned, whether or not it
+  found the secret; a failure logs only event 2.
+
 ### Pipeline names and template escapes
 
 - **Secret names that can't collide.** A pipeline writer refuses, when it is made, a secret name

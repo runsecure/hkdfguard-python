@@ -20,6 +20,8 @@ from hkdfguard.integration.configurationresolver import (
     ResolvingProtectedCacheCollection,
 )
 from hkdfguard.integration.configurationresolver._resolving_collection import _store_key
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -47,6 +49,29 @@ def test_template_is_resolved_from_the_sources_and_cached(ring: KeyRing) -> None
     # Read and resolved once; every later lookup decrypts the cached result.
     assert source.decrypt_count("conn") == 1
     assert source.decrypt_count("password") == 1
+
+
+def test_the_collections_own_lookups_are_not_counted_only_its_sources(ring: KeyRing) -> None:
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    HkdfGuardTelemetry.set_meter_provider(provider)
+    try:
+        cache = new_cache(ring, conn="Password=${password}", password="s3cret")
+        collection = ResolvingProtectedCacheCollection(ring).add(cache, templates=True)
+        result = bytearray(64)
+        for _ in range(3):
+            assert result[: collection.decrypt("conn", result)] == b"Password=s3cret"
+        assert result[: asyncio.run(collection.decrypt_async("conn", result))] == b"Password=s3cret"
+
+        data = reader.get_metrics_data()
+        assert data is not None
+        decrypts = [((p.attributes or {}).get(AttributeNames.RESULT), p.value) for rm in data.resource_metrics for sm in rm.scope_metrics
+                    for m in sm.metrics for p in m.data.data_points
+                    if isinstance(p, NumberDataPoint) and (p.attributes or {}).get(AttributeNames.OPERATION_NAME) == SpanNames.Cache.DECRYPT]
+        assert decrypts == [("success", 2)]  # the template and the item it names, each read once
+    finally:
+        HkdfGuardTelemetry.set_meter_provider(None)
+        provider.shutdown()
 
 
 def test_template_is_resolved_by_a_first_decrypt_without_sizing_first(ring: KeyRing) -> None:

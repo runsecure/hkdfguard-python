@@ -238,12 +238,14 @@ class RemoteSecretCache(ProtectedReadOnlyCache):
         with telemetry.tracer.start_as_current_span(SpanNames.Cache.POPULATE, record_exception=False, set_status_on_exception=False) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.POPULATE, {AttributeNames.NAME: secret_name})
-                HkdfGuardLog.sensitive_operation_logged(self._logger, SpanNames.Cache.POPULATE, secret_name)
             yield span
 
     def _cache(self, sink: SecretValueSink) -> bool:
         # Closes the sink and caches what it holds; False if it holds nothing.
         values = sink._close()
+        if HkdfGuardTelemetry.CACHE.sensitive_logging_enabled:
+            # Only once the fetch has returned: a record that says "completed" must not precede the outcome.
+            HkdfGuardLog.sensitive_operation_logged(self._logger, SpanNames.Cache.POPULATE, self._secret_name_of(sink._secret_entry_name))
         if not values:
             _record_operation("not_found")
             return False
@@ -286,6 +288,10 @@ class _Store(ProtectedCacheBase):
 
     def _names_in(self, name: str) -> list[str]:
         return self._owner._names_in(name)
+
+    def _on_decrypt_failed(self, name: str, exception: Exception) -> None:
+        logged = HkdfGuardTelemetry.CACHE.logged_error(exception, *self._names_in(name))
+        HkdfGuardLog.operation_failed(self._owner._logger, SpanNames.Cache.DECRYPT, logged)
 
     def _encrypt_entry(self, entry_name: str, plaintext: WritableBuffer) -> KeyTrackingValue:
         return self._encrypt(entry_name, plaintext)

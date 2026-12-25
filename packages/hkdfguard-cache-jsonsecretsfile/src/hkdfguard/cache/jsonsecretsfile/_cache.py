@@ -239,11 +239,11 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
             with telemetry.start_span(SpanNames.Cache.POPULATE, lambda: ()) as span:
                 if telemetry.sensitive_logging_enabled:
                     telemetry.log_sensitive_operation(span, SpanNames.Cache.POPULATE, {AttributeNames.NAME: self._file_path})
-                    HkdfGuardLog.sensitive_operation_logged(self._logger, SpanNames.Cache.POPULATE, self._file_path)
 
                 try:
                     contents = self._read()
                     if contents is None:
+                        self._log_populated()
                         _record_operation("not_found")
                         return None
 
@@ -254,6 +254,7 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
                     for key, value in values.items():
                         self._authenticate(key, value)
 
+                    self._log_populated()
                     _record_operation("success")
                     self._values = values
                     return values
@@ -261,6 +262,11 @@ class JsonSecretsFileReadOnlyCache(ProtectedReadOnlyCache):
                     HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, telemetry.logged_error(exception))
                     _record_operation("error")
                     raise
+
+    def _log_populated(self) -> None:
+        # Only once the file has been read: a record that says "completed" must not precede the outcome.
+        if HkdfGuardTelemetry.CACHE.sensitive_logging_enabled:
+            HkdfGuardLog.sensitive_operation_logged(self._logger, SpanNames.Cache.POPULATE, self._file_path)
 
     def _read(self) -> bytearray | None:
         # The file's contents from TrustedFile; None if the file or a folder above it doesn't exist.

@@ -43,7 +43,7 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
     any value in any source, so whoever can write a template can have any secret put into it. Only
     a value from a source added with ``add(source, templates=True)`` is read as a template; a value
     from any other source is answered as it is, ``${...}`` and all, and is never asked which other
-    values to reveal. (The .NET collection reads every source's values as templates.) Keep templates
+    values to reveal. (.NET's ``AddTemplateSource`` and ``Add``.) Keep templates
     where only the application's own configuration is written - a ``FilePerSecretCache`` or
     ``JsonSecretsFileReadOnlyCache`` the deployment wrote - and the secrets they name wherever they
     live. Items are resolved one level deep: an item
@@ -466,6 +466,8 @@ def _store_key(name: str) -> str:
 
 class _ResolvedStore(ProtectedCacheBase):
     """The resolved values, encrypted and bound to their (store-key) names."""
+
+    _counts_decrypts = False  # a collection's lookups aren't counted, only its sources'
 
     def set(self, key: str, plaintext: memoryview) -> None:
         """Encrypts ``plaintext`` under ``key``, replacing any value there; ``plaintext`` is zeroed."""

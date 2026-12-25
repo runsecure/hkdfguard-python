@@ -265,7 +265,7 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
             writer.pull_secrets()
         assert self.vault.namespaces == ["team-a/prod"]
 
-    def test_a_deleted_latest_version_or_a_body_without_data_is_missing(self) -> None:
+    def test_a_deleted_latest_version_or_metadata_without_data_is_missing(self) -> None:
         self.vault.set_deleted("gone")
         with self.create(self.protector, ["gone"]) as writer:
             with pytest.raises(KeyNotFoundError):
@@ -329,13 +329,23 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
             writer.pull_secrets()
         assert len(self.vault.reads) == 1 + HashiCorpVaultPipelineOptions.MIN_RETRY_COUNT
 
-    @pytest.mark.parametrize("body", ["[]", "", '{"data":'])
+    @pytest.mark.parametrize("body", ["[]", "", '{"data":', "{}", '{"data":null}', '{"data":{"data":{"value":"v"}}}'])
     def test_a_success_that_isnt_vaults_json_is_refused(self, body: str) -> None:
         self.vault.answer = Answer(200, body)
         with self.create(self.protector, ["item"]) as writer:
             with pytest.raises(InvalidSecretDataError):
                 writer.pull_secrets()
             assert len(writer.protected_secrets) == 0
+
+    def test_a_kv_version_1_success_without_data_is_refused(self) -> None:
+        vault = FakeVault(kv_version=VaultKvVersion.V1)
+        try:
+            vault.answer = Answer(200, '{"data":null}')
+            with self.create(self.protector, ["item"], HashiCorpVaultPipelineOptions(kv_version=VaultKvVersion.V1), vault) as writer:
+                with pytest.raises(InvalidSecretDataError, match="has no 'data' object"):
+                    writer.pull_secrets()
+        finally:
+            vault.close()
 
     @pytest.mark.parametrize("token", [b"", b"has space", b"\x01"])
     def test_a_token_source_supplying_no_token_fails_the_pull_without_a_read(self, token: bytes) -> None:

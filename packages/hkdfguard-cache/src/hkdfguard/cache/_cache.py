@@ -27,9 +27,9 @@ class ProtectedCache(ProtectedCacheBase, abstractions.ProtectedCache):
     atomic, so a duplicate name is rejected even under concurrent callers. Nothing here ever holds
     plaintext beyond the duration of a single call.
 
-    Every add/add_or_update counts toward :meth:`CacheMetrics.operations`, tagged with the operation
-    and its result. The logger receives a debug entry per operation while sensitive logging is
-    enabled, and an error entry per failure.
+    Every add, add_or_update and decrypt counts toward :meth:`CacheMetrics.operations`, tagged with
+    the operation and its result. The logger receives a debug entry per completed add or
+    add_or_update while sensitive logging is enabled, and an error entry per failure.
     """
 
     def __init__(self, key_ring: KeyRing, logger: logging.Logger | None = None) -> None:
@@ -75,7 +75,6 @@ class ProtectedCache(ProtectedCacheBase, abstractions.ProtectedCache):
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, operation, {AttributeNames.NAME: str(name),
                                                                     AttributeNames.PLAINTEXT_LENGTH: _length(plaintext)})
-                HkdfGuardLog.sensitive_operation_logged(self._logger, operation, name)
 
             try:
                 # Encrypting zeroes a buffer plaintext on every path, a None name included.
@@ -91,6 +90,12 @@ class ProtectedCache(ProtectedCacheBase, abstractions.ProtectedCache):
                 HkdfGuardLog.operation_failed(self._logger, operation, telemetry.logged_error(exception, name))
                 _record_operation(operation, success=False)
                 raise
+            if telemetry.sensitive_logging_enabled:
+                # Only once it has: a record that says "completed" must not precede the outcome.
+                HkdfGuardLog.sensitive_operation_logged(self._logger, operation, name)
+
+    def _on_decrypt_failed(self, name: str, exception: Exception) -> None:
+        HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.DECRYPT, HkdfGuardTelemetry.CACHE.logged_error(exception, name))
 
 
 def _length(plaintext: object) -> int:

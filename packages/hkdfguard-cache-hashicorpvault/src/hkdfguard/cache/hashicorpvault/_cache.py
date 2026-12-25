@@ -44,7 +44,9 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
     deleted or destroyed, or that has no such key, or whose value there is empty or isn't cached, is
     reported missing. Any other answer (403 for a token that is invalid or not allowed to read the
     path, a 404 naming an error such as a mount that doesn't exist or without Vault's shape, a redirect, Vault sealed) raises
-    :class:`VaultRequestError` carrying Vault's status and errors. A request that fails transiently -
+    :class:`VaultRequestError` carrying Vault's status and errors. A 200 without Vault's ``data`` object
+    (for KV version 2, holding ``metadata``) raises :class:`InvalidSecretDataError`: it isn't Vault's
+    answer, so it doesn't say the secret is missing. A request that fails transiently -
     no answer, a connection lost mid-response, a timed-out attempt, 429 or a 5xx other than 501 - is
     first retried :attr:`~HashiCorpVaultSecretCacheOptions.retry_count` times (3-10), waiting
     :attr:`~HashiCorpVaultSecretCacheOptions.retry_delay` and doubling, up to 10 seconds, plus a
@@ -137,9 +139,11 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
         if options.kv_version is VaultKvVersion.V2:
             self._read_base = f"{v1_path}{options.mount_path}/data/"
             self._data_path: tuple[str, ...] = ("data", "data")
+            self._envelope_path: tuple[str, ...] = ("data", "metadata")
         else:
             self._read_base = f"{v1_path}{options.mount_path}/"
             self._data_path = ("data",)
+            self._envelope_path = ("data",)
         self._connector = VaultConnector(https, host, port, options.timeout, options.ssl_context, options.tls, logger=self._logger)
         self._closed = False
 
@@ -208,7 +212,10 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
 
     def _read_response(self, path: str, status: int, body: DeadlineBody, value: SecretValueSink) -> None:
         if 200 <= status < 300:
-            SecretJsonBody.capture_keys(body, value, self._data_path)
+            # Vault answers 200 only with its envelope: a data object, which for KV version 2 holds the
+            # secret's metadata. A body without it ({}, {"data":null}, a proxy's own JSON) is no
+            # secret, not one without keys, so a collection doesn't fall through to its next source.
+            SecretJsonBody.capture_keys(body, value, self._data_path, required_object=self._envelope_path)
             return
 
         # A refusal holds no secret: read whole, up to the limit, and its errors made str.

@@ -130,9 +130,11 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
         if options.kv_version is VaultKvVersion.V2:
             self._read_base = f"{v1_path}{options.mount_path}/data/"
             self._data_path: tuple[str, ...] = ("data", "data")
+            self._envelope_path: tuple[str, ...] = ("data", "metadata")
         else:
             self._read_base = f"{v1_path}{options.mount_path}/"
             self._data_path = ("data",)
+            self._envelope_path = ("data",)
         # Follows no redirects: one would carry X-Vault-Token wherever it points.
         self._connector = VaultConnector(https, host, port, options.timeout, options.ssl_context, options.tls)
         self._closed = False
@@ -154,7 +156,7 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
     def _read_secret(self, name: str, requests: Sequence[SecretRequest], values: MutableMapping[str, str]) -> None:
         """:raises VaultRequestError: Vault refused the read
         :raises OSError: Vault couldn't be reached, or the read timed out
-        :raises InvalidSecretDataError: the response isn't Vault's JSON, or holds a key twice or a
+        :raises InvalidSecretDataError: the response isn't Vault's JSON, has no secret's data, or holds a key twice or a
             value that isn't UTF-8 text
         :raises RuntimeError: the token source supplied no token
         """
@@ -204,7 +206,10 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
     def _read_response(self, path: str, status: int, body: DeadlineBody, requests: Sequence[SecretRequest]) -> dict[str, str]:
         values: dict[str, str] = {}
         if 200 <= status < 300:
-            SecretJsonBody.capture_keys(body, self._receiver(requests, values), self._data_path)
+            # Vault answers 200 only with its envelope: a data object, which for KV version 2 holds the
+            # secret's metadata. A body without it ({}, {"data":null}, a proxy's own JSON) is no
+            # secret, not one without keys.
+            SecretJsonBody.capture_keys(body, self._receiver(requests, values), self._data_path, required_object=self._envelope_path)
             return values
 
         # A refusal holds no secret: read whole, up to the limit, and its errors made str.

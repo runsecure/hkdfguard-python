@@ -5,12 +5,21 @@ from __future__ import annotations
 import threading
 from collections.abc import Buffer, Iterator
 from contextlib import contextmanager
+from typing import ClassVar
 
 from hkdfguard.abstractions._aead_value import AeadValue
 from hkdfguard.abstractions._buffers import ArrayUtility, Utf8, WritableBuffer
 from hkdfguard.abstractions._interfaces import KeyRing, KeyTrackingValue, ProtectedReadOnlyCache
 from hkdfguard.abstractions._rules import ascii_upper
-from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames, quotes_names
+from hkdfguard.diagnostics import AttributeNames, CacheMetrics, HkdfGuardTelemetry, SpanNames, quotes_names
+
+
+class _CountedDecrypt:
+    # How many bytes the decrypt being counted wrote; 0 for a missing name.
+    __slots__ = ("written",)
+
+    def __init__(self) -> None:
+        self.written = 0
 
 
 class ProtectedCacheBase(ProtectedReadOnlyCache):
@@ -41,10 +50,18 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
 
     Names match ignoring ASCII case only (see :meth:`_canonical_name`), and the AAD follows the
     same rule, so every spelling that reaches an entry also authenticates against it.
+
+    **Telemetry.** Every decrypt is a span and counts once toward :meth:`CacheMetrics.operations
+    <hkdfguard.diagnostics.CacheMetrics.operations>`, as ``success``, ``not_found`` or ``error``.
     """
 
     AAD_PREFIX = "HkdfGuard.Cache:"
     """The prefix of every cache entry's AAD, keeping it distinct from any other purpose."""
+
+    _counts_decrypts: ClassVar[bool] = True
+    """Whether decrypts count toward :meth:`CacheMetrics.operations
+    <hkdfguard.diagnostics.CacheMetrics.operations>`. ``False`` in a private store whose lookups aren't
+    a cache's own, and would be counted besides those of the cache that owns it."""
 
     def __init__(self, key_ring: KeyRing) -> None:
         if key_ring is None:
@@ -205,9 +222,10 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
 
     def decrypt(self, name: str, result: WritableBuffer) -> int:
         """:raises KeyNotFoundError: the entry's key version is no longer in the ring"""
-        with self._decrypt_span(name):
+        with self._decrypt_span(name), self._counted_decrypt() as counted:
             entry = self._find_entry(name)
-            return 0 if entry is None else self._decrypt_entry(name, entry, result)
+            counted.written = 0 if entry is None else self._decrypt_found(name, entry, result)
+            return counted.written
 
     def find_max_decrypted_length(self, name: str) -> int | None:
         entry = self._find_entry(name)
@@ -217,9 +235,10 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
         """:raises KeyNotFoundError: the entry's key version is no longer in the ring"""
         # The span is current across the await: OpenTelemetry's context lives in contextvars, which
         # follow the task.
-        with self._decrypt_span(name):
+        with self._decrypt_span(name), self._counted_decrypt() as counted:
             entry = await self._find_entry_async(name)
-            return 0 if entry is None else self._decrypt_entry(name, entry, result)
+            counted.written = 0 if entry is None else self._decrypt_found(name, entry, result)
+            return counted.written
 
     async def find_max_decrypted_length_async(self, name: str) -> int | None:
         entry = await self._find_entry_async(name)
@@ -239,6 +258,38 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.DECRYPT, {AttributeNames.NAME: str(name)})
             yield
+
+    @contextmanager
+    def _counted_decrypt(self) -> Iterator[_CountedDecrypt]:
+        # Counts one decrypt, whatever its outcome.
+        counted = _CountedDecrypt()
+        try:
+            yield counted
+        except BaseException:
+            self._record_decrypt("error")
+            raise
+        self._record_decrypt("success" if counted.written else "not_found")
+
+    def _record_decrypt(self, result: str) -> None:
+        """Counts one decrypt in :meth:`CacheMetrics.operations
+        <hkdfguard.diagnostics.CacheMetrics.operations>`: ``result`` is ``success``, ``not_found`` or
+        ``error``. Nothing is counted when :attr:`_counts_decrypts` is ``False``."""
+        if self._counts_decrypts:
+            CacheMetrics.operations().add(1, {AttributeNames.OPERATION_NAME: SpanNames.Cache.DECRYPT, AttributeNames.RESULT: result})
+
+    def _on_decrypt_failed(self, name: str, exception: Exception) -> None:
+        """Called when decrypting an entry that was found fails - it didn't authenticate, or its key
+        version is no longer in the ring - before the lookup raises ``exception``. Override to log it,
+        through :meth:`ComponentTelemetry.logged_error
+        <hkdfguard.diagnostics.ComponentTelemetry.logged_error>`. A failure to fetch a missing name
+        isn't reported here: the fetch that failed logs it. The default does nothing."""
+
+    def _decrypt_found(self, name: str, entry: KeyTrackingValue, result: WritableBuffer) -> int:
+        try:
+            return self._decrypt_entry(name, entry, result)
+        except Exception as exception:
+            self._on_decrypt_failed(name, exception)
+            raise
 
     def _decrypt_entry(self, name: str, entry: KeyTrackingValue, result: WritableBuffer) -> int:
         return self._key_ring.get(entry.key_version).decrypt(entry.value, result, aad=self.aad_for(name))

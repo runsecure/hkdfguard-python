@@ -234,7 +234,8 @@ is started from.
   `hkdfguard.diagnostics.HkdfGuardEventId` (for example `HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_FAILED`) to
   filter on one entry. .NET's Critical is `logging.CRITICAL`.
 - **Telemetry** goes to OpenTelemetry's global providers, or to those given to
-  `HkdfGuardTelemetry.set_tracer_provider` / `set_meter_provider`.
+  `HkdfGuardTelemetry.set_tracer_provider` / `set_meter_provider`. The counter
+  `hkdfguard.cache.operations` counts cache adds, decrypts and fetches by operation and result.
 
 ## Native access
 

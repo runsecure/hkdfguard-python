@@ -232,7 +232,6 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         with telemetry.start_span(SpanNames.Cache.POPULATE, lambda: [name]) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.POPULATE, {AttributeNames.NAME: name})
-                HkdfGuardLog.sensitive_operation_logged(self._logger, SpanNames.Cache.POPULATE, name)
 
             try:
                 encrypted = self._read(name)
@@ -240,6 +239,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
                 # is refused as they are rather than reported missing.
                 self._refuse_case_twins(name)
                 if encrypted is None:
+                    self._log_populated(name)
                     _record_operation("not_found")
                     return None
 
@@ -247,12 +247,18 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
                 self._authenticate(name, value)
                 with self._lock:
                     stored = self._values.setdefault(name, value)
+                self._log_populated(name)
                 _record_operation("success")
                 return stored
             except Exception as exception:
                 HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, telemetry.logged_error(exception, name))
                 _record_operation("error")
                 raise
+
+    def _log_populated(self, name: str) -> None:
+        # Only once the file has been read: a record that says "completed" must not precede the outcome.
+        if HkdfGuardTelemetry.CACHE.sensitive_logging_enabled:
+            HkdfGuardLog.sensitive_operation_logged(self._logger, SpanNames.Cache.POPULATE, name)
 
     def _refuse_case_twins(self, name: str) -> None:
         # The AAD ignores ASCII case, so two files whose names differ only in case authenticate as
