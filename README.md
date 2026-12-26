@@ -300,6 +300,11 @@ name. Before loading, it requires all of the following:
   service's environment: whatever `LD_PRELOAD` or `LD_AUDIT` loads runs when the process starts,
   before the check, and can hide from it. Protect the service's environment (its unit file,
   container spec or launch configuration) as carefully as its binaries.
+- Every folder on the Python executable's `DT_RPATH`, which the linker searches for the library's
+  dependencies when the executable has no `DT_RUNPATH`, must pass the same path checks, with
+  `$ORIGIN` taken as the executable's folder. python-build-standalone's Python, which uv installs,
+  has one (`$ORIGIN/../lib`), so install it as root where only root can write
+  (`UV_PYTHON_INSTALL_DIR=/opt/python`), or use the distribution's Python.
 
 On macOS the loader refuses, before any check loads a framework, while any `DYLD_*` variable but
 the `DYLD_PRINT_*` diagnostics is set - `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`,

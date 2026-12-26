@@ -143,7 +143,8 @@ class CertificateFileOptions:
 
     allow_unprotected_private_key: bool = False
     """Accepts a key file with no password - a PKCS#12 file without one, or a plain PEM key - whose
-    private key is then plaintext, protected only by who can read the file.
+    private key is then plaintext, protected only by who can read the file. Unless it is set, a PKCS#12
+    file must have its integrity MAC and any key in it encrypted, even when read for its certificate alone.
 
     Set it where the platform delivers and guards the key: a secret mounted into a container (a
     Kubernetes secret or CSI secrets-store volume, a Docker or Podman secret), which the

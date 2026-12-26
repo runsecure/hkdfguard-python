@@ -143,7 +143,8 @@ class CertificateOptionsLoader:
         :raises NoPrivateKeyError: the certificate has no private key, or it can't be opened, and one is required
         :raises NoPasswordSourceError: a password is needed and the loader has no password source
         :raises PasswordNotFoundError: the password source holds no secret by the name given
-        :raises InvalidCertificateFileError: a file isn't a certificate or key
+        :raises InvalidCertificateFileError: a file isn't a certificate or key, or a certificate file
+          (PEM ``File.Path``, ``Linux.CertificateFile``) holds a private key
         :raises WrongPasswordError: the password doesn't open the key file
         :raises UnsupportedCertificateError: what this port can't open
         :raises OSError: a file can't be read, or isn't where only ``file_trust`` could have written it
@@ -286,7 +287,7 @@ class CertificateOptionsLoader:
     @staticmethod
     def _from_provider(linux: LinuxOpenSslProviderOptions, require_private_key: bool, trust: KeyFileTrust) -> LoadedCertificate:
         assert linux.certificate_file is not None
-        certificates = _read_certificates(linux.certificate_file, trust)
+        certificates = _read_certificates(linux.certificate_file, "Linux.CertificateFile", trust)
         if not require_private_key:
             return LoadedCertificate(certificates, None)
         assert linux.key_uri is not None
@@ -311,8 +312,8 @@ class CertificateOptionsLoader:
                    trust: KeyFileTrust) -> LoadedCertificate:
         assert file.path is not None
         if file.format == CertificateFileFormat.PKCS12:
-            return _from_pkcs12(file.path, password, trust, require_private_key)
-        certificates = _read_certificates(file.path, trust)
+            return _from_pkcs12(file.path, password, trust, require_private_key, allow_unprotected=file.allow_unprotected_private_key)
+        certificates = _read_certificates(file.path, "File.Path", trust)
         if not require_private_key:
             return LoadedCertificate(certificates, None)
         assert file.key_path is not None
@@ -345,10 +346,13 @@ def _with_key(certificates: list[x509.Certificate], private_key_info: bytearray,
     return LoadedCertificate(ordered, source(private_key_info))
 
 
-def _from_pkcs12(path: str, password: bytearray | None, trust: KeyFileTrust, require_private_key: bool = True) -> LoadedCertificate:
+def _from_pkcs12(path: str, password: bytearray | None, trust: KeyFileTrust, require_private_key: bool = True, *,
+                 allow_unprotected: bool = False) -> LoadedCertificate:
     data = _files.read_file(path, trust)
     try:
-        contents = _pkcs12.decode(data, password)
+        # Read for its certificate alone, a file needs no password but must be protected all the same:
+        # without a MAC, whoever can write it can swap the certificate.
+        contents = _pkcs12.decode(data, password, require_protection=not allow_unprotected)
     except BaseException:
         # The whole file: a key in the clear, if it holds one.
         _pbe.wipe(data)
@@ -376,9 +380,14 @@ def _from_pkcs12(path: str, password: bytearray | None, trust: KeyFileTrust, req
         _pbe.wipe(data)
 
 
-def _read_certificates(path: str, trust: KeyFileTrust) -> list[x509.Certificate]:
+def _read_certificates(path: str, setting: str, trust: KeyFileTrust) -> list[x509.Certificate]:
+    """The certificates in the file ``setting`` names, which must hold no private key: read as a
+    certificate file, a key left in it would never be checked, protected or reported."""
     data = _files.read_file(path, trust)
     try:
+        if _files.holds_private_key(data):
+            raise InvalidCertificateFileError(f"{setting} holds a private key. Give the certificate alone there, and the key in its own file "
+                                              "or provider.")
         return _files.parse_certificates(data, path)
     finally:
         _pbe.wipe(data)

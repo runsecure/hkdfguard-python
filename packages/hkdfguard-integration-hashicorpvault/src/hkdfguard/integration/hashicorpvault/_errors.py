@@ -178,8 +178,8 @@ def read_errors(body: memoryview) -> list[str] | None:
 
 def is_not_found(body: memoryview, *, kv_version_2: bool = False) -> bool:
     """Whether a 404's body is Vault saying there is nothing at the path: a JSON object whose
-    ``errors`` is an empty array - or, with ``kv_version_2``, one listing no errors whose ``data``
-    object holds ``metadata`` (a secret whose latest version is deleted). Anything else isn't: an
+    ``errors`` is an empty array - or, with ``kv_version_2``, one with no ``errors`` whose
+    ``data`` object holds a ``metadata`` object (a secret whose latest version is deleted). Anything else isn't: an
     object listing an error (no such mount), one with no ``errors`` at all (a gateway's
     ``{"message":"no Route matched"}``), or not JSON (a proxy's page). Read as missing, a gateway's
     404 for a broken route would make every secret silently absent."""
@@ -197,10 +197,11 @@ def is_not_found(body: memoryview, *, kv_version_2: bool = False) -> bool:
                 reader.skip()
                 empty = is_errors and is_array and not bytes(body[start:reader.token_start]).strip()
                 empty_errors |= empty
-                listed |= not empty and reader.token() is not JsonToken.NULL
+                # errors that isn't an empty array is never Vault's "nothing here", null included.
+                listed |= not empty and (is_errors or reader.token() is not JsonToken.NULL)
             elif reader.value_text_equals("data"):
                 reader.read()
-                metadata |= _has_member(reader, "metadata")
+                metadata |= _has_object(reader, "metadata")
             else:
                 reader.read()
                 reader.skip()
@@ -212,15 +213,16 @@ def is_not_found(body: memoryview, *, kv_version_2: bool = False) -> bool:
     return not listed and (empty_errors or (kv_version_2 and metadata))
 
 
-def _has_member(reader: JsonReader, name: str) -> bool:
-    # Whether the value the reader is on is an object with a member name; leaves it at the value's end.
+def _has_object(reader: JsonReader, name: str) -> bool:
+    # Whether the value the reader is on is an object whose member name is an object; leaves it at the value's end.
     if reader.token() is not JsonToken.START_OBJECT:
         reader.skip()
         return False
     found = False
     while reader.read() and reader.token() is JsonToken.PROPERTY_NAME:
-        found |= reader.value_text_equals(name)
+        named = reader.value_text_equals(name)
         reader.read()
+        found |= named and reader.token() is JsonToken.START_OBJECT
         reader.skip()
     return found
 

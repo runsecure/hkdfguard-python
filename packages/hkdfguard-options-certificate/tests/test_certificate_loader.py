@@ -60,6 +60,7 @@ from hkdfguard.options.certificate import (
     StoreName,
     UnsupportedCertificateError,
     WrongPasswordError,
+    _files,
 )
 from hkdfguard.options.certificate._private_files import leftover_directories
 from hkdfguard.securefile import KeyFileTrust
@@ -345,8 +346,11 @@ def test_a_pfx_only_to_be_trusted_drops_its_key_and_pins_its_certificate(tmp_pat
 def test_an_unprotected_pfx_only_to_be_trusted_never_loads_its_key(tmp_path: Path) -> None:
     leaf = fixture_certificate("rsa.crt")
     now = leaf.not_valid_before_utc + timedelta(hours=1)
-    # No password and no AllowUnprotectedPrivateKey: valid only because the key is never kept.
-    with loader(None, now=now).load(pfx_options(copied(tmp_path, "openssl-nopass.pfx"), None, require_private_key=False)) as loaded:
+    path = copied(tmp_path, "openssl-nopass.pfx")
+    # Its key is in the clear: refused, though it would never be kept, unless that is allowed.
+    with pytest.raises(InvalidCertificateFileError, match="holds its key in the clear"):
+        loader(None, now=now).load(pfx_options(path, None, require_private_key=False))
+    with loader(None, now=now).load(pfx_options(path, None, allow_unprotected=True, require_private_key=False)) as loaded:
         assert loaded.certificate == leaf
         assert not loaded.has_private_key
 
@@ -453,6 +457,37 @@ def test_a_pem_or_der_certificate_alone_needs_no_key_or_password(tmp_path: Path)
             assert loaded.certificate == certificate
             assert not loaded.has_private_key
         assert passwords.buffers == []
+
+
+@pytest.mark.parametrize("label", ["PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "TSS2 PRIVATE KEY", "any PRIVATE KEY"])
+def test_a_certificate_file_holding_a_private_key_is_refused_and_wiped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str) -> None:
+    certificate = self_signed(ec_key())
+    block = f"-----BEGIN {label}-----\nBAUG\n-----END {label}-----\n".encode()
+    read: list[bytearray] = []
+    real = _files.read_file
+
+    def recording(path: str, trust: KeyFileTrust) -> bytearray:
+        read.append(real(path, trust))
+        return read[-1]
+
+    monkeypatch.setattr(_files, "read_file", recording)
+    key = write(tmp_path, "tls.key", plain_key(ec_key()))
+    for data in (pem(certificate) + block, block + pem(certificate)):
+        path = write(tmp_path, "both.crt", data)
+        for options in (pem_options(path, None, None, require_private_key=False), pem_options(path, key, None, allow_unprotected=True)):
+            with pytest.raises(InvalidCertificateFileError, match=r"^File\.Path holds a private key\. Give the certificate alone"):
+                loader(FakePasswords()).load(options)
+        linux = CertificateOptions(linux=LinuxOpenSslProviderOptions("pkcs11", "pkcs11:object=tls", str(path)), require_private_key=False)
+        with pytest.raises(InvalidCertificateFileError, match=r"^Linux\.CertificateFile holds a private key\."):
+            loader(platform="linux").load(linux)
+    assert len(read) == 6
+    assert not any(any(data) for data in read)
+
+
+@pytest.mark.parametrize("data", [b"", b"\x30\x03\x02\x01\x00", b"-----BEGIN PRIVATE KEY", b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----",
+                                  b"-----BEGIN PUBLIC KEY-----\nAQID\n-----END PUBLIC KEY-----", b"PRIVATE KEY-----"])
+def test_a_file_without_a_private_key_block_holds_none(data: bytes) -> None:
+    assert not _files.holds_private_key(bytearray(data))
 
 
 def test_a_file_certificate_not_valid_now_or_without_its_key_is_refused(tmp_path: Path) -> None:

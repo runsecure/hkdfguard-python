@@ -50,7 +50,8 @@ store, and a client certificate and key from PEM or a PKCS#12 key store - choosi
 `VaultTlsOptions.protect_password(protector, password)`, with
 `key_ring.create_protector(VaultTlsOptions.PASSWORD_PURPOSE)` as `password_protector`; it is
 decrypted into a bytearray only while the store is read, and zeroed. JKS stores are refused: convert
-one with `keytool -importkeystore -deststoretype PKCS12`. Python's `ssl` loads a client key only from
+one with `keytool -importkeystore -deststoretype PKCS12`. So is a store with no MAC, or with a private
+key in the clear, which its password doesn't protect. Python's `ssl` loads a client key only from
 a file, so the key is written PEM-encrypted under a one-time password held only in memory to a
 temporary file, loaded, and deleted at once; it never reaches the disk in the clear.
 

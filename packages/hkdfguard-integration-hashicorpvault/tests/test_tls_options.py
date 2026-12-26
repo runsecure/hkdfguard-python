@@ -23,11 +23,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
-from hkdfguard.abstractions import AeadAlgorithm, DataProtector
+from hkdfguard.abstractions import AeadAlgorithm, ArrayUtility, DataProtector
 from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
-from hkdfguard.integration.hashicorpvault import VaultClientOptions, VaultTlsOptions, _tls
+from hkdfguard.integration.hashicorpvault import VaultClientOptions, VaultTlsOptions, _pkcs12_protection, _tls
 from hkdfguard.integration.hashicorpvault._http import VaultConnector
 from hkdfguard.securefile import FileTooLargeError, KeyFileTrust
 from hkdfguard_test_support import current_user_trust, trusted_directory
@@ -355,6 +355,116 @@ def test_a_jks_store_is_refused_with_how_to_convert_it(pki: Pki, protector: Data
     tls = trusted(trust_store_file=store, trust_store_password=VaultTlsOptions.protect_password(protector, PASSWORD), password_protector=protector)
     with pytest.raises(ValueError, match=r"JKS or JCEKS.*-deststoretype PKCS12"):
         tls.create_ssl_context()
+
+
+def test_a_store_its_password_does_not_protect_is_refused(pki: Pki, protector: DataProtector) -> None:
+    password = VaultTlsOptions.protect_password(protector, PASSWORD)
+    protected = pki.key_store().read_bytes()
+    no_mac = pki.write("no-mac.p12", without_mac(protected))
+    plain_key = pki.write("plain-key.p12", pkcs12.serialize_key_and_certificates(b"x", pki.client.key, pki.client.certificate, None,
+                                                                                serialization.NoEncryption()))
+    for store, reason in ((no_mac, "it has no MAC, so"), (plain_key, r"it holds a private key in the clear \(a keyBag\)")):
+        for tls, what in (
+            (trusted(client_key_store_file=store, client_key_store_password=password, password_protector=protector), "client key store"),
+            (trusted(trust_store_file=store, trust_store_password=password, password_protector=protector), "trust store"),
+        ):
+            with pytest.raises(ValueError, match=f"^Could not read the {what} .*: it isn't protected by its password: {reason}"):
+                tls.create_ssl_context()
+
+
+# --- Pkcs12 protection ------------------------------------------------------------------------------
+
+DATA = "2a864886f70d010701"
+ENCRYPTED_DATA = "2a864886f70d010706"
+SIGNED_DATA = "2a864886f70d010702"
+KEY_BAG = "2a864886f70d010c0a0101"
+SHROUDED_KEY_BAG = "2a864886f70d010c0a0102"
+SAFE_CONTENTS_BAG = "2a864886f70d010c0a0106"
+
+
+def tlv(tag: int, *contents: bytes) -> bytes:
+    body = b"".join(contents)
+    length = bytes([len(body)]) if len(body) < 0x80 else b"\x82" + len(body).to_bytes(2)
+    return bytes([tag]) + length + body
+
+
+def indefinite(tag: int, *contents: bytes) -> bytes:
+    return bytes([tag, 0x80]) + b"".join(contents) + b"\0\0"
+
+
+def without_mac(pfx: bytes) -> bytes:
+    contents, _ = _pkcs12_protection._expect(memoryview(pfx), 0x30)
+    _, after_version = _pkcs12_protection._expect(contents, 0x02)
+    _, mac = _pkcs12_protection._expect(after_version, 0x30)
+    return tlv(0x30, bytes(contents[:len(contents) - len(mac)]))
+
+
+def bag(oid: str, value: bytes = b"\x30\x00") -> bytes:
+    return tlv(0x30, tlv(0x06, bytes.fromhex(oid)), tlv(0xA0, value))
+
+
+def nested(depth: int, inner: bytes) -> bytes:
+    for _ in range(depth):
+        inner = bag(SAFE_CONTENTS_BAG, tlv(0x30, inner))
+    return inner
+
+
+def content_info(oid: str, content: bytes) -> bytes:
+    return tlv(0x30, tlv(0x06, bytes.fromhex(oid)), tlv(0xA0, content))
+
+
+def store_of(*bags: bytes, safe_type: str = DATA, auth_type: str = DATA, version: int = 3, mac: bytes = b"\x30\x00") -> bytes:
+    safe = content_info(safe_type, tlv(0x04, tlv(0x30, *bags)))
+    return tlv(0x30, tlv(0x02, bytes([version])), content_info(auth_type, tlv(0x04, tlv(0x30, safe))), mac)
+
+
+@pytest.mark.parametrize(("pfx", "reason"), [
+    (store_of(bag(SHROUDED_KEY_BAG)), None),
+    (store_of(nested(8, bag(SHROUDED_KEY_BAG))), None),
+    (store_of(bag(KEY_BAG), safe_type=ENCRYPTED_DATA), None),  # the safe itself is encrypted
+    (store_of(bag(KEY_BAG)), "a keyBag"),
+    (store_of(bag(SHROUDED_KEY_BAG), bag(KEY_BAG)), "a keyBag"),
+    (store_of(nested(1, bag(KEY_BAG))), "a keyBag"),
+    (store_of(nested(8, bag(KEY_BAG))), "a keyBag"),
+    (store_of(nested(9, bag(KEY_BAG))), "nested too deeply"),
+    (store_of(bag(SHROUDED_KEY_BAG), mac=b""), "no MAC"),
+    (store_of(bag(SHROUDED_KEY_BAG), auth_type=SIGNED_DATA), "signed with a key"),
+    (store_of(version=1), "version 3"),
+    (store_of(bag(KEY_BAG))[:-10], "isn't a PKCS#12 file"),
+    (b"", "isn't a PKCS#12 file"),
+    (b"\x30\x80" * 100, "isn't a PKCS#12 file"),
+    (b"not a store", "isn't a PKCS#12 file"),
+])
+def test_unprotected_says_why_a_password_protects_nothing(pfx: bytes, reason: str | None) -> None:
+    found = _pkcs12_protection.unprotected(memoryview(pfx))
+    assert found is None if reason is None else found is not None and reason in found
+
+
+@pytest.mark.parametrize("oid", [KEY_BAG, SHROUDED_KEY_BAG])
+def test_unprotected_reads_ber_and_zeroes_what_it_copies(monkeypatch: pytest.MonkeyPatch, oid: str) -> None:
+    # As some exporters write: indefinite lengths, and OCTET STRINGs in pieces.
+    zeroed: list[bytearray] = []
+    real = ArrayUtility.zero_memory
+
+    def recording(buffer: Any) -> None:
+        assert any(buffer)
+        real(buffer)
+        zeroed.append(buffer)
+
+    monkeypatch.setattr(ArrayUtility, "zero_memory", recording)
+
+    def pieces(contents: bytes) -> bytes:
+        return indefinite(0x24, tlv(0x04, contents[:7]), indefinite(0x24, tlv(0x04, contents[7:])))
+
+    def info(contents: bytes) -> bytes:
+        return indefinite(0x30, tlv(0x06, bytes.fromhex(DATA)), indefinite(0xA0, pieces(contents)))
+
+    safe = indefinite(0x30, bag(oid))
+    pfx = indefinite(0x30, b"\x02\x01\x03", info(indefinite(0x30, info(safe))), b"\x30\x00")
+    found = _pkcs12_protection.unprotected(memoryview(pfx))
+    assert (found is not None and "a keyBag" in found) if oid == KEY_BAG else found is None
+    assert len(zeroed) == 2
+    assert not any(any(buffer) for buffer in zeroed)
 
 
 def test_a_trust_store_holding_a_key_is_refused(pki: Pki, protector: DataProtector) -> None:

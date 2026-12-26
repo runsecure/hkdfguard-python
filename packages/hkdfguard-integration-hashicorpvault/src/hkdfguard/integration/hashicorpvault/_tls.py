@@ -17,6 +17,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, DataProtector
+from hkdfguard.integration.hashicorpvault._pkcs12_protection import OID_DATA, OID_KEY_BAG, unprotected
 from hkdfguard.securefile import KeyFileTrust, TrustedFile
 
 if TYPE_CHECKING:
@@ -33,8 +34,6 @@ _MAX_CHAIN_LENGTH: Final = 10
 # A PEM file or PKCS#12 store this size holds far more than any certificate chain and key.
 _MAX_FILE_BYTES: Final = 1024 * 1024
 
-_OID_DATA: Final = bytes.fromhex("2a864886f70d010701")  # 1.2.840.113549.1.7.1
-_OID_KEY_BAG: Final = bytes.fromhex("2a864886f70d010c0a0101")  # 1.2.840.113549.1.12.10.1.1
 _OID_SHROUDED_KEY_BAG: Final = bytes.fromhex("2a864886f70d010c0a0102")  # 1.2.840.113549.1.12.10.1.2
 _OID_FRIENDLY_NAME: Final = bytes.fromhex("2a864886f70d010914")  # 1.2.840.113549.1.9.20
 
@@ -54,7 +53,8 @@ class VaultTlsOptions:
     (:attr:`trust_store_file`) in place of the PEM CA certificates, a client key store
     (:attr:`client_key_store_file`) in place of the PEM client certificate and key. JKS and JCEKS
     stores are refused - Python can't read them; convert one with ``keytool -importkeystore
-    -deststoretype PKCS12``. A store's password is held only protected, by a protector on the key ring
+    -deststoretype PKCS12``. So is a store its password doesn't protect: one with no MAC, or with a
+    private key in the clear (a plain keyBag). A store's password is held only protected, by a protector on the key ring
     (``key_ring.create_protector(PASSWORD_PURPOSE)``, set as :attr:`password_protector`): it is
     decrypted into a bytearray only while the store is read, and zeroed at once.
 
@@ -172,8 +172,9 @@ class VaultTlsOptions:
         :raises ValueError: a certificate, key or key store can't be read, or its file isn't trusted
             (:attr:`file_trust`; the cause is the ``PermissionError``); a client certificate has no
             key or a key no certificate; a key store has no password, or one
-            :attr:`password_protector` didn't protect; a key store is JKS, or is combined with the PEM
-            it replaces; or a client key store holds no key, or several and no alias names one
+            :attr:`password_protector` didn't protect; a key store is JKS, isn't protected by its
+            password (it has no MAC, or a private key in the clear), or is combined with the PEM it
+            replaces; or a client key store holds no key, or several and no alias names one
         """
         self._check_types()
         roots = None if self.insecure_skip_verify else self._server_certificates()
@@ -329,6 +330,10 @@ class VaultTlsOptions:
                                  "(keytool -importkeystore -deststoretype PKCS12).")
             password = self._decrypt_password(protected_password, what)
             try:
+                # Without a MAC, or with a key in a plain keyBag, the password protects nothing.
+                reason = unprotected(data)
+                if reason is not None:
+                    raise ValueError(f"Could not read the {what} {file}: it isn't protected by its password: {reason}")
                 try:
                     store = pkcs12.load_pkcs12(data, password)  # type: ignore[arg-type]  # buffers, so they can be zeroed; cryptography reads any
                 except ValueError as error:
@@ -391,18 +396,18 @@ def _key_bags(data: memoryview) -> list[_KeyBag] | None:
         pfx = _Der(data).sequence()
         pfx.integer()
         auth_safe = pfx.sequence()
-        if auth_safe.oid() != _OID_DATA:
+        if auth_safe.oid() != OID_DATA:
             return None
         safes = _Der(auth_safe.explicit(0).octet_string()).sequence()
         while not safes.done:
             info = safes.sequence()
-            if info.oid() != _OID_DATA:
+            if info.oid() != OID_DATA:
                 continue  # encrypted contents: certificates, as these stores put them
             contents = _Der(info.explicit(0).octet_string()).sequence()
             while not contents.done:
                 bag = contents.sequence()
                 bag_type = bag.oid()
-                if bag_type not in {_OID_KEY_BAG, _OID_SHROUDED_KEY_BAG}:
+                if bag_type not in {OID_KEY_BAG, _OID_SHROUDED_KEY_BAG}:
                     continue
                 value = bytearray(bag.explicit(0).raw())
                 name = None

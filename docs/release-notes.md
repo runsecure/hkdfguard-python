@@ -425,6 +425,29 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   be at most 1 MiB (it was 4 MiB); a larger one is still `InvalidCertificateFileError`.
   `hkdfguard-options-certificate` now depends on `hkdfguard-securefile`.
 
+- **A certificate file holding a private key is refused.** A PEM `File.Path` or a
+  `Linux.CertificateFile` with any `... PRIVATE KEY` block in it, encrypted or not, was read for its
+  certificates and the key ignored: a key left where certificates go, checked and protected by
+  nothing. It now raises `InvalidCertificateFileError`. **This refuses a combined certificate-and-key
+  PEM file** (`cat tls.crt tls.key`) as the certificate; split it.
+- **A PKCS#12 file read without a password must be protected too.** With `RequirePrivateKey` off and no
+  `File.PasswordSecretName`, `CertificateOptionsLoader` read a file with no integrity MAC, or with a
+  private key in the clear. It now raises `InvalidCertificateFileError`, as it already did with a
+  password, unless `File.AllowUnprotectedPrivateKey` is set. As in the .NET port.
+- **A Vault key store its password doesn't protect is refused.** `VaultTlsOptions` opened a PKCS#12
+  trust or client key store with no MAC (`openssl pkcs12 -nomac`), or with a private key in the clear
+  (`-keypbe NONE`), whatever password it was given. Each now raises `ValueError`; export the store
+  again with a password. `CertificateOptionsLoader` already refused both.
+- **Linux: the executable's `DT_RPATH` is checked** before the native library loads, as
+  `LD_LIBRARY_PATH` is. The dynamic linker searches it for the library's dependencies when the
+  executable has no `DT_RUNPATH`. **This affects python-build-standalone's Python, which uv installs
+  by default**: its `DT_RPATH` is `$ORIGIN/../lib`, so one installed under a user's home folder is
+  refused with `PermissionError`. Install it as root where only root can write
+  (`UV_PYTHON_INSTALL_DIR=/opt/python`), or use the distribution's Python. The `python` Docker
+  image's has a `DT_RUNPATH`, so it's unaffected.
+- **A Vault 404's `metadata` must be an object.** A KV version 2 404 read as a missing secret when
+  `data.metadata` was `null` or a string, or `errors` was `null`. Each now raises `VaultRequestError`.
+
 - **Cached values outlive their key's retirement.** Once the ring retired a superseded ephemeral
   key, a value cached under it raised `KeyNotFoundError` for the rest of the process. Now
   `ProtectedCache` re-encrypts its values under the new key when the ring rotates, before the old

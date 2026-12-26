@@ -12,7 +12,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Final
 
-from hkdfguard.native.interop._elf import ElfDependencies
+from hkdfguard.native.interop._elf import ElfDependencies, SearchPaths
 from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, LoadedLibrary, NativeLibraryNotFoundError, loaded_library
 from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType, probe
 
@@ -41,7 +41,12 @@ class LinuxNativeLibraryLoader:
        LD_PRELOAD or LD_AUDIT object must pass the same path checks, and none may be relative, empty
        (the working directory) or use $ORIGIN-style substitutions. Both the environment the process
        started with (/proc/self/environ, what the dynamic linker read) and the current one
-       (``os.environ``) are checked.
+       (``os.environ``) are checked. So is the executable's own DT_RPATH, which the linker searches
+       before LD_LIBRARY_PATH for a dlopen'ed library's dependencies when the executable has no
+       DT_RUNPATH: every folder on it must pass the same checks ($ORIGIN taken as the executable's
+       folder). python-build-standalone's Python, which uv installs, has one ($ORIGIN/../lib), so it
+       must be installed where only root can write; the distributions' and python.org's images'
+       Pythons don't.
     4. **What would be loaded.** Before dlopen, the process's own dynamic linker (PT_INTERP of
        /proc/self/exe, which must pass the path checks) is asked, in list mode (``ld.so --list``,
        the mechanism ldd uses), where it would find every object the library pulls in, under the
@@ -89,7 +94,8 @@ class LinuxNativeLibraryLoader:
     """The kernel's own limit on symbolic links followed in one lookup."""
 
     SELF_EXECUTABLE: Final = "/proc/self/exe"
-    """This process's executable, whose PT_INTERP names the dynamic linker it runs under."""
+    """This process's executable, whose PT_INTERP names the dynamic linker it runs under, and whose
+    DT_RPATH that linker searches."""
 
     LISTING_TIMEOUT_SECONDS: Final = 30
     """Bounds the dynamic linker's list run: it only maps files and reads headers."""
@@ -124,6 +130,8 @@ class LinuxNativeLibraryLoader:
             initial_environment = cls.require_initial_environment(read_initial_environment())
             environment = cls.read_environment(os.environ.get, initial_environment)
             cls.verify_environment(environment, lambda p, kind: cls.resolve_trusted(p, kind, get_status_or_none, read_link, allow_missing=True))
+            cls.verify_executable_search_path(cls.executable_path(), cls.read_executable_search_paths(),
+                                              lambda p, kind: cls.resolve_trusted(p, kind, get_status_or_none, read_link, allow_missing=True))
             cls.verify_before_loading(path, initial_environment, ElfDependencies.read_interpreter, trusted, list_dependencies)
 
             try:
@@ -376,6 +384,68 @@ class LinuxNativeLibraryLoader:
         except OSError as error:  # PermissionError (untrusted) is an OSError too
             raise PermissionError(f"{variable} ('{value}') names '{entry}', which the dynamic linker could load the HkdfGuard native library's "
                                   f"dependencies from: {error} Remove it from {variable}, or make it a location only root can modify.") from error
+
+    @classmethod
+    def executable_path(cls) -> str:
+        """The running executable, as the dynamic linker finds its $ORIGIN: /proc/self/exe's target.
+
+        :raises PermissionError: it can't be read
+        """
+        executable = read_link(cls.SELF_EXECUTABLE)
+        if executable is None:
+            raise PermissionError(f"Could not read which executable this process runs ({cls.SELF_EXECUTABLE}).")
+        return executable
+
+    @classmethod
+    def read_executable_search_paths(cls) -> SearchPaths:
+        """The running executable's DT_RPATH and DT_RUNPATH.
+
+        :raises PermissionError: the executable can't be read, or isn't a well-formed ELF file
+        """
+        try:
+            return ElfDependencies.read_search_paths(cls.SELF_EXECUTABLE)
+        except OSError as error:  # PermissionError (malformed) is an OSError too
+            raise PermissionError(f"Could not read this process's executable's library search path: {error}") from error
+
+    @staticmethod
+    def verify_executable_search_path(executable: str, search_paths: SearchPaths,
+                                      resolve_trusted: Callable[[str, UnixFileType], str | None]) -> None:
+        """Requires every folder on the executable's DT_RPATH to pass the path checks. When it has no
+        DT_RUNPATH, the dynamic linker searches its DT_RPATH for the dependencies of every object
+        without a DT_RUNPATH of its own - a library dlopen loads, and what that pulls in, included -
+        before LD_LIBRARY_PATH; list mode, which runs the library as its own program, never sees it.
+        $ORIGIN is the executable's folder; any other token, a relative folder or an empty entry (the
+        working directory) is refused.
+
+        :param executable: the executable's real path (/proc/self/exe's target)
+        :param search_paths: its DT_RPATH and DT_RUNPATH
+        :param resolve_trusted: :meth:`resolve_trusted` with missing paths allowed: raises if the
+            path is untrusted, returns ``None`` if nothing is there
+        :raises PermissionError: a folder on it isn't trusted
+        """
+        rpath, runpath = search_paths
+        # A DT_RUNPATH makes the linker ignore the object's DT_RPATH, for everything it loads.
+        if runpath is not None or not rpath:
+            return
+        origin = executable.rpartition("/")[0] or "/"
+        subject = f"The executable '{executable}' has a library search path (DT_RPATH '{rpath}')"
+        for raw in rpath.split(":"):
+            entry = raw.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
+            problem = None
+            if not entry:
+                problem = "an empty entry, which means the working directory"
+            elif "$" in entry:
+                problem = f"'{raw}', which uses a dynamic string token ($LIB or $PLATFORM) that can't be checked in advance"
+            elif not entry.startswith("/"):
+                problem = f"'{raw}', which is relative to the working directory"
+            if problem is not None:
+                raise PermissionError(f"{subject} with {problem}; the dynamic linker could load the HkdfGuard native library's dependencies from "
+                                      "there. Refusing to load it.")
+            try:
+                resolve_trusted(entry, UnixFileType.DIRECTORY)
+            except OSError as error:  # PermissionError (untrusted) is an OSError too
+                raise PermissionError(f"{subject} naming '{entry}', which the dynamic linker could load the HkdfGuard native library's "
+                                      f"dependencies from: {error} Make it a location only root can modify.") from error
 
     @staticmethod
     def _untrusted(variable: str, value: str, what: str) -> PermissionError:

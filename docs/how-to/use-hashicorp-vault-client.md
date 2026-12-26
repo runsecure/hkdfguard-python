@@ -57,7 +57,8 @@ of its own and closes it once Vault has answered.
 
 To trust a private CA or present a client certificate, set `tls` to a `VaultTlsOptions`. It takes
 PEM, as vault-client-go does, or a password-protected PKCS#12 trust store (`trust_store_file`) and
-client key store (`client_key_store_file`). JKS isn't read.
+client key store (`client_key_store_file`). JKS isn't read. A store its password doesn't protect is
+refused: one with no MAC (`openssl pkcs12 -nomac`), or with its key in the clear (`-keypbe NONE`).
 
 Every TLS file must come from where only administrators could put it. The CA certificate file
 (`VAULT_CACERT`), each file in the CA directory (`VAULT_CAPATH`), the client certificate and key

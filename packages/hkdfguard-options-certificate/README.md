@@ -39,7 +39,9 @@ Kubernetes secret or CSI secrets-store volume, a Docker secret) or a short-lived
 writes; elsewhere, for development. `TrustedFile` checks who can write the key, not who can read it:
 give the volume `defaultMode: 0400` and the pod a `runAsUser`, or the file mode `0400`. With `PasswordSecretName` set, a PKCS#12 file
 must be protected by that password: one without an integrity MAC (`openssl pkcs12 -nomac`), or holding
-its key outside encrypted contents (`-keypbe NONE`), is refused rather than loaded unchecked.
+its key outside encrypted contents (`-keypbe NONE`), is refused rather than loaded unchecked. So is
+one read for its certificate alone with no password, unless `AllowUnprotectedPrivateKey` is set. A PEM
+`Path` or a Linux `CertificateFile` with a private key in it is refused too: the key goes in its own file.
 
 A store certificate is found by its subject distinguished name, compared whole and decoded, ignoring
 case - `"CN=api"` never matches `"CN=api.example.com"`. Of the certificates with that subject, the one
