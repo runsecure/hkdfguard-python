@@ -954,12 +954,14 @@ source = { editable = "packages/hkdfguard-pipeline" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
     { name = "hkdfguard-cache" },
+    { name = "hkdfguard-securefile" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
     { name = "hkdfguard-cache", editable = "packages/hkdfguard-cache" },
+    { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
 ]
 
 [[package]]

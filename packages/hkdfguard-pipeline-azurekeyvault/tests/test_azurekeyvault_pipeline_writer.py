@@ -322,6 +322,15 @@ class TestAzureKeyVaultSecretPipelineWriter(SecretPipelineWriterContract):
         assert "s3cret-leak" not in str(raised.value)
         assert kept in str(raised.value)
 
+    @pytest.mark.parametrize("body", [
+        "<html><body><h1>404 Not Found</h1></body></html>", "", '{"message":"SecretNotFound"}',
+        '{"error":{"code":"ResourceNotFound","message":"No such host."}}'])
+    def test_a_404_that_isnt_key_vaults_is_a_failure(self, body: str) -> None:
+        self.vault.raw_status, self.vault.raw_body = 404, body
+        with self.create(self.protector, ["Item"]) as writer, pytest.raises(HttpResponseError) as raised:
+            writer.pull_secrets()
+        assert raised.value.status_code == 404
+
     def test_the_applications_per_retry_policies_see_only_the_redacted_body(self) -> None:
         seen: list[str] = []
 

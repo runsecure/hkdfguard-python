@@ -23,7 +23,7 @@ Get Secret reads the secret's current version; the application needs only the **
 User** role (`get`), never `list`. Names are 1-127 ASCII letters, digits and hyphens, compared
 ignoring case as Key Vault compares them; any other name, such as the configuration path
 `ConnectionStrings:Admin`, returns 0 without a call, so the cache can go last in a
-`ProtectedCacheCollection` behind other sources. A secret that doesn't exist (404), or is empty,
+`ProtectedCacheCollection` behind other sources. A secret that doesn't exist (Key Vault's own 404, `SecretNotFound`), or is empty,
 returns 0 and is looked up again next time; any other failure raises the Azure SDK's exception
 (`HttpResponseError`, with its `status_code`, `ClientAuthenticationError`, ...).
 

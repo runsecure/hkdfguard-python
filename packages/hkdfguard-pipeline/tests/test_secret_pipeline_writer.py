@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -284,6 +285,38 @@ class TestSecretPipelineWriter(SecretPipelineWriterContract):
             with pytest.raises(PermissionError, match="belongs to another user"):
                 writer.write_protected_secret_files(tmp_path)
         assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+    def test_new_folders_are_writable_by_their_owner_only_whatever_the_umask(self, tmp_path: Path) -> None:
+        self.store.set("item", "value")
+        previous = os.umask(0o002)
+        try:
+            with FakeWriter(self.protector, ["item"], self.store) as writer:
+                writer.pull_secrets()
+                writer.write_protected_secret_files(tmp_path / "a" / "b" / "c")
+        finally:
+            os.umask(previous)
+        for folder in ("a", "a/b", "a/b/c"):
+            assert stat.S_IMODE((tmp_path / folder).stat().st_mode) == 0o755
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+    @pytest.mark.parametrize("mode", [0o770, 0o777, 0o1777])
+    def test_a_folder_others_could_change_is_refused_and_nothing_is_written(self, tmp_path: Path, mode: int) -> None:
+        shared = tmp_path / "shared"
+        (shared / "below").mkdir(parents=True)
+        shared.chmod(mode)
+        self.store.set("item", "value")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            for folder in (shared, shared / "below"):
+                with pytest.raises(PermissionError, match="writable by"):
+                    writer.write_protected_secret_files(folder)
+                with pytest.raises(PermissionError, match="writable by"):
+                    writer.write_json_secrets(folder / "secrets.json")
+            assert [path.name for path in shared.rglob("*")] == ["below"]
+            shared.chmod(0o755)
+            writer.write_protected_secret_files(shared / "below")
+        assert (shared / "below" / "item").exists()
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
     def test_a_new_folder_is_created_with_an_explicit_mode(self, tmp_path: Path) -> None:

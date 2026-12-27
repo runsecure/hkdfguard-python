@@ -554,6 +554,22 @@ def test_a_refusal_carrying_a_value_never_puts_it_in_the_error(vault: SecretsHtt
     assert not any("s3cret-leak" in record.getMessage() for record in caplog.records)
 
 
+@pytest.mark.parametrize("body", [
+    "<html><body><h1>404 Not Found</h1></body></html>", "", '{"message":"SecretNotFound"}',
+    '{"error":{"code":"ResourceNotFound","message":"No such host."}}'])
+def test_a_404_that_isnt_key_vaults_propagates(vault: SecretsHttpStub, ring: DefaultKeyRing, body: str) -> None:
+    cache = create(vault, ring)
+    vault.set("item", "value")
+    vault.raw_status, vault.raw_body = 404, body
+
+    with pytest.raises(HttpResponseError) as raised:
+        cache.decrypt("item", bytearray(16))
+    assert raised.value.status_code == 404
+
+    vault.raw_body = None
+    assert decrypt_string(cache, "item") == "value"
+
+
 def test_key_vaults_own_error_is_left_for_the_client(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
     cache = create(vault, ring)
     vault.fail_with = 403

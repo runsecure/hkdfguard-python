@@ -75,7 +75,8 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
     one call (see RemoteSecretCache). Keys are matched exactly, though secret names aren't. The
     secret's content type isn't consulted: any value that isn't one JSON object is cached whole only.
 
-    A secret that doesn't exist (HTTP 404) or whose value is empty is reported missing. Any other
+    A secret that doesn't exist (Key Vault's own 404, whose error code is ``SecretNotFound``; any
+    other 404, a proxy's or a gateway's, is a failure) or whose value is empty is reported missing. Any other
     failure (access denied, a disabled secret, the vault unreachable, a credential that can't get a
     token) propagates as the Azure SDK's exception - an ``HttpResponseError`` (``status_code`` says
     which), ``ClientAuthenticationError`` or ``ServiceRequestError``.
@@ -160,7 +161,7 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
         try:
             secret = self._client.get_secret(name, **options)
         except HttpResponseError as error:
-            if error.status_code == 404:
+            if _is_secret_not_found(error):
                 return
             raise
 
@@ -182,6 +183,12 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
 
     def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None) -> None:
         self.close()
+
+
+def _is_secret_not_found(error: HttpResponseError) -> bool:
+    # Key Vault saying itself that the secret doesn't exist. Any other 404 - a proxy's page, a gateway's
+    # error, a wrong host - says nothing about the secret.
+    return error.status_code == 404 and getattr(error.error, "code", None) == "SecretNotFound"
 
 
 def _secret_name_of(secret_id: object) -> str | None:

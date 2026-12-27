@@ -84,7 +84,8 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
     on secrets (the Key Vault Secrets User role), never ``list``. Key Vault compares names ignoring
     case; so do file names, so two names differing only in case are refused.
 
-    A secret that doesn't exist (HTTP 404) or whose value is empty is reported missing. Any other
+    A secret that doesn't exist (Key Vault's own 404, whose error code is ``SecretNotFound``; any
+    other 404, a proxy's or a gateway's, is a failure) or whose value is empty is reported missing. Any other
     failure (access denied, a disabled secret, the vault unreachable, a credential that can't get a
     token) propagates as the Azure SDK's exception - an ``HttpResponseError`` (``status_code`` says
     which), ``ClientAuthenticationError`` or ``ServiceRequestError`` - and a response body that can't
@@ -162,7 +163,8 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         self._client.close()
 
     def _read_secret(self, name: str, requests: Sequence[SecretRequest], values: MutableMapping[str, str]) -> None:
-        """:raises azure.core.exceptions.HttpResponseError: any Key Vault failure but 404
+        """:raises azure.core.exceptions.HttpResponseError: any Key Vault failure but its own 404
+            for a secret that doesn't exist
         :raises InvalidSecretDataError: the response isn't Key Vault's JSON, or a JSON object value
             holds a key twice, or a value isn't UTF-8 text
         """
@@ -179,7 +181,7 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         try:
             secret = self._client.get_secret(name, **options)
         except HttpResponseError as error:
-            if error.status_code == 404:
+            if _is_secret_not_found(error):
                 # Missing: nothing handed over.
                 return
             raise
@@ -192,6 +194,12 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         if answered is None or answered.lower() != name.lower():
             raise CryptographicError(f"Key Vault answered a request for secret {name!r} with {str(answered or getattr(secret, 'id', None))[:256]!r}.")
         values.update(read)
+
+
+def _is_secret_not_found(error: HttpResponseError) -> bool:
+    # Key Vault saying itself that the secret doesn't exist. Any other 404 - a proxy's page, a gateway's
+    # error, a wrong host - says nothing about the secret.
+    return error.status_code == 404 and getattr(error.error, "code", None) == "SecretNotFound"
 
 
 def _secret_name_of(secret_id: object) -> str | None:
