@@ -313,7 +313,8 @@ def create(vault: FakeVault, make_ring: Callable[..., DefaultKeyRing]) -> Iterat
     caches: list[HashiCorpVaultSecretCache] = []
 
     def make(*, on: FakeVault | None = None, address: str | None = None, tokens: VaultTokenProvider | None = None,
-             logger: logging.Logger | None = None, ring: DefaultKeyRing | None = None, **options: Any) -> HashiCorpVaultSecretCache:
+             logger: logging.Logger | None = None, ring: DefaultKeyRing | None = None,
+             miss_lifetime: timedelta = HashiCorpVaultSecretCache.DEFAULT_MISS_LIFETIME, **options: Any) -> HashiCorpVaultSecretCache:
         target = on or vault
         options.setdefault("retry_delay", timedelta(0))
         ring = ring or make_ring()
@@ -321,7 +322,8 @@ def create(vault: FakeVault, make_ring: Callable[..., DefaultKeyRing]) -> Iterat
         if isinstance(tokens, FakeTokenProvider) and tokens.protector is None and not tokens.unprotected:
             tokens.protector = protector
         provider = tokens if tokens is not None else StaticVaultToken.protect(protector, FakeVault.TOKEN)
-        cache = HashiCorpVaultSecretCache(address or target.address, provider, protector, ring, options=Options(**options), logger=logger)
+        cache = HashiCorpVaultSecretCache(address or target.address, provider, protector, ring, options=Options(**options), logger=logger,
+                                         miss_lifetime=miss_lifetime)
         caches.append(cache)
         return cache
 
@@ -461,7 +463,7 @@ def test_decrypt_async_reads_without_blocking(vault: FakeVault, create: Create) 
         assert await cache.find_max_decrypted_length_async("missing") is None
 
     asyncio.run(main())
-    assert vault.reads == ["myapp/db", "missing", "missing"]
+    assert vault.reads == ["myapp/db", "missing"]
 
 
 def test_cancelling_an_async_lookup_while_the_provider_is_awaited_cancels_the_providers_coroutine(vault: FakeVault, create: Create) -> None:
@@ -872,8 +874,17 @@ def test_paths_differing_only_in_case_are_different_secrets_and_different_entrie
     assert vault.reads == ["myapp/Db", "myapp/db", "MYAPP/DB"]
 
 
-def test_a_missing_secret_returns_zero_and_is_looked_up_again_until_it_exists(vault: FakeVault, create: Create) -> None:
+def test_a_missing_secret_returns_zero_and_is_remembered_for_a_while(vault: FakeVault, create: Create) -> None:
     cache = create()
+
+    assert cache.decrypt("later", bytearray(16)) == 0
+    vault.set("later", "now here")
+    assert cache.decrypt("later", bytearray(16)) == 0
+    assert len(vault.reads) == 1
+
+
+def test_a_missing_secret_is_looked_up_again_until_it_exists_when_misses_arent_remembered(vault: FakeVault, create: Create) -> None:
+    cache = create(miss_lifetime=timedelta(0))
 
     assert cache.decrypt("later", bytearray(16)) == 0
     assert cache.find_max_decrypted_length("later") is None
@@ -958,7 +969,7 @@ def test_a_cache_that_doesnt_verify_vaults_certificate_says_so(vault: FakeVault,
         create(address=f"https://127.0.0.1:{vault.port}/", logger=logger)
     warnings = [record for record in caplog.records if "isn't verified" in record.getMessage()]
     assert len(warnings) == 2
-    assert all(record.name == logger.name and getattr(record, "event_id", None) == 3 for record in warnings)
+    assert all(record.name == logger.name and getattr(record, "event.id", None) == 3 for record in warnings)
 
 
 @pytest.mark.parametrize(("status", "body", "expected"), [

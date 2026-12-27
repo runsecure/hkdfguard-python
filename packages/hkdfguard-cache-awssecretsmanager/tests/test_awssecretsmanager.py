@@ -12,6 +12,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any
 
 import botocore.session
@@ -442,7 +443,16 @@ def test_names_differing_only_in_case_are_different_secrets_and_different_entrie
     assert aws.gets == ["prod/Db", "prod/db", "PROD/DB"]
 
 
-def test_a_missing_secret_returns_zero_and_is_looked_up_again_until_it_exists(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache) -> None:
+def test_a_missing_secret_returns_zero_and_is_remembered_for_a_while(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache) -> None:
+    assert cache.decrypt("later", bytearray(16)) == 0
+    aws.set_string("later", "now here")
+    assert cache.decrypt("later", bytearray(16)) == 0
+    assert len(aws.gets) == 1
+
+
+def test_a_missing_secret_is_looked_up_again_until_it_exists_when_misses_arent_remembered(aws: FakeSecretsManager, client: Any, ring: DefaultKeyRing) -> None:
+    cache = AwsSecretsManagerSecretCache(client, ring, miss_lifetime=timedelta(0))
+
     assert cache.decrypt("later", bytearray(16)) == 0
     assert cache.find_max_decrypted_length("later") is None
 

@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -461,8 +462,17 @@ def test_names_differing_in_case_are_one_entry_and_one_fetch(vault: SecretsHttpS
     assert vault.gets == ["db-password"]
 
 
-def test_a_missing_secret_returns_zero_and_is_looked_up_again_until_it_exists(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
+def test_a_missing_secret_returns_zero_and_is_remembered_for_a_while(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
     cache = create(vault, ring)
+
+    assert cache.decrypt("later", bytearray(16)) == 0
+    vault.set("later", "now here")
+    assert cache.decrypt("later", bytearray(16)) == 0
+    assert len(vault.gets) == 1
+
+
+def test_a_missing_secret_is_looked_up_again_until_it_exists_when_misses_arent_remembered(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
+    cache = AzureKeyVaultSecretCache(VAULT, Credential(), ring, client_options=vault.client_options(), miss_lifetime=timedelta(0))
 
     assert cache.decrypt("later", bytearray(16)) == 0
     assert cache.find_max_decrypted_length("later") is None

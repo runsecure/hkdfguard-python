@@ -191,13 +191,13 @@ def test_event_ids_match_every_port() -> None:
         "EPHEMERAL_KEY_RETIRED": 8,
         "EPHEMERAL_KEY_RETIREMENT_FAILED": 9,
         "ENCRYPTION_BUDGET_WARNING": 10,
-        "BACKGROUND_TASK_TERMINATED": 13,
         "EPHEMERAL_KEY_ROTATION_STARTED": 14,
         "NATIVE_KEY_ACCESS_SUSPENDED": 15,
         "NATIVE_KEY_ACCESS_RESUMED": 16,
         "NATIVE_ENCRYPTION_LIMIT_REACHED": 17,
         "NATIVE_KEY_ROTATION_REQUIRED": 18,
         "NATIVE_PAYLOAD_EXPIRED": 19,
+        "BACKGROUND_TASK_TERMINATED": 22,
     }
 
 
@@ -209,7 +209,8 @@ def test_background_task_terminated_writes_a_critical_entry_carrying_the_excepti
 
     record = _single(handler)
     assert record.levelno == logging.CRITICAL
-    assert _event_id(record) == 13
+    assert _event_id(record) == 22
+    assert getattr(record, "event.name") == "BackgroundTaskTerminated"
     assert record.getMessage() == ("The ephemeral key rotation stopped unexpectedly and will not run again until the process restarts. "
                                    "The current ephemeral key stays in use.")
     assert record.exc_info is not None and record.exc_info[1] is failure
@@ -228,6 +229,8 @@ def test_a_record_carries_its_event_id_as_a_plain_int() -> None:
     event_id = getattr(_single(handler), HkdfGuardLog.EVENT_ID_KEY)
     assert type(event_id) is int
     assert event_id == HkdfGuardEventId.NATIVE_KEY_ACCESS_RESUMED
+    assert getattr(_single(handler), "event.id") == 16
+    assert getattr(_single(handler), "event.name") == "NativeKeyAccessResumed"
 
 
 def test_sensitive_operation_logged_writes_a_debug_entry() -> None:

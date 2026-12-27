@@ -338,7 +338,7 @@ def test_a_client_that_doesnt_verify_vaults_certificate_says_so(protector: DataP
     warnings = [record for record in caplog.records if "isn't verified" in record.getMessage()]
     assert len(warnings) == 3
     assert all("https://vault.example.com:8200" in record.getMessage() for record in warnings)
-    assert all(getattr(record, "event_id", None) == 3 for record in warnings)
+    assert all(getattr(record, "event.id", None) == 3 for record in warnings)
 
 
 def test_a_redirect_without_a_location_fails(vault: FakeVault, make_client: MakeClient) -> None:

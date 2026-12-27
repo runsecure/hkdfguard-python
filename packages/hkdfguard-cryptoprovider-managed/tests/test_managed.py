@@ -361,6 +361,17 @@ def test_in_memory_provider_encrypt_past_the_keys_limit_fails_while_decrypt_stil
         assert result[:5] == b"value"
 
 
+@pytest.mark.parametrize(("algorithm", "name"), [(AeadAlgorithm.AES_256_GCM, "Aes256Gcm"), (AeadAlgorithm.CHACHA20_POLY1305, "ChaCha20Poly1305")])
+def test_spans_name_the_algorithm(spans: InMemorySpanExporter, algorithm: AeadAlgorithm, name: str) -> None:
+    session = create_session(algorithm, bytearray(range(1, 33)))
+    sealed = bytearray(64)
+    written = session.encrypt(bytearray(b"secret"), sealed)
+    session.decrypt(sealed[:written], bytearray(64))
+    for span_name in (SpanNames.CryptoProviderManaged.ENCRYPT, SpanNames.CryptoProviderManaged.DECRYPT):
+        (span,) = finished(spans, span_name)
+        assert span.attributes is not None and span.attributes[AttributeNames.ALGORITHM] == name
+
+
 def test_crossing_the_warning_threshold_raises_one_event_and_one_log_entry(spans: InMemorySpanExporter) -> None:
     logger, handler = recording_logger()
     with InMemoryCryptoProvider(AeadAlgorithm.CHACHA20_POLY1305, bytearray(os.urandom(32)), EncryptionBudget(2, 7919), logger) as provider:

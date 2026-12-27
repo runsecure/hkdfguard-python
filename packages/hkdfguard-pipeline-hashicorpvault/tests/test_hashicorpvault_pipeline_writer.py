@@ -247,7 +247,7 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
                                                options=HashiCorpVaultPipelineOptions(tls=VaultTlsOptions(insecure_skip_verify=True))).close()
         warnings = [record for record in caplog.records if "isn't verified" in record.getMessage()]
         assert len(warnings) == 1
-        assert getattr(warnings[0], "event_id", None) == 3
+        assert getattr(warnings[0], "event.id", None) == 3
 
     def test_every_read_sends_the_token_and_no_namespace(self) -> None:
         self.vault.set_data("myapp/db", {"username": "app"})

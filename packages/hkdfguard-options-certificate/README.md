@@ -24,6 +24,7 @@ and underscores; enums by name, ignoring case, or by .NET's number; an unknown k
 
 ```json
 "Certificate": { "Windows": { "StoreLocation": "LocalMachine", "StoreName": "My", "Subject": "CN=api.example.com" } }
+"Certificate": { "Thumbprint": "3A1F...C9", "Windows": { "StoreLocation": "LocalMachine", "StoreName": "My" } }
 "Certificate": { "MacOS": { "StoreLocation": "LocalMachine", "Subject": "CN=api.example.com" } }
 "Certificate": { "Linux": { "Provider": "pkcs11", "KeyUri": "pkcs11:token=tls;object=api;type=private", "CertificateFile": "/etc/myapp/tls.crt" } }
 "Certificate": { "File": { "Path": "/etc/myapp/tls.pfx", "PasswordSecretName": "tls-pfx-password" } }
@@ -46,8 +47,16 @@ one read for its certificate alone with no password, unless `AllowUnprotectedPri
 A store certificate is found by its subject distinguished name, compared whole and decoded, ignoring
 case - `"CN=api"` never matches `"CN=api.example.com"`. Of the certificates with that subject, the one
 valid now (and with its private key, when one is required) that expires last is chosen, so a renewal
-under the same subject is picked up with no configuration change. Matching by subject trusts whoever
-can write the store: use one only administrators can, such as LocalMachine's My.
+under the same subject is picked up with no configuration change. Matching by subject alone trusts whoever
+can write the store: use one only administrators can, such as LocalMachine's My, or pin the
+certificate by its thumbprint.
+
+`Thumbprint` pins one certificate, whichever source it comes from: its SHA-1 (40 hex digits, as Windows
+and macOS show it) or SHA-256 (64 hex digits) hash, ignoring case, spaces, colons, hyphens and the
+invisible marks Windows' certificate dialog copies along. From a store, only that certificate is chosen,
+and `Subject` becomes optional (with both, both must match); from a file, a certificate with any other
+thumbprint is refused with `ThumbprintMismatchError`. A renewed certificate has a new thumbprint, so
+change this with it.
 
 ```python
 import ssl

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
+from datetime import timedelta
 from types import TracebackType
 from typing import ClassVar, Self
 
@@ -93,7 +95,8 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
     so a token protected for the cache can't be decrypted as anything else, nor anything else as it."""
 
     def __init__(self, address: str, token_provider: VaultTokenProvider, token_protector: DataProtector, key_ring: KeyRing, *,
-                 options: HashiCorpVaultSecretCacheOptions | None = None, logger: logging.Logger | None = None) -> None:
+                 options: HashiCorpVaultSecretCacheOptions | None = None, logger: logging.Logger | None = None,
+                 miss_lifetime: timedelta = RemoteSecretCache.DEFAULT_MISS_LIFETIME, clock: Callable[[], float] | None = None) -> None:
         """:param address: Vault's address, e.g. ``https://vault.example.com:8200`` - the same value
             as VAULT_ADDR. Must be https, except on a loopback address (a local Vault Agent or dev
             server). A path, if any, is kept as a prefix (Vault behind a reverse proxy).
@@ -107,6 +110,8 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
         :param options: the KV engine read and how to reach it; ``None`` for KV version 2 at
             ``secret``, reading the key ``value``
         :param logger: see :class:`RemoteSecretCache`
+        :param miss_lifetime: how long a missing secret is remembered, 5 seconds by default; see
+            :class:`~hkdfguard.cache.RemoteSecretCache`, as for ``clock``
         :raises TypeError: ``address``, ``token_provider``, ``token_protector`` or ``key_ring`` is
             ``None``, or an option is of the wrong type
         :raises ValueError: ``address`` isn't https (or http on loopback), or holds credentials, a
@@ -120,7 +125,7 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
             raise TypeError("token_provider must not be None.")
         if token_protector is None:
             raise TypeError("token_protector must not be None.")
-        super().__init__(key_ring, SecretNameMatching.EXACT, logger)
+        super().__init__(key_ring, SecretNameMatching.EXACT, logger, miss_lifetime=miss_lifetime, clock=clock)
         if options is None:
             options = HashiCorpVaultSecretCacheOptions()
         https, host, port, v1_path = api_base(address)

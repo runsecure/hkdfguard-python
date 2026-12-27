@@ -28,6 +28,10 @@ NONCE_SIZE: Final = 12
 KEY_LENGTH: Final = 32
 
 
+_ALGORITHM_NAMES: Final = {AeadAlgorithm.AES_256_GCM: "Aes256Gcm", AeadAlgorithm.CHACHA20_POLY1305: "ChaCha20Poly1305"}
+"""The ``hkdfguard.algorithm`` attribute's values: .NET's AeadAlgorithm names, as every port writes them."""
+
+
 class EncryptionBudget:
     """Counts how many times one DEK has encrypted, under either AEAD. With random 96-bit nonces, NIST
     SP 800-38D caps an AES-GCM key at 2^32 encryptions; past that the chance of a repeated nonce -
@@ -178,6 +182,7 @@ class AeadCryptoSession:
         try:
             source = memoryview(plaintext).cast("B")
             with telemetry.start_span(SpanNames.CryptoProviderManaged.ENCRYPT) as span:
+                span.set_attribute(AttributeNames.ALGORITHM, _ALGORITHM_NAMES[self.algorithm])
                 if telemetry.sensitive_logging_enabled:
                     telemetry.log_sensitive_operation(span, SpanNames.CryptoProviderManaged.ENCRYPT,
                                                       {AttributeNames.PLAINTEXT_LENGTH: len(source), AttributeNames.AAD_LENGTH: len(memoryview(aad))})
@@ -219,6 +224,7 @@ class AeadCryptoSession:
         telemetry = HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED
         source = memoryview(ciphertext).cast("B")
         with telemetry.start_span(SpanNames.CryptoProviderManaged.DECRYPT) as span:
+            span.set_attribute(AttributeNames.ALGORITHM, _ALGORITHM_NAMES[self.algorithm])
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.CryptoProviderManaged.DECRYPT,
                                                   {AttributeNames.CIPHERTEXT_LENGTH: len(source), AttributeNames.AAD_LENGTH: len(memoryview(aad))})

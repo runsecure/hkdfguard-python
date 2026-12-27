@@ -28,6 +28,8 @@ from hkdfguard.integration.hashicorpvault._errors import VaultJsonError, VaultRe
 from hkdfguard.integration.hashicorpvault._generated import VaultApis
 from hkdfguard.integration.hashicorpvault._http import (
     DEFAULT_LOGGER,
+    EVENT_ID_KEY,
+    EVENT_NAME_KEY,
     NAMESPACE_HEADER,
     REQUEST_HEADER,
     Abandon,
@@ -713,7 +715,8 @@ class VaultClient(VaultApis):
                 return sent
 
             redirects -= 1
-            self._logger.info("Vault redirected %s %s to %s; following it.", method, without_query(path), without_query(location.url), extra={"event_id": 2})
+            self._logger.info("Vault redirected %s %s to %s; following it.", method, without_query(path), without_query(location.url),
+                              extra={EVENT_ID_KEY: 2, EVENT_NAME_KEY: "FollowingRedirect"})
             sent.response.close()
             sent.connection.close()
             target = location
@@ -804,7 +807,7 @@ class VaultClient(VaultApis):
 
             self._logger.warning("Vault request %s %s failed (%s); retry %d of %d in %s.", method, without_query(path),
                                  repr(failure) if failure is not None else f"{status}{reason_phrase(status)}", attempt + 1, retry.retry_max, delay,
-                                 extra={"event_id": 1})
+                                 extra={EVENT_ID_KEY: 1, EVENT_NAME_KEY: "Retrying"})
             if abandon.wait(delay.total_seconds()):
                 raise _abandoned()
             attempt += 1

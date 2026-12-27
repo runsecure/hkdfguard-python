@@ -70,15 +70,17 @@ _FORMAT_NUMBERS: dict[int, CertificateFileFormat] = {0: CertificateFileFormat.PK
 
 @dataclass
 class CertificateStoreOptions:
-    """A certificate in an operating system certificate store, found by its subject, so a renewed
-    certificate an administrator adds under the same subject is picked up with no change to
-    configuration. Of the certificates with that subject, the one opened is the one valid now - and
+    """A certificate in an operating system certificate store, found by its subject, its thumbprint
+    (:attr:`CertificateOptions.thumbprint`), or both. By subject alone, a renewed certificate an
+    administrator adds under the same subject is picked up with no change to configuration. Of the
+    certificates that match, the one opened is the one valid now - and
     with its private key, when one is required - that expires last; an expired or not-yet-valid one
     is never chosen. Its private key stays in the store: CNG (or the TPM) on Windows, the keychain on
     macOS, where CurrentUser is the login keychain and LocalMachine the System keychain.
 
-    Matching by subject trusts whoever can add a certificate to the store to choose it: keep it to a
-    store only administrators can write, such as LocalMachine's My.
+    Matching by subject alone trusts whoever can add a certificate to the store to choose it: keep it
+    to a store only administrators can write, such as LocalMachine's My, or pin the certificate by
+    :attr:`CertificateOptions.thumbprint`, which no other certificate can match.
     """
 
     store_location: StoreLocation | str = StoreLocation.LOCAL_MACHINE
@@ -92,7 +94,8 @@ class CertificateStoreOptions:
     subject: str | None = None
     """The certificate's subject distinguished name, as the certificate states it:
     ``"CN=api.example.com, O=Contoso"``. Compared to each certificate's whole subject, decoded,
-    ignoring case - never as a substring, so ``"CN=api"`` doesn't match ``"CN=api.example.com"``."""
+    ignoring case - never as a substring, so ``"CN=api"`` doesn't match ``"CN=api.example.com"``.
+    Required unless :attr:`CertificateOptions.thumbprint` is set."""
 
 
 @dataclass
@@ -169,6 +172,7 @@ class CertificateOptions:
     The configuration keys are the .NET port's, so the same ``appsettings.json`` section binds::
 
         "Certificate": { "Windows": { "StoreLocation": "LocalMachine", "StoreName": "My", "Subject": "CN=api.example.com" } }
+        "Certificate": { "Thumbprint": "3A1F...C9", "Windows": { "StoreLocation": "LocalMachine", "StoreName": "My" } }
         "Certificate": { "MacOS": { "StoreLocation": "LocalMachine", "Subject": "CN=api.example.com" } }
         "Certificate": { "Linux": { "Provider": "pkcs11", "KeyUri": "pkcs11:token=t;object=k", "CertificateFile": "/etc/myapp/tls.crt" } }
         "Certificate": { "File": { "Path": "/etc/myapp/tls.pfx", "PasswordSecretName": "tls-pfx-password" } }
@@ -193,6 +197,18 @@ class CertificateOptions:
     """Whether the certificate must come with its private key: true (the default) for one presented
     as a TLS server or client certificate, or used to sign; false for one only to be trusted."""
 
+    thumbprint: str | None = None
+    """Pins the one certificate to open, by its thumbprint: the SHA-1 (40 hex digits, as Windows and
+    macOS show it) or SHA-256 (64 hex digits) hash of the certificate. Spaces, colons, hyphens and the
+    invisible marks Windows' certificate dialog copies along are ignored, and so is case.
+
+    From a store, only the certificate with this thumbprint is chosen - and with
+    :attr:`CertificateStoreOptions.subject` set too, it must have that subject as well - so another
+    certificate added to the store under the same subject, by whoever can write to it, is never
+    picked. The price is renewal: a renewed certificate has a new thumbprint, so this must be changed
+    with it. From a file or a Linux certificate file, the certificate read must have this thumbprint,
+    so a replaced file is refused. ``None`` (the default) pins nothing."""
+
     @classmethod
     def from_mapping(cls, settings: Mapping[str, object]) -> Self:
         """Reads options from a parsed configuration section - a dict from JSON, TOML or YAML.
@@ -209,7 +225,7 @@ class CertificateOptions:
         :raises ValueError: an unknown key (a likely typo, never silently ignored), a key given
             twice, or a value of the wrong type
         """
-        reader = _Reader(settings, "settings", ("windows", "mac_os", "linux", "file", "require_private_key"))
+        reader = _Reader(settings, "settings", ("windows", "mac_os", "linux", "file", "require_private_key", "thumbprint"))
         require_private_key = reader.read("require_private_key", _boolean)
         return cls(
             windows=reader.read("windows", _store),
@@ -217,6 +233,7 @@ class CertificateOptions:
             linux=reader.read("linux", _linux),
             file=reader.read("file", _file),
             require_private_key=True if require_private_key is None else require_private_key,
+            thumbprint=reader.read("thumbprint", _string),
         )
 
     def validate(self) -> list[str]:

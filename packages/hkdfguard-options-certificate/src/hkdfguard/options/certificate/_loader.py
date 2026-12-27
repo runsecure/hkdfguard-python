@@ -10,7 +10,7 @@ from typing import Protocol
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from hkdfguard.abstractions import ArrayUtility, ProtectedReadOnlyCache
-from hkdfguard.options.certificate import _files, _pbe, _pkcs12
+from hkdfguard.options.certificate import _files, _pbe, _pkcs12, _thumbprints
 from hkdfguard.options.certificate._dn import DistinguishedName, describe
 from hkdfguard.options.certificate._errors import (
     CertificateError,
@@ -21,6 +21,7 @@ from hkdfguard.options.certificate._errors import (
     NoPasswordSourceError,
     NoPrivateKeyError,
     PasswordNotFoundError,
+    ThumbprintMismatchError,
 )
 from hkdfguard.options.certificate._keys import OsKey
 from hkdfguard.options.certificate._loaded import (
@@ -85,7 +86,7 @@ class CertificateOptionsLoader:
     :class:`LoadedCertificate` the caller owns, and closes.
 
     * A store (:attr:`~CertificateOptions.windows`, :attr:`~CertificateOptions.mac_os`) is opened
-      read-only, and of the certificates whose subject is the one named, the one valid now - with its
+      read-only, and of the certificates with the subject and thumbprint configured, the one valid now - with its
       private key, when one is required - that expires last is returned; every other is released.
       The key stays where the store keeps it, and every use of it is a call into the store.
     * A Linux OpenSSL provider key (:attr:`~CertificateOptions.linux`) is checked by loading it
@@ -99,8 +100,9 @@ class CertificateOptionsLoader:
       never a ``str``. The key is decrypted into a buffer of its own, re-encrypted under a random
       throwaway password at once, and that buffer zeroed: it is held encrypted from then on.
 
-    Whatever the source, a certificate that isn't valid now, or that has no private key when one is
-    required, is refused. Safe for concurrent use.
+    Whatever the source, a certificate that isn't valid now, that has no private key when one is
+    required, or that doesn't have :attr:`CertificateOptions.thumbprint`'s thumbprint when one is
+    set, is refused. Safe for concurrent use.
     """
 
     def __init__(self, passwords: ProtectedReadOnlyCache | None = None, now: Callable[[], datetime] | None = None, *,
@@ -140,6 +142,7 @@ class CertificateOptionsLoader:
         :raises CertificateOptionsValidationError: the options aren't valid on this operating system
         :raises CertificateNotFoundError: a store holds no certificate valid now (with its key, when required)
         :raises CertificateNotValidNowError: a file's certificate isn't valid now
+        :raises ThumbprintMismatchError: the certificate read from a file isn't the one ``thumbprint`` pins
         :raises NoPrivateKeyError: the certificate has no private key, or it can't be opened, and one is required
         :raises NoPasswordSourceError: a password is needed and the loader has no password source
         :raises PasswordNotFoundError: the password source holds no secret by the name given
@@ -216,10 +219,11 @@ class CertificateOptionsLoader:
             ArrayUtility.zero_memory(exact)
 
     def _open(self, options: CertificateOptions, password: bytearray | None) -> LoadedCertificate:
+        thumbprint = _thumbprints.normalize(options.thumbprint)
         if options.windows is not None:
-            loaded = self._from_store(options.windows, options.require_private_key, "the Windows certificate store")
+            loaded = self._from_store(options.windows, options.require_private_key, thumbprint, "the Windows certificate store")
         elif options.mac_os is not None:
-            loaded = self._from_store(options.mac_os, options.require_private_key, "the macOS keychain")
+            loaded = self._from_store(options.mac_os, options.require_private_key, thumbprint, "the macOS keychain")
         elif options.linux is not None:
             loaded = self._from_provider(options.linux, options.require_private_key, self._file_trust)
         else:
@@ -227,6 +231,9 @@ class CertificateOptionsLoader:
             loaded = self._from_file(options.file, options.require_private_key, password, self._file_trust)
         try:
             subject = describe(loaded.certificate.subject)
+            if thumbprint is not None and not _thumbprints.matches(loaded.certificate, thumbprint):
+                raise ThumbprintMismatchError(f"The certificate '{subject}' (thumbprint {_thumbprints.of(loaded.certificate)}) isn't the one "
+                                              f"Thumbprint pins ({options.thumbprint}).")
             if options.require_private_key and not loaded.has_private_key:
                 raise NoPrivateKeyError(f"The certificate '{subject}' has no private key.")
             if not self._is_valid_now(loaded.certificate):
@@ -241,35 +248,44 @@ class CertificateOptionsLoader:
         now = self._now()
         return certificate.not_valid_before_utc <= now <= certificate.not_valid_after_utc
 
-    def _from_store(self, store: CertificateStoreOptions, require_private_key: bool, description: str) -> LoadedCertificate:
+    @staticmethod
+    def _is_named(certificate: x509.Certificate, subject: DistinguishedName | None, thumbprint: str | None) -> bool:
+        # Whether it has the subject and the thumbprint asked for, of those that were.
+        if thumbprint is not None and not _thumbprints.matches(certificate, thumbprint):
+            return False
+        try:
+            return subject is None or DistinguishedName.of(certificate.subject).matches(subject)
+        except ValueError:
+            return False  # a subject that can't be decoded can't be the one named
+
+    def _from_store(self, store: CertificateStoreOptions, require_private_key: bool, thumbprint: str | None,
+                    description: str) -> LoadedCertificate:
         location = StoreLocation(store.store_location)
         store_name = StoreName(store.store_name)
-        assert store.subject is not None
-        subject = DistinguishedName.parse(store.subject)
+        subject = None if store.subject is None else DistinguishedName.parse(store.subject)
         found = list(self._read_store(location, store_name))
         chosen: StoreCertificate | None = None
         kept: StoreCertificate | None = None  # the one returned: every other is released
         try:
             # Compared decoded, as each certificate states its subject, so how either side spells its
-            # string types doesn't matter; ignoring case, as distinguished names compare.
+            # string types doesn't matter; ignoring case, as distinguished names compare. A thumbprint,
+            # when pinned, narrows that to the one certificate no other can stand in for.
             named = 0
             for candidate in found:
-                try:
-                    if not DistinguishedName.of(candidate.certificate.subject).matches(subject):
-                        continue
-                except ValueError:
-                    continue  # a subject that can't be decoded can't be the one named
+                if not self._is_named(candidate.certificate, subject, thumbprint):
+                    continue
                 named += 1
                 if not self._is_valid_now(candidate.certificate) or (require_private_key and not candidate.has_private_key):
                     continue
                 if chosen is None or candidate.certificate.not_valid_after_utc > chosen.certificate.not_valid_after_utc:
                     chosen = candidate
             if chosen is None:
+                wanted = (f"whose thumbprint is {thumbprint}" if subject is None
+                          else f"whose subject is '{store.subject}'" + (f" and thumbprint {thumbprint}" if thumbprint is not None else ""))
                 if named == 0:
-                    raise CertificateNotFoundError(f"The {location} {store_name} store holds no certificate whose subject is '{store.subject}'.")
+                    raise CertificateNotFoundError(f"The {location} {store_name} store holds no certificate {wanted}.")
                 unusable = "expired, not yet valid, or without a private key" if require_private_key else "expired or not yet valid"
-                raise CertificateNotFoundError(f"The {location} {store_name} store's {named} certificate(s) whose subject is '{store.subject}' "
-                                               f"are all {unusable}.")
+                raise CertificateNotFoundError(f"The {location} {store_name} store's {named} certificate(s) {wanted} are all {unusable}.")
 
             key = None
             if require_private_key:

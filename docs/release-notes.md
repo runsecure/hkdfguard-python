@@ -139,6 +139,20 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   (16), encryption limit reached (17), past `encrypt_max_age_seconds` (18) and past
   `max_age_seconds` (19). Events 3-5 and 11-12, logged by the removed refresh loop and key-file
   age check, are not reused.
+- **Certificate thumbprints.** `CertificateOptions.thumbprint` pins the certificate to load by its
+  SHA-1 or SHA-256 hash (case, spaces, `:` and `-` ignored), wherever it comes from. With it, a
+  store's `subject` may be left out. A certificate that isn't the one pinned is refused with
+  `ThumbprintMismatchError`. As in .NET.
+- **The secret-store caches remember a missing secret for 5 seconds.** Every lookup of a name the
+  store doesn't hold, or of a key its secret lacks, used to call the store again. Now one call
+  answers for `miss_lifetime`, an argument of every remote cache: 5 seconds by default, at most an
+  hour, and `timedelta(0)` for the old behaviour. So a secret created after a lookup missed it can
+  take up to 5 seconds to appear. A failed fetch is never remembered, and at most 1,024 names are.
+  As in every port.
+- **Log fields have the other ports' names.** A record's event id is `event.id` (was
+  `hkdfguard_event_id`, and `event_id` in the Vault client), and its .NET name is the new
+  `event.name`. `BACKGROUND_TASK_TERMINATED` is event 22 (was 13). Update any log query or alert
+  that uses them. A managed key's encrypt and decrypt spans now carry `hkdfguard.algorithm`.
 
 ### Fixes
 

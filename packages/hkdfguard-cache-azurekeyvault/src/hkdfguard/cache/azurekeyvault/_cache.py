@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from datetime import timedelta
 from types import TracebackType
 from typing import Any, ClassVar, Final, Self
 from urllib.parse import urlsplit
@@ -101,7 +102,8 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
     """The longest name Key Vault accepts for a secret."""
 
     def __init__(self, vault_url: str, credential: TokenCredential, key_ring: KeyRing, logger: logging.Logger | None = None, *,
-                 client_options: Mapping[str, Any] | None = None) -> None:
+                 client_options: Mapping[str, Any] | None = None,
+                 miss_lifetime: timedelta = RemoteSecretCache.DEFAULT_MISS_LIFETIME, clock: Callable[[], float] | None = None) -> None:
         """A cache over the vault at ``vault_url``. No call is made until a secret is requested.
 
         :param vault_url: the vault to read secrets from: ``https://{vault}.vault.azure.net/``
@@ -120,13 +122,15 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
             pipeline, are refused: ``policies``, ``generated_client``, ``authentication_policy``,
             ``custom_hook_policy``, ``raw_response_hook``, ``logging_policy`` and
             ``http_logging_policy``.
+        :param miss_lifetime: how long a missing secret is remembered, 5 seconds by default; see
+            :class:`~hkdfguard.cache.RemoteSecretCache`, as for ``clock``
         :raises TypeError: ``vault_url``, ``credential`` or ``key_ring`` is ``None``, or
             ``client_options`` isn't a mapping
         :raises ValueError: ``vault_url`` isn't a vault's https address alone (see
             :func:`check_vault_url`), or ``client_options`` names an option the cache
             refuses
         """
-        super().__init__(key_ring, SecretNameMatching.IGNORE_ASCII_CASE, logger)
+        super().__init__(key_ring, SecretNameMatching.IGNORE_ASCII_CASE, logger, miss_lifetime=miss_lifetime, clock=clock)
         if vault_url is None:
             raise TypeError("vault_url must not be None.")
         if credential is None:

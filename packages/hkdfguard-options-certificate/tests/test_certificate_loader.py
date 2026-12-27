@@ -58,6 +58,7 @@ from hkdfguard.options.certificate import (
     PasswordNotFoundError,
     StoreLocation,
     StoreName,
+    ThumbprintMismatchError,
     UnsupportedCertificateError,
     WrongPasswordError,
     _files,
@@ -185,6 +186,50 @@ def test_a_stores_subject_is_compared_whole_ignoring_case() -> None:
     assert loader(store=store).load(windows("cn=API.example.com; o=CONTOSO")).has_private_key
     with pytest.raises(CertificateNotFoundError, match="holds no certificate whose subject is 'CN=api'"):
         loader(store=store).load(windows("CN=api"))
+
+
+@pytest.mark.parametrize("algorithm", [hashes.SHA1(), hashes.SHA256()])
+@pytest.mark.parametrize("subject", [None, SUBJECT])
+def test_a_thumbprint_pins_a_stores_certificate_with_or_without_its_subject(algorithm: hashes.HashAlgorithm, subject: str | None) -> None:
+    pinned, renewed = entry(-10, 30), entry(-5, 60)
+    options = windows(thumbprint=pinned.certificate.fingerprint(algorithm).hex(":"))
+    assert options.windows is not None
+    options.windows.subject = subject
+    with loader(store=FakeStore(renewed, pinned)).load(options) as loaded:
+        assert loaded.certificate == pinned.certificate
+    assert renewed.closed
+
+
+def test_a_store_without_the_certificate_pinned_says_which_was_meant() -> None:
+    pinned = entry(-1, 30)
+    thumbprint = pinned.certificate.fingerprint(hashes.SHA1()).hex().upper()
+    by_thumbprint = CertificateOptions(windows=CertificateStoreOptions(), thumbprint=thumbprint.lower())
+    with pytest.raises(CertificateNotFoundError) as absent:
+        loader(store=FakeStore(entry(-5, 60))).load(by_thumbprint)
+    assert str(absent.value) == f"The LocalMachine My store holds no certificate whose thumbprint is {thumbprint}."
+    with pytest.raises(CertificateNotFoundError) as another:
+        loader(store=FakeStore(pinned)).load(windows("CN=other", thumbprint=thumbprint))
+    assert str(another.value) == f"The LocalMachine My store holds no certificate whose subject is 'CN=other' and thumbprint {thumbprint}."
+    expired = entry(-30, -1)
+    by_thumbprint.thumbprint = expired.certificate.fingerprint(hashes.SHA1()).hex()
+    with pytest.raises(CertificateNotFoundError, match=r"1 certificate\(s\) whose thumbprint is"):
+        loader(store=FakeStore(expired, entry(-1, 30))).load(by_thumbprint)
+
+
+def test_a_files_certificate_must_have_the_thumbprint_pinned(tmp_path: Path) -> None:
+    key = rsa_key()
+    certificate = self_signed(key)
+    options = pfx_options(pfx(tmp_path, key, certificate))
+    options.thumbprint = certificate.fingerprint(hashes.SHA256()).hex()
+    with loader(FakePasswords()).load(options) as loaded:
+        assert loaded.certificate == certificate
+    options.thumbprint = "00" * 20
+    with pytest.raises(ThumbprintMismatchError) as error:
+        loader(FakePasswords()).load(options)
+    actual = certificate.fingerprint(hashes.SHA1()).hex().upper()
+    assert f"(thumbprint {actual}) isn't the one Thumbprint pins ({options.thumbprint})." in str(error.value)
+    with pytest.raises(ThumbprintMismatchError):
+        asyncio.run(loader(FakePasswords()).load_async(options))
 
 
 def test_a_store_without_a_certificate_to_give_says_why() -> None:

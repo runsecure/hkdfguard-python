@@ -6,9 +6,11 @@ import asyncio
 import concurrent.futures
 import logging
 import threading
+import time
 from abc import abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import timedelta
 from enum import Enum
 from typing import ClassVar, Final
 
@@ -54,8 +56,12 @@ class RemoteSecretCache(ProtectedReadOnlyCache):
     A name whose secret :meth:`_is_valid_name` rejects, or whose key isn't one, is reported missing
     without a fetch, so a cache can sit in a ProtectedCacheCollection beside sources with other
     naming rules. A name the fetch hands no value for, or an empty one, is reported missing - decrypt
-    returns 0 - and isn't remembered, so it is fetched again on the next request (a key a cached
-    secret doesn't hold costs a fetch every time). An exception from :meth:`_fetch` propagates to the
+    returns 0 - and that is remembered for :attr:`miss_lifetime` (5 seconds unless configured
+    otherwise): lookups of it in that time are answered missing without a fetch, so a name that
+    doesn't exist - or a key a cached secret doesn't hold - costs one call to the store per lifetime
+    rather than one per lookup. At most :attr:`MAX_REMEMBERED_MISSES` misses are remembered at once,
+    so names a caller chooses can't grow memory without bound; past that, a miss is simply fetched
+    again. An exception from :meth:`_fetch` propagates to the
     caller unchanged, and nothing that fetch handed over is cached. Concurrent lookups of the same
     uncached secret - of any of its keys or spellings, from any thread, task or event loop,
     synchronous or asynchronous - share one fetch. A cached value is kept for the life of the
@@ -91,19 +97,47 @@ class RemoteSecretCache(ProtectedReadOnlyCache):
     MAX_KEY_LENGTH: ClassVar[int] = _secret_names.MAX_KEY_LENGTH
     """The longest key a name can hold."""
 
-    def __init__(self, key_ring: KeyRing, matching: SecretNameMatching, logger: logging.Logger | None = None) -> None:
+    DEFAULT_MISS_LIFETIME: ClassVar[timedelta] = timedelta(seconds=5)
+    """How long a missing name is remembered, unless configured otherwise: 5 seconds."""
+
+    MAX_MISS_LIFETIME: ClassVar[timedelta] = timedelta(hours=1)
+    """The longest ``miss_lifetime`` accepted: 1 hour."""
+
+    MAX_REMEMBERED_MISSES: ClassVar[int] = 1024
+    """The most missing names remembered at once."""
+
+    def __init__(self, key_ring: KeyRing, matching: SecretNameMatching, logger: logging.Logger | None = None, *,
+                 miss_lifetime: timedelta = DEFAULT_MISS_LIFETIME, clock: Callable[[], float] | None = None) -> None:
         """:param key_ring: supplies the key every fetched secret is encrypted under; owned by the
             caller - the cache never closes keys
         :param matching: how the secret store matches names
         :param logger: receives a debug entry per fetched name while sensitive logging is enabled,
             and an error entry per failed fetch; ``None`` for the ``hkdfguard.cache`` logger
-        :raises TypeError: ``key_ring`` or ``matching`` is ``None``
+        :param miss_lifetime: how long a name the store had no value for is remembered as missing, so
+            lookups of it in that time don't call the store again: from zero (never remembered) to
+            :attr:`MAX_MISS_LIFETIME`. A secret created in the meantime is found once the lifetime
+            runs out. A fetch that fails, rather than finding nothing, is never remembered
+        :param clock: the clock misses are timed by, in seconds, never going back, for tests; ``None``
+            for :func:`time.monotonic`
+        :raises TypeError: ``key_ring`` or ``matching`` is ``None``, or ``miss_lifetime`` isn't a ``timedelta``
+        :raises ValueError: ``miss_lifetime`` is negative or over :attr:`MAX_MISS_LIFETIME`
         """
         if matching is None:
             raise TypeError("matching must not be None.")
+        if not isinstance(miss_lifetime, timedelta):
+            raise TypeError(f"miss_lifetime must be a timedelta, not {type(miss_lifetime).__name__}.")
+        if not timedelta(0) <= miss_lifetime <= self.MAX_MISS_LIFETIME:
+            raise ValueError(f"miss_lifetime must be between zero and {self.MAX_MISS_LIFETIME}; it is {miss_lifetime}.")
+        self._miss_lifetime = miss_lifetime
+        self._clock = clock if clock is not None else time.monotonic
         self._store = _Store(self, key_ring)
         self._matching = matching
         self._logger = logger if logger is not None else _DEFAULT_LOGGER
+
+    @property
+    def miss_lifetime(self) -> timedelta:
+        """How long a name the store had no value for is remembered as missing."""
+        return self._miss_lifetime
 
     def _default_key(self) -> str | None:
         """The key a name without one reads, for a store whose secrets are all sets of keys
@@ -252,7 +286,7 @@ class RemoteSecretCache(ProtectedReadOnlyCache):
 
         # A fetch that began just after another finished may find values already stored; keep those.
         for entry_name, value in values.items():
-            self._store._put_entry_if_absent(entry_name, value)
+            self._store._add(entry_name, value)
         _record_operation("success")
         return True
 
@@ -285,6 +319,40 @@ class _Store(ProtectedCacheBase):
         # concurrent.futures.Future, so threads and every event loop can share one.
         self._fetches: dict[str, concurrent.futures.Future[bool]] = {}
         self._fetches_lock = threading.Lock()
+        # Canonical entry names a completed fetch found nothing for, with the clock's time it completed at.
+        self._misses: dict[str, float] = {}
+        self._misses_lock = threading.Lock()
+
+    def _add(self, entry_name: str, value: KeyTrackingValue) -> None:
+        # Stores a fetched value, unless one is there already.
+        self._put_entry_if_absent(entry_name, value)
+        with self._misses_lock:
+            self._misses.pop(self._canonical_name(entry_name), None)
+
+    def _is_remembered_missing(self, name: str) -> bool:
+        key = self._canonical_name(name)
+        with self._misses_lock:
+            at = self._misses.get(key)
+            if at is None:
+                return False
+            if self._owner._clock() - at < self._owner._miss_lifetime.total_seconds():
+                return True
+            del self._misses[key]
+            return False
+
+    def _remember_if_missing(self, name: str) -> None:
+        # Called once a fetch completed without raising: if it left name without a value, remember that.
+        lifetime = self._owner._miss_lifetime.total_seconds()
+        if not lifetime or self._get_entry(name) is not None:
+            return
+        with self._misses_lock:
+            now = self._owner._clock()
+            if len(self._misses) >= RemoteSecretCache.MAX_REMEMBERED_MISSES:
+                for missed in [missed for missed, at in self._misses.items() if now - at >= lifetime]:
+                    del self._misses[missed]
+                if len(self._misses) >= RemoteSecretCache.MAX_REMEMBERED_MISSES:
+                    return  # full of live misses: this one is fetched again next time
+            self._misses[self._canonical_name(name)] = now
 
     def _names_in(self, name: str) -> list[str]:
         return self._owner._names_in(name)
@@ -308,8 +376,23 @@ class _Store(ProtectedCacheBase):
         return True
 
     def _try_populate(self, name: str) -> bool:
-        # Fetches the secret name belongs to, or waits for the fetch already running;
+        # Fetches the secret name belongs to, unless name was found missing within the miss lifetime;
         # ProtectedCacheBase then looks name up again.
+        if self._is_remembered_missing(name):
+            return False
+        populated = self._populate_shared(name)
+        self._remember_if_missing(name)
+        return populated
+
+    async def _try_populate_async(self, name: str) -> bool:
+        if self._is_remembered_missing(name):
+            return False
+        populated = await self._populate_shared_async(name)
+        self._remember_if_missing(name)
+        return populated
+
+    def _populate_shared(self, name: str) -> bool:
+        # Runs the fetch of the secret name belongs to, or waits for the one already running.
         secret_entry_name = _secret_part(name)
         key = self._canonical_name(secret_entry_name)
         while True:
@@ -332,8 +415,8 @@ class _Store(ProtectedCacheBase):
             self._complete(key, fetch, populated)
             return populated
 
-    async def _try_populate_async(self, name: str) -> bool:
-        # As _try_populate, without blocking. The lookup that starts a fetch runs it in its own task,
+    async def _populate_shared_async(self, name: str) -> bool:
+        # As _populate_shared, without blocking. The lookup that starts a fetch runs it in its own task,
         # so cancelling that lookup cancels the fetch, and the shared future, so its waiters start
         # their own; every other lookup awaits the shared future shielded, so cancelling it only stops
         # that lookup waiting.
@@ -363,7 +446,7 @@ class _Store(ProtectedCacheBase):
                 raise
         # Cancelled by the lookup that started it: fetch again, unless this one has stopped waiting too.
         self._forget(key, running)
-        return await self._try_populate_async(name)
+        return await self._populate_shared_async(name)
 
     def _start_or_join(self, key: str) -> tuple[concurrent.futures.Future[bool], bool]:
         # The fetch already running for key and False, or a new one this caller has registered - and

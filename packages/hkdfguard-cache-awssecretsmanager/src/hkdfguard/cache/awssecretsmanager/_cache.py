@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from datetime import timedelta
 from typing import Any, Final, Protocol
 
 from botocore.exceptions import ClientError
@@ -83,13 +84,16 @@ class AwsSecretsManagerSecretCache(RemoteSecretCache):
     MAX_SECRET_NAME_LENGTH: Final = 512
     """The longest name Secrets Manager accepts for a secret."""
 
-    def __init__(self, client: SecretsManagerClient, key_ring: KeyRing, logger: logging.Logger | None = None) -> None:
+    def __init__(self, client: SecretsManagerClient, key_ring: KeyRing, logger: logging.Logger | None = None, *,
+                 miss_lifetime: timedelta = RemoteSecretCache.DEFAULT_MISS_LIFETIME, clock: Callable[[], float] | None = None) -> None:
         """:param client: the Secrets Manager client every call is made through. Not closed by this
             cache; its owner (typically the application) closes it.
         :param key_ring: supplies the key every fetched secret is encrypted under; owned by the
             caller - the cache never closes keys
         :param logger: see :class:`~hkdfguard.cache.RemoteSecretCache`; ``None`` for the
             ``hkdfguard.cache`` logger
+        :param miss_lifetime: how long a missing secret is remembered, 5 seconds by default; see
+            :class:`~hkdfguard.cache.RemoteSecretCache`, as for ``clock``
         :raises TypeError: ``client`` or ``key_ring`` is ``None``, or ``client`` has no botocore
             event system (``meta.events``) to register the capture on
         """
@@ -98,7 +102,7 @@ class AwsSecretsManagerSecretCache(RemoteSecretCache):
         events = getattr(getattr(client, "meta", None), "events", None)
         if events is None or not callable(getattr(events, "register_first", None)):
             raise TypeError("client must be a botocore client: it has no meta.events to take the secret out of each response on.")
-        super().__init__(key_ring, SecretNameMatching.EXACT, logger)
+        super().__init__(key_ring, SecretNameMatching.EXACT, logger, miss_lifetime=miss_lifetime, clock=clock)
         self._client = client
         # Ahead of every handler already registered, so none of them sees the body before it is redacted.
         events.register_first(_capture.EVENT_NAME, _capture.redact_response, unique_id=_capture.HANDLER_ID)

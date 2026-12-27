@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any
 
 import grpc
@@ -424,7 +425,16 @@ def test_names_differing_only_in_case_are_different_secrets_and_different_entrie
     assert google.gets() == ["Db", "db", "DB"]
 
 
-def test_a_missing_secret_returns_zero_and_is_looked_up_again_until_it_exists(google: FakeSecretManager, cache: GoogleSecretManagerSecretCache) -> None:
+def test_a_missing_secret_returns_zero_and_is_remembered_for_a_while(google: FakeSecretManager, cache: GoogleSecretManagerSecretCache) -> None:
+    assert cache.decrypt("later", bytearray(16)) == 0
+    google.set("later", "now here")
+    assert cache.decrypt("later", bytearray(16)) == 0
+    assert len(google.accesses) == 1
+
+
+def test_a_missing_secret_is_looked_up_again_until_it_exists_when_misses_arent_remembered(google: FakeSecretManager, ring: DefaultKeyRing) -> None:
+    cache = GoogleSecretManagerSecretCache(google.client, PROJECT_ID, ring, miss_lifetime=timedelta(0))
+
     assert cache.decrypt("later", bytearray(16)) == 0
     assert cache.find_max_decrypted_length("later") is None
 

@@ -33,6 +33,11 @@ NAMESPACE_HEADER: Final = "X-Vault-Namespace"
 DEFAULT_LOGGER: Final = logging.getLogger("hkdfguard.integration.hashicorpvault")
 """Where the Vault integrations log when given no logger of their own."""
 
+EVENT_ID_KEY: Final = "event.id"
+EVENT_NAME_KEY: Final = "event.name"
+"""The record attributes each entry's event id and name are under, as ``HkdfGuardLog``'s are: 1
+``Retrying``, 2 ``FollowingRedirect``, 3 ``CertificateVerificationSkipped``, .NET's Vault client's own."""
+
 
 class VaultConnector:
     """Opens a connection of its own to Vault for each request - no proxy, no redirect followed -
@@ -74,7 +79,8 @@ class VaultConnector:
             (logger if logger is not None else DEFAULT_LOGGER).warning(
                 "Vault's certificate isn't verified (insecure_skip_verify, VAULT_SKIP_VERIFY, or a context that doesn't require a certificate "
                 "or check the host name): anyone between this process and %s can read every token and secret. Use this only in development.",
-                f"https://{f'[{host}]' if ':' in host else host}:{self._port}", extra={"event_id": 3})
+                f"https://{f'[{host}]' if ':' in host else host}:{self._port}",
+                extra={EVENT_ID_KEY: 3, EVENT_NAME_KEY: "CertificateVerificationSkipped"})
 
     @property
     def ssl_context(self) -> ssl.SSLContext | None:

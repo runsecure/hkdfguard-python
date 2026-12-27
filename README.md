@@ -230,7 +230,8 @@ is started from.
   is closed, and whether the copy is wiped then is up to `cryptography`. Process hardening, which
   blocks core dumps and debugger attachment, is what keeps such copies out of reach.
 - **Logging:** a `None` logger means the package's own logger (e.g. `hkdfguard.cache`). The event id
-  travels as the `hkdfguard_event_id` record attribute, a plain `int`; compare it with the members of
+  and name travel as the record attributes `event.id`, a plain `int`, and `event.name`, the same names as
+  the other ports' (read one with `getattr(record, "event.id")`); compare the id with the members of
   `hkdfguard.diagnostics.HkdfGuardEventId` (for example `HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_FAILED`) to
   filter on one entry. .NET's Critical is `logging.CRITICAL`.
 - **Telemetry** goes to OpenTelemetry's global providers, or to those given to
@@ -525,7 +526,7 @@ and one over 1 MiB (by default) `FileTooLargeError`. See its README.
 Windows store, a macOS keychain, an OpenSSL 3 provider on Linux, or a PKCS#12 or PEM file whose
 password is a secret in a `ProtectedReadOnlyCache` (on Linux, `hkdfguard-native`'s `NativeSecretSource`
 over a file `hkdfguard protect` wrote); `CertificateOptionsLoader.load` validates it and
-opens it, choosing among a store's certificates with the subject named the one valid now that
+opens it, choosing among a store's certificates with the subject or thumbprint named the one valid now that
 expires last:
 
 ```python
@@ -561,7 +562,10 @@ bound to its name, and from then on holds only the ciphertext. Nothing is listed
 A name is a secret's name, optionally followed by `#` and a key: `app-config#api-key` is the
 `api-key` member of the JSON object the secret `app-config` holds, and `app-config` is the whole
 value. One fetch caches the whole value and every key, and concurrent lookups of one secret, from
-threads or event loops, share that fetch. A missing secret reads as 0 bytes and isn't remembered.
+threads or event loops, share that fetch. A missing secret reads as 0 bytes,
+and is remembered as missing for `miss_lifetime` (5 seconds by default, zero to turn it off, at most
+1,024 names at once), so repeated lookups of it don't each call the store and a secret just created can
+take that long to appear; a fetch that fails is never remembered.
 
 The response body is taken out of the SDK's response before the SDK parses it, so the secret never
 becomes a `str`; the SDK parses a copy with the value blanked out. What Python can't zero (the
