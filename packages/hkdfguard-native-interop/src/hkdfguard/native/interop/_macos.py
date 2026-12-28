@@ -71,9 +71,12 @@ class MacOsNativeLibraryLoader:
        can't choose where the library is loaded from.
     2. **Path integrity.** No component from the file up to / may be a symbolic link, or writable by
        anyone but its owner - except the system directories above an install, which may also be
-       writable by wheel or admin when root owns them. A system install is root-owned throughout; a
-       user install root- or user-owned. An extended ACL entry letting anyone else write is refused
-       too: the mode bits don't show one.
+       writable by wheel or admin when root owns them and they are sticky. Without the sticky bit a
+       member of admin could, with no password, rename the install's folder aside between these checks
+       and ``dlopen``. A system install is root-owned throughout; a user install root- or user-owned. An
+       extended ACL entry letting anyone else write is refused too, as the mode bits don't show one, and
+       one for a group always is: it can grant deleting what is in a folder, which the sticky bit
+       doesn't stop.
     3. **Code signature.** Valid, and satisfying :attr:`CODE_REQUIREMENT` - signed by the HkdfGuard team.
        Then checked again with revocation enforced: a signing certificate or notarization macOS
        reports revoked is refused, while any other result (offline, say) lets the load continue
@@ -121,7 +124,7 @@ class MacOsNativeLibraryLoader:
     """How much of the file is read to find its version."""
     PROBE_EXPORT: Final = "hkdfguard_wrap_dek"
 
-    # wheel and admin may write to root-owned system directories - only these, above an install.
+    # wheel and admin may write to root-owned, sticky system directories - only these, above an install.
     _ADMINISTRATIVE_GROUPS: Final = frozenset({0, 80})
     _SHARED_SYSTEM_DIRECTORIES: Final = frozenset({"/", "/Library", "/Library/Application Support", "/Users"})
     # The library (0) and the install's own two folders - v1 (1) and HkdfGuard or .hkdfguard (2) -
@@ -485,17 +488,18 @@ class MacOsNativeLibraryLoader:
             raise PermissionError(f"'{path}' is writable by every user; the HkdfGuard native library is only loaded from a location only its "
                                   "owner can modify.")
 
-        if status.mode & stat.S_IWGRP and not (status.owner_id == 0 and status.group_id in cls._ADMINISTRATIVE_GROUPS
+        if status.mode & stat.S_IWGRP and not (status.owner_id == 0 and status.mode & stat.S_ISVTX
+                                               and status.group_id in cls._ADMINISTRATIVE_GROUPS
                                                and path in cls._SHARED_SYSTEM_DIRECTORIES):
             raise PermissionError(f"'{path}' is writable by group {status.group_id}; the HkdfGuard native library is only loaded from a location "
-                                  "only its owner can modify (administrators may also write only to the system directories above an install: "
-                                  f"{', '.join(sorted(cls._SHARED_SYSTEM_DIRECTORIES))}).")
+                                  "only its owner can modify (administrators may also write to the system directories above an install, but only if sticky: "
+                                  f"{', '.join(sorted(cls._SHARED_SYSTEM_DIRECTORIES))}). Remove group write (chmod g-w).")
 
-        # An extended ACL entry grants what the mode bits don't show; the same rule applies to it.
+        # An extended ACL entry grants what the mode bits don't show, so only a trusted owner may hold one.
+        # A group never may, not even an administrative one on a shared system directory: the entry can
+        # grant deleting what is in it, whatever the sticky bit says.
         for grant in status.acl_write_grants:
-            allowed = (grant.id in cls._ADMINISTRATIVE_GROUPS and path in cls._SHARED_SYSTEM_DIRECTORIES if grant.is_group
-                       else grant != AclWriteGrant.UNKNOWN and grant.id in trusted_owners)
-            if not allowed:
+            if grant.is_group or grant == AclWriteGrant.UNKNOWN or grant.id not in trusted_owners:
                 raise PermissionError(f"'{path}' has an access control list entry that lets {grant} change it; the HkdfGuard native library is "
                                       "only loaded from a location only its owner can modify. Remove the entry (chmod -a).")
 

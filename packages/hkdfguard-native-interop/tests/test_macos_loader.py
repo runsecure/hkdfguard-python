@@ -30,7 +30,7 @@ def f(owner: int, group: int, mode: int) -> UnixFileStatus:
 
 
 def system_install() -> dict[str, UnixFileStatus]:
-    return {"/": d(ROOT, WHEEL, 0o755), "/Library": d(ROOT, WHEEL, 0o755), "/Library/Application Support": d(ROOT, ADMIN, 0o775),
+    return {"/": d(ROOT, WHEEL, 0o755), "/Library": d(ROOT, WHEEL, 0o755), "/Library/Application Support": d(ROOT, ADMIN, 0o755),
             "/Library/Application Support/HkdfGuard": d(ROOT, WHEEL, 0o755), "/Library/Application Support/HkdfGuard/v1": d(ROOT, WHEEL, 0o755),
             MacOsNativeLibraryLoader.system_path(): f(ROOT, WHEEL, 0o644)}
 
@@ -131,21 +131,26 @@ def test_ownership_and_write_permission_rules() -> None:
         verify_user(fs)
 
 
-def test_only_the_shared_system_directories_may_be_admin_writable() -> None:
+def test_only_the_shared_system_directories_may_be_admin_writable_and_only_if_sticky() -> None:
     for directory in ("/", "/Library", "/Library/Application Support"):
         fs = system_install()
-        fs[directory] = d(ROOT, ADMIN, 0o775)
+        fs[directory] = d(ROOT, ADMIN, 0o1775)
         verify_system(fs)
+        # Without the sticky bit an administrator could rename the install's folder aside with no password.
+        for group in (WHEEL, ADMIN):
+            fs[directory] = d(ROOT, group, 0o775)
+            with pytest.raises(PermissionError, match=f"'{directory}' is writable by group {group};.*only if sticky.*chmod g-w"):
+                verify_system(fs)
 
     fs = system_install()
-    fs["/Library/Application Support"] = d(ROOT, STAFF, 0o775)
+    fs["/Library/Application Support"] = d(ROOT, STAFF, 0o1775)
     with pytest.raises(PermissionError):
         verify_system(fs)
 
     for directory in ("/Library/Application Support/HkdfGuard", "/Library/Application Support/HkdfGuard/v1"):
         for group in (WHEEL, ADMIN):
             fs = system_install()
-            fs[directory] = d(ROOT, group, 0o775)
+            fs[directory] = d(ROOT, group, 0o1775)
             with pytest.raises(PermissionError, match=f"'{directory}' is writable by group {group}"):
                 verify_system(fs)
 
@@ -156,8 +161,11 @@ def test_only_the_shared_system_directories_may_be_admin_writable() -> None:
 
     fs = user_install()
     fs["/Users"] = d(ROOT, ADMIN, 0o775)
+    with pytest.raises(PermissionError, match="'/Users' is writable by group 80"):
+        verify_user(fs)
+    fs["/Users"] = d(ROOT, ADMIN, 0o1775)
     verify_user(fs)
-    fs[HOME] = d(ROOT, ADMIN, 0o775)
+    fs[HOME] = d(ROOT, ADMIN, 0o1775)
     with pytest.raises(PermissionError):
         verify_user(fs)
 
@@ -181,11 +189,16 @@ def test_an_acl_entry_letting_anyone_but_the_installs_owners_write_is_refused() 
         verify_system(fs)
 
 
-def test_an_admin_groups_acl_entry_is_accepted_only_where_its_group_write_is() -> None:
+def test_an_admin_groups_acl_entry_is_refused_even_on_a_sticky_system_directory() -> None:
+    # The entry can grant deleting what is in the folder, whatever its sticky bit says.
     for directory in ("/", "/Library", "/Library/Application Support"):
         fs = system_install()
-        fs[directory] = replace(fs[directory], acl_write_grants=(AclWriteGrant(True, ADMIN), AclWriteGrant(False, ROOT)))
+        fs[directory] = replace(d(ROOT, ADMIN, 0o1775), acl_write_grants=(AclWriteGrant(False, ROOT),))
         verify_system(fs)
+        for group in (WHEEL, ADMIN):
+            fs[directory] = replace(fs[directory], acl_write_grants=(AclWriteGrant(True, group),))
+            with pytest.raises(PermissionError, match=f"'{directory}' has an access control list entry that lets group {group} change it"):
+                verify_system(fs)
     fs = system_install()
     fs["/Library/Application Support/HkdfGuard"] = replace(fs["/Library/Application Support/HkdfGuard"], acl_write_grants=(AclWriteGrant(True, ADMIN),))
     with pytest.raises(PermissionError, match="group 80"):

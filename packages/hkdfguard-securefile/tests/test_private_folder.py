@@ -77,6 +77,19 @@ def test_a_missing_folder_is_not_found() -> None:
         Files().verify("/home/ci/none")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows itself removes .. as text")
+def test_dot_dot_is_refused(tmp_path: Path) -> None:
+    # <folder>/link/../out is <folder>/out as text, but the link's target's sibling to the system.
+    tmp_path.chmod(0o700)
+    for name in ("out", "..out"):
+        (tmp_path / name).mkdir(0o700)
+        verify_private_folder(str(tmp_path / name))
+    (tmp_path / "link").symlink_to("/usr/bin")
+    for path in (f"{tmp_path}/link/../out", f"{tmp_path}/out/..", "..", "../out"):
+        with pytest.raises(ValueError, match=r"holds '\.\.'"):
+            verify_private_folder(path)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
 def test_on_real_folders(tmp_path: Path) -> None:
     tmp_path.chmod(0o700)

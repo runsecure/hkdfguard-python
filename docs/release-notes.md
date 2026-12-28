@@ -234,12 +234,24 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   first, so a planted copy can't answer the checks. (Python's `TrustedFile` uses `os` on Linux and
   macOS and never loaded a libc of its own.)
 
+- **macOS: the native loader no longer trusts a folder administrators can rearrange.** `/`, `/Library`,
+  `/Library/Application Support` and `/Users` could be writable by `wheel` or `admin`, so a process
+  of an administrator's could, with no password, rename the install's folder aside between its
+  verification and its loading. **Group write is now accepted there only if the folder is also
+  sticky, and an extended ACL entry for a group is refused on every folder.** The folders macOS
+  27.3 ships pass as they are. If one is refused, run `sudo chmod g-w` on it, or `chmod -a` for an
+  ACL entry.
+
+- **`verify_private_folder` refuses a path holding `..`** on Linux and macOS, with a `ValueError`. It checked the
+  path with `..` removed as text, but the system resolves `..` after following symbolic links, so a
+  caller that then wrote to the path it had passed could write to a folder that wasn't checked. Pass
+  `os.path.abspath`'s result, and write to that same path. The pipeline writers already did.
+
 - **macOS extended ACLs are enforced.** `TrustedFile` and the macOS native library loader read
   only the mode bits, so `chmod +a "user:someone allow write"` gave write access they didn't see.
   Each now reads the path's own ACL: `TrustedFile` refuses an allow entry giving a write right to
   anyone but root, a trusted user or a trusted group; the loader, to anyone but the install's
-  owners (and the admin groups on the shared system folders above an install). Deny entries,
-  read-only grants and inherit-only entries are ignored. **A key file, TLS file or install folder
+  owners. Deny entries, read-only grants and inherit-only entries are ignored. **A key file, TLS file or install folder
   with such an entry is now refused**; remove it with `chmod -a`.
 
 - **Linux POSIX ACLs are enforced, and the opened file must be the one checked.** On Linux,

@@ -39,8 +39,11 @@ def verify_private_folder(folder: str) -> str:
     above it grants anyone else the right to delete or rename what is in it, or to take control of it;
     and none, the drive root aside, is a symbolic link, junction or other reparse point.
 
-    :param folder: an absolute path
+    :param folder: an absolute path. On Linux and macOS it may hold no ``..``: after a symbolic link the
+        system takes that as the parent of the link's target, so the folder checked need not be the one
+        written to. Pass ``os.path.abspath(folder)``, and write to that same path or the one returned
     :returns: the path it resolves to, which holds no symbolic link
+    :raises ValueError: on Linux and macOS, the path holds ``..``
     :raises FileNotFoundError: the folder, or one above it, doesn't exist
     :raises PermissionError: the folder, or one above it, could be changed by someone else, or it is a link
     :raises OSError: a component could not be examined
@@ -50,6 +53,10 @@ def verify_private_folder(folder: str) -> str:
         verify_windows(path, _win32.current_user_sid(), lambda item: _win32.security_descriptor_of(_extended_length(item)),
                        lambda item: _win32.file_attributes(_extended_length(item)), _win32.account_name)
         return path
+    # normpath removes ".." as text; the system resolves it after following links. (Windows removes it as text too.)
+    if ".." in folder.split("/"):
+        raise ValueError(f"'{folder}' holds '..', which the system resolves only after following symbolic links, so the folder checked might "
+                         "not be the one written to. Pass the full path, and write to that same path.")
     return verify(os.path.normpath(folder), os.geteuid(), status_or_none, read_link)
 
 

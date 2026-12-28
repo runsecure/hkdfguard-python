@@ -260,8 +260,10 @@ comes from the account database (`pwd.getpwuid`), never `$HOME`, so setting the 
 move it. Either install must be version 0.9.4 or later - the library's `LC_ID_DYLIB` current
 version, which its signature covers - so an older signed release can't be planted in its place.
 No folder above it, nor the file, may carry an extended ACL entry letting anyone else write to it
-(`chmod +a`, which the mode bits don't show); only the install's owners, and the admin groups on
-the shared system folders above an install, may hold one.
+(`chmod +a`, which the mode bits don't show); only the install's owners may hold one, never a group.
+Nor may a group write to any of them, but for `wheel` or `admin` on `/`, `/Library`,
+`/Library/Application Support` and `/Users` when the folder is sticky; if one is refused, run
+`sudo chmod g-w` on it.
 The library and its install folders must also be unchanged from those checks to the moment it is
 loaded, or it is unloaded and refused; a per-user install is still only as safe as the user's own
 account, which can write to it.
