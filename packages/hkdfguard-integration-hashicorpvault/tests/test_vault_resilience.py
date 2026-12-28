@@ -12,6 +12,7 @@ from datetime import timedelta
 
 import pytest
 from hkdfguard.abstractions import DataProtector
+from hkdfguard.diagnostics import HkdfGuardTelemetry
 from hkdfguard.integration.hashicorpvault import (
     StaticVaultToken,
     VaultClient,
@@ -27,7 +28,7 @@ from hkdfguard.integration.hashicorpvault import (
     default_retry_policy,
     linear_jitter_backoff,
 )
-from hkdfguard.integration.hashicorpvault._client import is_single_use
+from hkdfguard.integration.hashicorpvault._client import _logged_failure, is_single_use
 from vault_client_test_support import DROP, TOKEN, Answer, DripServer, FakeVault, MakeClient, Tls
 
 
@@ -107,7 +108,27 @@ def test_retries_are_logged_without_the_query(vault: FakeVault, make_client: Mak
         make_client().read("secret/a", VaultRequestOptions(query_parameters=[("secret", "hidden")]))
     assert len(caplog.records) == 1
     message = caplog.records[0].getMessage()
-    assert "/v1/secret/a" in message and "hidden" not in message and "retry 1 of 2" in message
+    assert "secret/a" not in message and "hidden" not in message and "retry 1 of 2" in message
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_logs_name_paths_only_while_sensitive_logging_is_on(vault: FakeVault, make_client: MakeClient, caplog: pytest.LogCaptureFixture,
+                                                            monkeypatch: pytest.MonkeyPatch, sensitive: bool) -> None:
+    # P-2: a KV path ends in the secret's name.
+    monkeypatch.setattr(HkdfGuardTelemetry.ROOT, "sensitive_logging_enabled", sensitive)
+    vault.then(503).then(307, Location="/v1/secret/data/moved?x=hidden").then(200, '{"data":{}}')
+    with caplog.at_level(logging.INFO, "hkdfguard.integration.hashicorpvault"):
+        make_client(follow_redirects=True).read("secret/data/db")
+    retry, redirect = (record.getMessage() for record in caplog.records)
+    server = f"http://127.0.0.1:{vault.port}"
+    if sensitive:
+        assert retry.startswith("Vault request GET /v1/secret/data/db failed (503")
+        assert redirect == f"Vault redirected GET /v1/secret/data/db to {server}/v1/secret/data/moved; following it."
+    else:
+        assert retry.startswith("Vault request GET [redacted] failed (503")
+        assert redirect == f"Vault redirected GET [redacted] to {server}; following it."
+    failure = _logged_failure(ConnectionError("no route for /v1/secret/data/db"), "/v1/secret/data/db?x=1")
+    assert ("secret/data/db" in failure) is sensitive and "ConnectionError" in failure and "no route" in failure
 
 
 def test_linear_jitter_backoff_is_between_min_and_max_times_the_attempts() -> None:

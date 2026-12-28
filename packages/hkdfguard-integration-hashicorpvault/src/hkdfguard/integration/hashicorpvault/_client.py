@@ -22,6 +22,7 @@ from typing import Any, ClassVar, Final, Protocol, Self, overload
 from urllib.parse import unquote, urljoin, urlsplit
 
 from hkdfguard.abstractions import ArrayUtility, DataProtector
+from hkdfguard.diagnostics import REDACTED_NAME, HkdfGuardTelemetry
 from hkdfguard.integration.hashicorpvault._connection import is_loopback, parse_address
 from hkdfguard.integration.hashicorpvault._duration import format_go_duration
 from hkdfguard.integration.hashicorpvault._errors import VaultJsonError, VaultRedirectError, VaultRequestError, reason_phrase, without_query
@@ -715,7 +716,7 @@ class VaultClient(VaultApis):
                 return sent
 
             redirects -= 1
-            self._logger.info("Vault redirected %s %s to %s; following it.", method, without_query(path), without_query(location.url),
+            self._logger.info("Vault redirected %s %s to %s; following it.", method, _logged_path(path), _logged_target(location.url),
                               extra={EVENT_ID_KEY: 2, EVENT_NAME_KEY: "FollowingRedirect"})
             sent.response.close()
             sent.connection.close()
@@ -805,8 +806,9 @@ class VaultClient(VaultApis):
             if delay.total_seconds() >= _remaining(deadline):
                 raise _DeadlineExceededError
 
-            self._logger.warning("Vault request %s %s failed (%s); retry %d of %d in %s.", method, without_query(path),
-                                 repr(failure) if failure is not None else f"{status}{reason_phrase(status)}", attempt + 1, retry.retry_max, delay,
+            reason = _logged_failure(failure, path) if failure is not None else f"{status}{reason_phrase(status)}"
+            self._logger.warning("Vault request %s %s failed (%s); retry %d of %d in %s.", method, _logged_path(path), reason,
+                                 attempt + 1, retry.retry_max, delay,
                                  extra={EVENT_ID_KEY: 1, EVENT_NAME_KEY: "Retrying"})
             if abandon.wait(delay.total_seconds()):
                 raise _abandoned()
@@ -1079,6 +1081,30 @@ def _deadline(timeout: timedelta) -> float:
 
 def _port_or_default(https: bool, port: int | None) -> int:
     return port if port is not None else (443 if https else 80)
+
+
+def _logged_path(path: str) -> str:
+    # path as a log record may show it: a KV path ends in the secret's name, and a secret's name is
+    # logged only while sensitive logging is on.
+    return without_query(path) if HkdfGuardTelemetry.ROOT.sensitive_logging_enabled else REDACTED_NAME
+
+
+def _logged_target(url: str) -> str:
+    # Where a redirect goes, as a log record may show it: its path names the secret as the request's
+    # does, so only the server is given while sensitive logging is off.
+    shown = without_query(url)
+    if HkdfGuardTelemetry.ROOT.sensitive_logging_enabled:
+        return shown
+    scheme, separator, rest = shown.partition("://")
+    return f"{scheme}{separator}{rest.partition('/')[0]}"
+
+
+def _logged_failure(failure: BaseException, path: str) -> str:
+    # failure as a log record may show it, without the path if its message quotes the request.
+    if HkdfGuardTelemetry.ROOT.sensitive_logging_enabled:
+        return repr(failure)
+    named = without_query(path)
+    return f"{type(failure).__name__}: {HkdfGuardTelemetry.ROOT.logged_error(failure, named, named.removeprefix('/v1/'))}"
 
 
 def is_single_use(path: str) -> bool:

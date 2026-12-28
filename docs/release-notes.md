@@ -316,6 +316,9 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   unchanged.** `ComponentTelemetry.logged_error` does the same for a cache of your own, and a cache that
   looks a name up under another has a `logged_names` method
   (`hkdfguard.diagnostics.NameDeriver`). A failed re-encryption now marks its span as an error.
+- **`VaultClient` logs paths only while sensitive logging is on.** A KV path ends in the secret's name,
+  and events 1 (`Retrying`) and 2 (`FollowingRedirect`) logged it. With sensitive logging off they show
+  `[redacted]` in its place, and a redirect's scheme, host and port alone.
 - **Names in error messages are quoted.** The cache's duplicate-name error and the pipeline writers'
   "answered a request for secret" errors quote names with `repr()`, so CR or LF can't forge a log
   line, and cut a store-supplied name at 256 characters. The AWS, Azure and Google caches' errors no
