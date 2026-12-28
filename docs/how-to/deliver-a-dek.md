@@ -131,6 +131,17 @@ which suits a folder only one run writes. A tar archive from
 `write_protected_secret_files_to_stream` is unpacked by the remote `tar`, which replaces files too:
 unpack into a folder just emptied, or add GNU tar's `--keep-old-files`.
 
+The folder must be one that only the account writing it, and administrators, can change, all the way
+up; otherwise nothing is written and the call fails with `PermissionError`. On Windows, a folder made directly
+under a drive's root usually lets every signed-in user modify it. Set one up first, from an elevated
+prompt, naming the account the pipeline runs as (a group is refused, even one it belongs to):
+
+```powershell
+mkdir C:\HkdfGuardSecrets
+icacls C:\HkdfGuardSecrets /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "BUILD01\pipeline:(OI)(CI)M"
+icacls C:\HkdfGuardSecrets /setowner "*S-1-5-32-544" /T
+```
+
 > **Security:** the DEK leaves the protector only through `write_dek` (or `write_dek_async`), to the
 > `hkdfguard` tool, as in the next steps. Never write it to a secret store, a pipeline variable, an
 > artifact, a cache or a log.
