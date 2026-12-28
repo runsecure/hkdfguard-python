@@ -10,12 +10,16 @@ from azure.core.exceptions import ResponseNotReadError
 from azure.core.pipeline import PipelineRequest, PipelineResponse
 from azure.core.pipeline.policies import HTTPPolicy
 from azure.core.rest import HttpRequest, HttpResponse
-from hkdfguard.cache import InvalidSecretDataError, SecretJsonBody, SecretValueSink
+from hkdfguard.abstractions import ArrayUtility, JsonReader, JsonToken, MalformedJsonError
+from hkdfguard.cache import SecretJsonBody, SecretValueSink
 
 CAPTURE_OPTION: Final = "hkdfguard_secret_capture"
 """The per-request keyword a fetch's :class:`Capture` travels under: passed to
 ``SecretClient.get_secret``, it reaches the pipeline as one of the request's context options, which
 :class:`SecretCapturePolicy` takes out before anything can hand it to the transport."""
+
+MAX_ERROR_BODY_LENGTH: Final = 64 * 1024
+"""The most of a response other than a 200 that is read. A longer one isn't Key Vault's error."""
 
 
 class Capture:
@@ -46,9 +50,9 @@ class SecretCapturePolicy(HTTPPolicy[HttpRequest, HttpResponse]):
     decompressed, through ``iter_bytes`` into :class:`SecretJsonBody`'s bytearray, its top-level
     ``value`` handed to the capture's sink (a JSON object's members as keys too), and the response's
     content replaced by the body with ``value`` blanked, which is what SecretClient deserializes.
-    Any other status is read in full, as azure-core would have read it, for SecretClient's error
-    handling - with any top-level ``value`` blanked, since the error SecretClient raises quotes the
-    body, and a body that isn't a JSON object replaced by nothing.
+    Any other status is read up to :data:`MAX_ERROR_BODY_LENGTH`, for SecretClient's error handling:
+    Key Vault's own error, ``{"error":{...}}`` alone, is left as it came, and any other body is
+    replaced by an error naming only the status, since the error SecretClient raises quotes the body.
 
     Not erased, because Python can't: each chunk ``iter_bytes`` yields is an immutable ``bytes``
     (made by urllib3, and by its decompressor for an encoded body) copied into the bytearray and then
@@ -65,8 +69,7 @@ class SecretCapturePolicy(HTTPPolicy[HttpRequest, HttpResponse]):
 
         http_response = response.http_response
         if http_response.status_code != 200:
-            http_response.read()
-            _replace_content(http_response, _redact_refusal(http_response.content))
+            _replace_content(http_response, _refusal_for_client(http_response))
             return response
 
         try:
@@ -97,33 +100,53 @@ def _streamed(request: PipelineRequest[HttpRequest]) -> Capture | None:
     return capture
 
 
-def _redact_refusal(body: bytes) -> bytes:
-    # A refusal's body as SecretClient may quote it: azure-core's HttpResponseError appends up to 2 KiB
-    # of it to its message, which gets logged. Key Vault's own errors ({"error":{"code":...}}) pass
-    # unchanged; a top-level "value" - a hostile endpoint's 203 carrying the secret, say - is blanked
-    # and dropped; anything that isn't a JSON object, which can't be redacted, is dropped whole.
-    if not body:
-        return body
+def _refusal_for_client(response: HttpResponse) -> bytes:
+    # What SecretClient may see of a response that isn't a 200: azure-core's HttpResponseError appends
+    # up to 2 KiB of the body to its message, which gets logged. Key Vault's own error passes as it
+    # came, for its code and message; anything else - a hostile endpoint's 203 carrying the secret, a
+    # proxy's page, a body over the limit - is replaced by an error naming only the status.
+    buffer = bytearray(MAX_ERROR_BODY_LENGTH + 1)
     try:
-        return SecretJsonBody.capture(body, _DISCARD, "value")
-    except InvalidSecretDataError:
-        return b""
+        length = _read_up_to(_body_of(response), buffer)
+        if length <= MAX_ERROR_BODY_LENGTH and _is_key_vault_error(buffer, length):
+            return bytes(memoryview(buffer)[:length])
+    finally:
+        # Closed rather than drained: the rest of a body over the limit is never read.
+        response.close()
+        ArrayUtility.zero_memory(buffer)
+    return (f'{{"error":{{"code":"ResponseWithheld","message":"HkdfGuard withheld the body of this {response.status_code} response'
+            ' to a secret request: it wasn\'t a Key Vault error, and could hold the secret."}}').encode()
 
 
-class _Discard:
-    # Takes a refusal's value and keeps none of it: SecretJsonBody zeroes it once handed over.
+def _read_up_to(body: bytes | _ChunkReader, buffer: bytearray) -> int:
+    # Fills buffer from body, and returns how much of it was filled; what doesn't fit isn't read.
+    view = memoryview(buffer)
+    if isinstance(body, bytes):
+        length = min(len(body), len(view))
+        view[:length] = memoryview(body)[:length]
+        return length
 
-    def set_bytes(self, plaintext: object) -> None:
-        pass
-
-    def set_key_bytes(self, key: str, plaintext: object) -> None:
-        pass
-
-    def set_bytes_with_json_keys(self, plaintext: object) -> None:
-        pass
+    length = 0
+    while length < len(view) and (read := body.readinto(view[length:])):
+        length += read
+    return length
 
 
-_DISCARD: Final = _Discard()
+def _is_key_vault_error(body: bytearray, length: int) -> bool:
+    # Whether body[:length] is exactly {"error":{...}}, Key Vault's error shape: a single top-level
+    # property, whose value is an object.
+    reader = JsonReader(body, length)
+    try:
+        if not reader.read() or reader.token() is not JsonToken.START_OBJECT:
+            return False
+        if not reader.read() or reader.token() is not JsonToken.PROPERTY_NAME or not reader.value_text_equals("error"):
+            return False
+        if not reader.read() or reader.token() is not JsonToken.START_OBJECT:
+            return False
+        reader.skip()
+        return reader.read() and reader.token() is JsonToken.END_OBJECT and not reader.read()
+    except MalformedJsonError:
+        return False
 
 
 def _body_of(response: HttpResponse) -> bytes | _ChunkReader:

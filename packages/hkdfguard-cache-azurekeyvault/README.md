@@ -58,7 +58,9 @@ bearer token, and `connection_verify`, which turns off or replaces certificate v
 query, fragment or credentials.
 
 An error response is read for `SecretClient`'s error, which quotes up to 2 KiB of it and gets
-logged: any top-level `value` in it is blanked first, and a body that isn't a JSON object is dropped.
+logged. At most 64 KiB is read, and only Key Vault's own error (a single top-level `error` object) is
+passed on; any other body is replaced by an error with the code `ResponseWithheld`, naming only the
+status.
 
 `decrypt_async` and `find_max_decrypted_length_async` run the same synchronous client in a worker
 thread, so they never block the event loop, work from any event loop, and need no asyncio HTTP

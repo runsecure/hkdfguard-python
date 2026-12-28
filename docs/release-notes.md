@@ -299,9 +299,10 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 
 - **Azure error responses can't carry a secret into an exception.** `SecretClient`'s
   `HttpResponseError` quotes up to 2 KiB of a failed response, and the cache logs it. A hostile
-  endpoint's 203 holding `{"value": ...}` put the value in that text. Both capture policies now blank
-  a top-level `value` in every response they capture, whatever its status, and drop a body that
-  isn't a JSON object.
+  endpoint's 203 holding `{"value": ...}` put the value in that text. Both capture policies now read
+  at most 64 KiB of a response other than a 200, and pass on only Key Vault's own error, a single
+  top-level `error` object. Any other body is replaced by an error with the code `ResponseWithheld`
+  that names only the status, as in .NET and Java.
 - **Azure refuses `verify_challenge_resource`, `connection_verify` and a `vault_url` with a path.**
   With the first turned off, a `vault_url` that isn't Key Vault's received the bearer token. The
   cache and the writer now refuse both options, and a `vault_url` that isn't https, or holds a path,

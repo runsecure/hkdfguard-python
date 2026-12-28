@@ -50,8 +50,9 @@ only reads.
   `logging_policy`, `http_logging_policy`, `verify_challenge_resource` (which turned off lets a
   `vault_url` that isn't Key Vault's receive the bearer token) and `connection_verify`. The
   `vault_url` must be the vault's https address alone, with no path, query, fragment or credentials.
-  An error response's top-level `value` is blanked before `SecretClient` quotes the body in its
-  error, and a body that isn't a JSON object is dropped. On AKS, Microsoft Entra Workload Identity supplies the
+  At most 64 KiB of an error response is read, and `SecretClient`, which quotes the body in its error,
+  gets only Key Vault's own error (a single top-level `error` object); any other body is replaced by
+  an error with the code `ResponseWithheld`, naming only the status. On AKS, Microsoft Entra Workload Identity supplies the
   credential through `DefaultAzureCredential` or `WorkloadIdentityCredential`. The client is
   synchronous, so `pull_secrets_async` makes each call in a worker thread.
 
