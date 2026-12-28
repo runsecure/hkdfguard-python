@@ -154,6 +154,9 @@ Some things to know:
   an empty value can't be cached.
 - **Names match exactly**, as the sources' own names may. The collection keeps `Db` and `db` apart,
   even though HkdfGuard's caches otherwise ignore ASCII case.
+  `invalidate(name)` forgets every
+  spelling that differs only in ASCII case, and at most eight (`MAX_CACHED_SPELLINGS`) are kept at once: a
+  ninth makes the oldest be resolved again on its next lookup.
 - **Resolved values are capped** at `max_resolved_length` bytes, 1 MiB by default. A longer one
   raises `RuntimeError`. Set it, and the token, with the keyword arguments
   `ResolvingProtectedCacheCollection(key_ring, token=..., max_resolved_length=...)`.

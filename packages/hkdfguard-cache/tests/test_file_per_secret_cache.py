@@ -250,19 +250,41 @@ def folder_ignores_case(folder: Path) -> bool:
         probe.unlink()
 
 
-def test_names_are_looked_up_as_the_filesystem_finds_them(folder: Path, ring: DefaultKeyRing) -> None:
-    write(folder, ring, "item", "value")
+def test_every_spelling_of_a_name_finds_its_file_and_shares_one_value(folder: Path, ring: DefaultKeyRing) -> None:
+    write(folder, ring, "Db-Password", "one")
     cache = create_cache(folder, ring)
-    assert decrypt_string(cache, "item") == "value"
+    # First by a spelling the folder doesn't hold, so it is found whatever the filesystem.
+    assert decrypt_string(cache, "DB-PASSWORD") == "one"
 
-    if folder_ignores_case(folder):
-        # Windows, and macOS by default, find the same file by another spelling; the spelling is
-        # loaded and authenticated for itself. ProtectedConfigurationPurpose ignores ASCII case, so
-        # the file's value is that spelling's too - and the one entry, spelled otherwise, is no twin.
-        assert decrypt_string(cache, "ITEM") == "value"
-    else:
-        # Linux finds files exactly, so another spelling is another, missing, file.
-        assert cache.decrypt("ITEM", bytearray(16)) == 0
+    # Another spelling that read the file again would see the change, or nothing.
+    write(folder, ring, "Db-Password", "two")
+    assert decrypt_string(cache, "db-password") == "one"
+    (folder / "Db-Password").unlink()
+    assert decrypt_string(cache, "Db-Password") == "one"
+    assert run(cache.find_max_decrypted_length_async("dB-pAsSwOrD")) is not None
+    assert len(cache._values) == 1
+    assert create_cache(folder, ring).decrypt("Db-Password", bytearray(16)) == 0
+
+
+def test_only_ascii_case_is_ignored(folder: Path, ring: DefaultKeyRing) -> None:
+    write(folder, ring, "key", "value")
+    cache = create_cache(folder, ring)
+    assert decrypt_string(cache, "KEY") == "value"
+
+    # The Kelvin sign lower-cases to 'k', but isn't one to the binding.
+    assert cache.decrypt("\u212aey", bytearray(16)) == 0
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="Running as root, whose files are trusted.")
+def test_a_refused_file_is_logged_without_its_own_spelling(folder: Path, ring: DefaultKeyRing, caplog: pytest.LogCaptureFixture) -> None:
+    write(folder, ring, "Prod-Db-Admin", "value")
+    cache = FilePerSecretCache(folder, KeyFileTrust.ADMINISTRATORS_ONLY, ring, DefaultFormatProvider())
+
+    # The error quotes the path opened: the file's own spelling, not the one asked for.
+    with pytest.raises(PermissionError, match="Prod-Db-Admin"):
+        cache.decrypt("PROD-DB-ADMIN", bytearray(16))
+    assert caplog.text
+    assert "prod-db-admin" not in caplog.text.lower()
 
 
 def assert_refused_as_case_twins(cache: FilePerSecretCache, name: str) -> None:

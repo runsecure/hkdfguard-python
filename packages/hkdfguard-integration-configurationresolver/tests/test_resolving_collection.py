@@ -320,6 +320,32 @@ def test_invalidate_leaves_names_that_arent_a_case_spelling_of_it(ring: KeyRing)
     assert not collection.invalidate("conn!")
 
 
+def spelling(name: str, i: int) -> str:
+    """name in its i-th ASCII-case spelling: bit j of i upper-cases letter j."""
+    return "".join(c.upper() if i >> j & 1 else c for j, c in enumerate(name))
+
+
+def test_spellings_of_one_name_are_kept_up_to_a_limit_the_oldest_forgotten_first(ring: KeyRing) -> None:
+    # Security review P-10: one value can't be cached once for every way of writing its name.
+    limit = ResolvingProtectedCacheCollection.MAX_CACHED_SPELLINGS
+    source = PlainSource(value="v")
+    for i in range(limit + 1):
+        source[spelling("template", i)] = "${value}"
+        source[spelling("literal", i)] = "x"
+    collection = ResolvingProtectedCacheCollection(ring).add(source, templates=True)
+    result = bytearray(16)
+    for name in ("template", "literal"):
+        for i in range(limit + 1):
+            assert collection.decrypt(spelling(name, i), result) == 1
+
+    for i in reversed(range(limit + 1)):
+        looked_up = 2 if i == 0 else 1  # the first was forgotten when the last was remembered
+        collection.decrypt(spelling("template", i), result)
+        assert source.decrypt_count(spelling("template", i)) == looked_up
+        collection.decrypt(spelling("literal", i), result)
+        assert source.length_lookup_count(spelling("literal", i)) == looked_up
+
+
 def test_clear_forgets_everything(ring: KeyRing) -> None:
     collection, source = create(ring)
     decrypt_text(collection, "conn")

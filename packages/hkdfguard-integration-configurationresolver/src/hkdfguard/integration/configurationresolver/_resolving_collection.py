@@ -61,7 +61,9 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
     remembered too, and forgotten the same way. Add every source and provider before the first
     lookup. A resolved value is encrypted under the ring's current key; when the ring retires that
     key, the next lookup drops the value and resolves the template again, as after invalidate, so it
-    reads the current values of its items.
+    reads the current values of its items. Names match exactly, so ``conn`` and ``CONN`` are kept
+    apart, though most sources answer both with one value: at most :attr:`MAX_CACHED_SPELLINGS`
+    spellings of a name that differ only in ASCII case are kept, the oldest forgotten first.
 
     A source that raises fails the lookup, as in ``ProtectedCacheCollection``, and the same advice
     holds: add local sources before remote ones. decrypt_async and find_max_decrypted_length_async
@@ -72,6 +74,10 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
 
     DEFAULT_MAX_RESOLVED_LENGTH: Final = 1 << 20
     """The default :attr:`max_resolved_length`: 1 MiB."""
+
+    MAX_CACHED_SPELLINGS: Final = 8
+    """How many spellings of one name, differing only in ASCII case, are remembered at once; a new one
+    past that makes the oldest be looked up again."""
 
     def __init__(
         self,
@@ -100,6 +106,8 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         self._template_sources: tuple[ProtectedReadOnlyCache, ...] = ()
         self._value_providers: tuple[ValueProvider, ...] = ()
         self._plain: dict[str, ProtectedReadOnlyCache] = {}
+        # The names remembered, resolved or plain, by the name in ASCII lower case, oldest first.
+        self._spellings: dict[str, list[str]] = {}
         self._gate = threading.Lock()
         self._generation = 0
 
@@ -161,14 +169,26 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         """
         if name is None:
             raise TypeError("name must not be None.")
-        folded = _ascii_lower(name)
         with self._gate:
             self._generation += 1
-            resolved = self._resolved.remove_spellings_of(folded)
-            spellings = [known for known in self._plain if _ascii_lower(known) == folded]
-            for known in spellings:
-                del self._plain[known]
-            return bool(spellings) or resolved
+            forgot = [self._forget(spelling) for spelling in self._spellings.pop(_ascii_lower(name), [])]
+            return any(forgot)
+
+    def _forget(self, name: str) -> bool:
+        # Drops what is remembered for name, in this spelling alone. The caller holds the gate.
+        resolved = self._resolved.remove(_store_key(name))
+        return self._plain.pop(name, None) is not None or resolved
+
+    def _remembered(self, name: str) -> None:
+        # Records that something was stored for name, forgetting the oldest of its spellings when that
+        # makes more than MAX_CACHED_SPELLINGS: whoever chooses the names looked up could otherwise
+        # have one value cached once for every way of writing its name. The caller holds the gate.
+        spellings = self._spellings.setdefault(_ascii_lower(name), [])
+        if name in spellings:
+            return
+        if len(spellings) >= self.MAX_CACHED_SPELLINGS:
+            self._forget(spellings.pop(0))
+        spellings.append(name)
 
     def clear(self) -> None:
         """Forgets every resolved value, and every source a value was found in."""
@@ -176,6 +196,7 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
             self._generation += 1
             self._resolved.clear()
             self._plain.clear()
+            self._spellings.clear()
 
     def decrypt(self, name: str, result: WritableBuffer) -> int:
         """:raises ConfigurationKeyError: ``name``'s value is a template naming a value nothing has
@@ -349,6 +370,7 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         with self._gate:
             if generation == self._generation:
                 self._plain[name] = source
+                self._remembered(name)
         return _Location.SOURCE
 
     def _resolve(
@@ -390,6 +412,7 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
                     if generation == self._generation:
                         with memoryview(resolved) as view:
                             self._resolved.set(_store_key(name), view[:written])
+                        self._remembered(name)
                     return _Location.RESOLVED
             finally:
                 ArrayUtility.zero_memory(resolved)
@@ -435,23 +458,6 @@ def _ascii_lower(name: str) -> str:
     return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in name)
 
 
-def _name_of(key: str) -> str:
-    """The name :func:`_store_key` turned into ``key``."""
-    if "!" not in key:
-        return key
-    out: list[str] = []
-    marked = False
-    for c in key:
-        if marked:
-            out.append("!" if c == "!" else c.upper())
-            marked = False
-        elif c == "!":
-            marked = True
-        else:
-            out.append(c)
-    return "".join(out)
-
-
 def _store_key(name: str) -> str:
     """``name``'s key in the resolved store. The store matches names ignoring ASCII case, as every
     :class:`ProtectedCacheBase` does; this collection matches them exactly, as its sources may. So
@@ -475,15 +481,6 @@ class _ResolvedStore(ProtectedCacheBase):
 
     def remove(self, key: str) -> bool:
         return self._remove_entry(key)
-
-    def remove_spellings_of(self, folded: str) -> bool:
-        """Removes the value of every name whose ASCII-lowered spelling is ``folded``. The base keeps
-        each store key upper-cased; a store key holds no upper-case ASCII, so lowering it restores it."""
-        with self._lock:
-            keys = [key for key in self._data if _ascii_lower(_name_of(_ascii_lower(key))) == folded]
-            for key in keys:
-                del self._data[key]
-            return bool(keys)
 
     def _try_evict_retired(self, name: str, entry: KeyTrackingValue) -> bool:
         # A resolved value under a retired key is resolved again: dropping it makes the lookup a miss

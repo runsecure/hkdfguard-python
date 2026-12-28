@@ -504,8 +504,8 @@ A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, neither st
 can't reach outside the folder. Any other name (for example `ConnectionStrings:Admin`), a missing or
 empty file and a missing folder all return 0, so the cache can sit in a `ProtectedCacheCollection`
 beside other sources - ahead of any remote one; a missing secret isn't remembered, so a file added
-later is found. Names are looked up as the filesystem finds them. A value is bound to its name
-ignoring ASCII case, so `db-password` and `DB-PASSWORD` authenticate as each other: while the folder
+later is found. Names match ignoring ASCII case on every platform, as values are bound:
+`DB-PASSWORD` finds the file `db-password`, on Linux too. The two authenticate as each other, so while the folder
 holds two files whose names differ only in case, as Linux allows, either name raises
 `PermissionError` rather than risk serving one secret as the other. A file over 64 KiB raises `FileTooLargeError` (an
 `OSError`); any other read failure raises the `OSError`, and a file that isn't a formatted value

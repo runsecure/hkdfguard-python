@@ -33,7 +33,7 @@ secrets = FilePerSecretCache("/etc/myapp/secrets", KeyFileTrust(unix_user_ids=[1
 ```
 
 A name is a file name - 1-255 ASCII letters, digits, `-`, `_` and `.`, neither starting nor ending with `.`, and not a Windows device name such as `CON` or `com1.txt` - and
-is looked up as the filesystem finds it; any other name, a missing or empty file and a missing folder
+matches ignoring ASCII case on every platform (`DB-PASSWORD` finds the file `db-password`, on Linux too); any other name, a missing or empty file and a missing folder
 return 0 and aren't remembered. A file copied under another name fails with
 `AuthenticationTagMismatchError`. The binding ignores ASCII case, so a name whose folder also holds a
 file differing from it only in case (Linux tells `db-password` and `DB-PASSWORD` apart) raises

@@ -386,6 +386,12 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **`invalidate` forgets every case spelling.** The collection keeps `conn` and `Conn` apart, and
   `invalidate("conn")` left `Conn` holding the value resolved before a rotation. It now forgets every
   spelling of the name that differs only in ASCII case.
+- **`FilePerSecretCache` matches names ignoring ASCII case on every platform**, as values are bound
+  and as .NET does: `DB-PASSWORD` finds the file `db-password` on Linux too. Every spelling shares one
+  cached value, where a filesystem that ignores case had one cached for each, without limit.
+- **A resolving collection can't cache one value once per spelling of its name.**
+  `ResolvingProtectedCacheCollection` keeps at most eight spellings (`MAX_CACHED_SPELLINGS`) that
+  differ only in ASCII case, forgetting the oldest; it kept every one.
 - **`ConfigurationKeyError` can be pickled**, so it crosses a process pool with its key, code and
   position.
 - **`FilePerSecretCache` refuses names that differ only in case.** A value is bound to its name
