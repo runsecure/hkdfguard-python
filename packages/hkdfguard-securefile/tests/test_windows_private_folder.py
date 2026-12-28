@@ -11,12 +11,21 @@ from pathlib import Path
 import pytest
 from hkdfguard.securefile import verify_private_folder
 from hkdfguard.securefile._private_folder import _extended_length, verify_windows
-from hkdfguard.securefile._win32 import ACCESS_ALLOWED_ACE_TYPE, FILE_ATTRIBUTE_REPARSE_POINT, INHERIT_ONLY_ACE, Ace, SecurityDescriptorInfo
+from hkdfguard.securefile._win32 import (
+    ACCESS_ALLOWED_ACE_TYPE,
+    ACCESS_DENIED_ACE_TYPE,
+    FILE_ATTRIBUTE_REPARSE_POINT,
+    INHERIT_ONLY_ACE,
+    Ace,
+    SecurityDescriptorInfo,
+)
 
 SYSTEM = "S-1-5-18"
 ADMINISTRATORS = "S-1-5-32-544"
 TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 OWNER_RIGHTS = "S-1-3-4"
+CREATOR_OWNER = "S-1-3-0"
+CREATOR_GROUP = "S-1-3-1"
 AUTHENTICATED_USERS = "S-1-5-11"
 USER = "S-1-5-21-1-2-3-1001"
 OTHER = "S-1-5-21-1-2-3-1002"
@@ -59,6 +68,25 @@ def test_a_folder_only_the_user_and_administrators_can_change_passes() -> None:
 @pytest.mark.parametrize("rights", [0x2, 0x4, 0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000, 0x10000000, 0x40000000, MODIFY])
 def test_the_folder_granting_anyone_else_a_way_to_change_it_is_refused(rights: int) -> None:
     refused(f"'{OUT}' grants ", {OUT: folder(USER, allow(AUTHENTICATED_USERS, rights))})
+
+
+@pytest.mark.parametrize("sid", [AUTHENTICATED_USERS, CREATOR_GROUP])
+@pytest.mark.parametrize("rights", [0x2, 0x100, 0x10000, 0x40000, 0x10000000, 0x40000000, MODIFY])
+def test_the_folder_granting_anyone_else_a_way_to_change_what_is_created_in_it_is_refused(rights: int, sid: str) -> None:
+    changed = {OUT: folder(USER, allow(sid, rights, INHERIT_ONLY_ACE))}
+    refused(f"'{OUT}' grants ", changed)
+    with pytest.raises(PermissionError, match=re.escape(f" to {sid}, on what is created in it. ")):
+        verify(changed)
+
+
+def test_an_entry_for_what_is_created_in_the_folder_that_cannot_be_evaluated_is_refused() -> None:
+    refused(f"'{OUT}' has an access control entry of type 0x05", {OUT: folder(USER, Ace(5, INHERIT_ONLY_ACE, MODIFY, None))})
+
+
+def test_the_folder_may_pass_on_full_control_to_the_trusted_and_read_to_anyone() -> None:
+    passed_on = [allow(sid, FULL_CONTROL, INHERIT_ONLY_ACE) for sid in (SYSTEM, ADMINISTRATORS, USER, OWNER_RIGHTS, CREATOR_OWNER)]
+    verify({OUT: folder(USER, *passed_on, allow(AUTHENTICATED_USERS, 0x1200A9, INHERIT_ONLY_ACE),
+                        Ace(ACCESS_DENIED_ACE_TYPE, INHERIT_ONLY_ACE, MODIFY, OTHER))})
 
 
 @pytest.mark.parametrize("rights", [0x40, 0x10000, 0x40000, 0x80000, 0x10000000])
@@ -107,7 +135,20 @@ def test_real_folders_pass_when_private_and_are_refused_once_everyone_may_modify
     out.mkdir()
     verify_private_folder(str(out))
 
-    subprocess.run(["icacls.exe", str(tmp_path), "/grant", "*S-1-1-0:M"], check=True, capture_output=True)
+    def icacls(*arguments: str) -> None:
+        subprocess.run(["icacls.exe", *arguments], check=True, capture_output=True)
+
+    icacls(str(out), "/grant", "*S-1-3-0:(OI)(CI)(IO)F")
+    verify_private_folder(str(out))
+
+    # Nothing on the folder itself, but every file written there would be Everyone's to change.
+    icacls(str(out), "/grant", "*S-1-1-0:(OI)(IO)M")
+    with pytest.raises(PermissionError, match=r"\(S-1-1-0\), on what is created in it"):
+        verify_private_folder(str(out))
+    icacls(str(out), "/remove", "*S-1-1-0")
+    verify_private_folder(str(out))
+
+    icacls(str(tmp_path), "/grant", "*S-1-1-0:M")
 
     with pytest.raises(PermissionError, match=r"\(S-1-1-0\)"):
         verify_private_folder(str(tmp_path))

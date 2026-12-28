@@ -369,7 +369,8 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   on a full disk, leaves the folder's last release as it was. The folder is refused with
   `PermissionError` if it is a symbolic link or junction, or if anyone but the user writing and
   administrators could change it or swap it for another. **On Windows that includes most folders made
-  directly under a drive's root**, which let every signed-in user modify them. A new folder is created `rwxr-xr-x` whatever the umask, and the files
+  directly under a drive's root**, which let every signed-in user modify them, and a folder whose permissions let anyone else
+  change only the files created in it. A new folder is created `rwxr-xr-x` whatever the umask, and the files
   are written and renamed relative to the folder opened, so a link swapped in meanwhile can't
   redirect them.
 - **Short writes to a stream are finished.** A raw pipe (`Popen(..., bufsize=0).stdin`) can take

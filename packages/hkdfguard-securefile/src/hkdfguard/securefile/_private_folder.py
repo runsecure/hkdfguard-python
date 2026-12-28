@@ -19,6 +19,9 @@ _WHAT = "The folder"
 
 # OWNER RIGHTS: whoever owns the folder, which is one of the trusted. os.mkdir(path, 0o700) grants it.
 _OWNER_RIGHTS = "S-1-3-4"
+# CREATOR OWNER: in an inherit-only entry, replaced by whoever creates the file, the user writing. (CREATOR
+# GROUP becomes that user's primary group, which can be every user of a domain, so it isn't trusted.)
+_CREATOR_OWNER = "S-1-3-0"
 _LONG_PATH = 248
 
 
@@ -35,9 +38,9 @@ def verify_private_folder(folder: str) -> str:
     again.
 
     On Windows: the folder and every folder above it are owned by the user, SYSTEM, Administrators or
-    TrustedInstaller; the folder grants no one else the right to change it or what is in it; no folder
-    above it grants anyone else the right to delete or rename what is in it, or to take control of it;
-    and none, the drive root aside, is a symbolic link, junction or other reparse point.
+    TrustedInstaller; the folder grants no one else the right to change it or what is in it, or is
+    created in it; no folder above it grants anyone else the right to delete or rename what is in it, or
+    to take control of it; and none, the drive root aside, is a symbolic link, junction or other reparse point.
 
     :param folder: an absolute path. On Linux and macOS it may hold no ``..``: after a symbolic link the
         system takes that as the parent of the link's target, so the folder checked need not be the one
@@ -68,7 +71,8 @@ def verify_windows(folder: str, user: str, get_security: Callable[[str], Securit
     for another, during the check or the writes that follow it, which are by path. Above the folder,
     creating new entries is allowed: it can't affect a folder that already exists. On the drive root
     Delete is ignored, since a root can't be deleted or renamed and a data drive's grants it to
-    Authenticated Users.
+    Authenticated Users. The folder's inherit-only entries are held to its rule too: they grant nothing on
+    the folder, but each file written there would take them.
 
     :param user: the SID of the user writing
     """
@@ -86,10 +90,21 @@ def verify_windows(folder: str, user: str, get_security: Callable[[str], Securit
             guarded = checks.GUARDED_RIGHTS | checks.WRITE_ATTRIBUTES
         else:
             guarded = checks.GUARDED_PARENT_RIGHTS if index > 0 else checks.GUARDED_ROOT_RIGHTS
-        why = checks.why_untrusted(security, item, guarded, trusted, account_name=account_name,
-                                   owners="this user, SYSTEM, Administrators or TrustedInstaller")
+        owners = "this user, SYSTEM, Administrators or TrustedInstaller"
+        why = checks.why_untrusted(security, item, guarded, trusted, account_name=account_name, owners=owners)
         if why is not None:
             raise _refused(folder, why)
+        if index == len(items) - 1:
+            why = checks.why_untrusted(_only_inherited(security), item, guarded, (*trusted, _CREATOR_OWNER), account_name=account_name,
+                                       owners=owners)
+            if why is not None:
+                raise _refused(folder, f"{why}, on what is created in it")
+
+
+def _only_inherited(security: SecurityDescriptorInfo) -> SecurityDescriptorInfo:
+    """``security`` with its inherit-only entries alone, as they apply to what is created in the folder."""
+    return replace(security, aces=tuple(replace(ace, flags=ace.flags & ~_win32.INHERIT_ONLY_ACE) for ace in security.aces
+                                        if ace.flags & _win32.INHERIT_ONLY_ACE))
 
 
 def _refused(folder: str, why: str) -> PermissionError:
