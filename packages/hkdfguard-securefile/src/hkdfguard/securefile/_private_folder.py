@@ -19,7 +19,9 @@ def verify_private_folder(folder: str) -> str:
     writable by neither its group nor others, with no access control list entry letting anyone else
     change it, and not a symbolic link. Every folder above it is held to the same rule, but for a
     root-owned sticky one such as /tmp, where nobody else can rename or remove what the user owns; and
-    a symbolic link on the way is followed only if root or the user owns it. Linux and macOS only.
+    a symbolic link on the way is followed only if root or the user owns it. The filesystem's kind isn't
+    checked, as :class:`TrustedFile` checks it: what is written is ciphertext, which a reader checks
+    again. Linux and macOS only.
 
     :param folder: an absolute path
     :returns: the path it resolves to, which holds no symbolic link
@@ -37,8 +39,12 @@ def verify(folder: str, effective_user_id: int, get_status: Callable[[str], Unix
     if named is not None and named.type is UnixFileType.SYMBOLIC_LINK:
         raise PermissionError(f"'{folder}' is a symbolic link: write to the folder itself.")
 
-    def above(path: str) -> UnixFileStatus | None:
+    def status_of(path: str) -> UnixFileStatus | None:
         status = get_status(path)
+        return None if status is None else replace(status, filesystem=None)
+
+    def above(path: str) -> UnixFileStatus | None:
+        status = status_of(path)
         if status is not None and status.type is UnixFileType.DIRECTORY and status.owner_id == 0 and status.mode & _STICKY:
             return replace(status, mode=status.mode & ~(UnixFileStatus.GROUP_WRITE | UnixFileStatus.OTHER_WRITE), acl_write_grants=())
         return status
@@ -46,7 +52,7 @@ def verify(folder: str, effective_user_id: int, get_status: Callable[[str], Unix
     trust = KeyFileTrust(unix_user_ids=[effective_user_id])
     resolved = UnixKeyFileChecks.resolve(folder, trust, above, get_link, expected_type=UnixFileType.DIRECTORY, what=_WHAT)
     assert resolved is not None  # a missing path raises unless allow_missing
-    status = get_status(resolved)
+    status = status_of(resolved)
     if status is None:
         raise FileNotFoundError(f"{_WHAT} '{folder}' was not found.")
     # The folder itself has no sticky allowance: it is where the files go.

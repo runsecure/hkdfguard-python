@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from hkdfguard.securefile import verify_private_folder
+from hkdfguard.securefile._filesystem import FilesystemKind, UnreliableFilesystem
 from hkdfguard.securefile._macos_acl import AclWriteGrant
 from hkdfguard.securefile._private_folder import verify
 from hkdfguard.securefile._unix import UnixFileStatus, UnixFileType
@@ -61,6 +63,13 @@ def test_a_link_on_the_way_is_followed_when_root_owns_it() -> None:
 def test_a_folder_someone_else_could_change_is_refused(files: Files, folder: str, why: str) -> None:
     with pytest.raises(PermissionError, match=why):
         files.verify(folder)
+
+
+def test_a_folder_written_into_may_be_on_a_network_filesystem() -> None:
+    files = Files()
+    nfs = UnreliableFilesystem(FilesystemKind.NETWORK, "nfs")
+    files.entries = {path: replace(status, filesystem=nfs) for path, status in files.entries.items()}
+    assert files.verify(OUT) == OUT
 
 
 def test_a_missing_folder_is_not_found() -> None:

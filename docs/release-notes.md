@@ -251,8 +251,10 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   refused**; remove it with `setfacl -x`. On Linux and macOS the opened file is then matched to the
   checked one (device, inode, owner and mode), and is opened without blocking, so a FIFO swapped in
   can't hang the read. A path that names a file as a folder (`/etc/app/key/`) is refused, as the
-  kernel refuses it. The checks trust what the filesystem reports: keep these files off NFS, SMB and
-  FUSE mounts, whose NFSv4 ACLs and ownership the checks can't vouch for.
+  kernel refuses it. **A file on NFS, SMB, a virtual machine's shared folder, or a
+  macOS volume that ignores ownership is now refused**, since the owners and modes shown there can't be
+  relied on. So is one on a FUSE filesystem or macOS volume, such as a disk image, that anyone but root
+  or a trusted user mounted.
 
 - **Windows `TrustedFile` checks a path's form before looking it up.** A UNC path holding a short
   name (`\\server\share\x~1`) went to `GetLongPathNameW`, which contacts the server, before UNC
