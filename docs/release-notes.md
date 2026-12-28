@@ -221,7 +221,9 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   a failed tag. Managed keys (`InMemoryCryptoProvider.create`, `PipelineDataProtector`) are generated
   straight into their `bytearray`, from `/dev/urandom` or `BCryptGenRandom`, rather than through an
   immutable `bytes`. A value's version longer than 11 characters is `EncryptedFormatError`, where a
-  raised `max_encrypted_length` let `int()` raise its own `ValueError`.
+  raised `max_encrypted_length` let `int()` raise its own `ValueError`. Closing a managed key or a
+  `PipelineDataProtector` while another thread is encrypting or decrypting with it zeroes the key when
+  the last such call ends, not under it; `close()` does not wait.
 
 - **AWS and Azure responses must be for the secret asked for.** The caches and pipeline writers
   check the response's secret name (Secrets Manager's `Name`, exactly; the name in Key Vault's

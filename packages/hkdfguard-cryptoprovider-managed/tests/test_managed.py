@@ -284,6 +284,84 @@ def test_session_concurrent_operations_each_round_trip_under_their_own_nonce() -
     assert len(nonces) == 2400
 
 
+class PausedCipher:
+    """A cipher that keeps the caller's key buffer rather than a copy, as ``cryptography`` may, and
+    stops inside each operation until told to go on, noting what the key then holds."""
+
+    def __init__(self, key: bytearray) -> None:
+        self._key = key
+        self.entered = threading.Event()
+        self.go_on = threading.Event()
+        self.key_used: bytes | None = None
+
+    def encrypt_into(self, _nonce: bytes, _data: memoryview, _aad: memoryview, _output: memoryview) -> None:
+        self.entered.set()
+        assert self.go_on.wait(10)
+        self.key_used = bytes(self._key)
+
+    decrypt_into = encrypt_into
+
+
+@pytest.mark.parametrize("operation", ["encrypt", "decrypt"])
+def test_session_close_zeroes_the_key_only_once_no_operation_is_using_it(operation: str) -> None:
+    dek = os.urandom(32)
+    cipher = AesGcmCryptoSession(bytearray(dek))
+    paused = PausedCipher(cipher._key_buffer)
+    cipher._aes = paused  # type: ignore[assignment]
+
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(cipher.encrypt, bytearray(4), bytearray(32)) if operation == "encrypt" else pool.submit(cipher.decrypt, bytes(32), bytearray(4))
+        try:
+            assert paused.entered.wait(10)
+            cipher.close()  # returns without waiting
+            assert cipher.closed
+            assert cipher.try_encrypt(bytearray(4), bytearray(32)) is None
+            assert cipher._key_buffer == dek
+        finally:
+            paused.go_on.set()
+        running.result(10)
+
+    assert paused.key_used == dek
+    assert cipher._key_buffer == bytearray(32)
+
+
+@pytest.mark.parametrize("algorithm", list(AeadAlgorithm))
+def test_pipeline_close_leaves_a_running_encrypts_key_until_it_finishes(algorithm: AeadAlgorithm) -> None:
+    protector = PipelineDataProtector(TestFormatProvider(), 1, algorithm)
+    session = protector._session
+    assert session is not None
+    key = bytes(session._key_buffer)
+    paused = PausedCipher(session._key_buffer)
+    session._aes = paused  # type: ignore[assignment]
+
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(protector.encrypt, "value", "name")
+        try:
+            assert paused.entered.wait(10)
+            protector.close()
+        finally:
+            paused.go_on.set()
+        running.result(10)
+
+    assert paused.key_used == key
+    assert session._key_buffer == bytearray(32)
+    assert protector._key_buffer == bytearray(32)
+
+
+def test_session_failed_operations_dont_keep_the_key_past_close() -> None:
+    cipher = session()
+    with pytest.raises(ValueError, match="too small"):
+        cipher.encrypt(bytearray(4), bytearray(4))
+    with pytest.raises(ValueError, match="too short"):
+        cipher.decrypt(bytes(4), bytearray(4))
+    with pytest.raises(AuthenticationTagMismatchError):
+        cipher.decrypt(bytes(40), bytearray(12))
+
+    cipher.close()
+
+    assert cipher._key_buffer == bytearray(32)
+
+
 # --- InMemoryCryptoProvider -------------------------------------------------------------------
 
 

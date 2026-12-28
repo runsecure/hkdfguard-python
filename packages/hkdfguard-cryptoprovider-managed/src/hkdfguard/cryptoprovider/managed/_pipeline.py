@@ -94,7 +94,8 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
     alongside the DEK, since neither the key file nor an envelope records the algorithm.
 
     close zeroes the DEK, the session's key and the DEK's base64 form; any use afterwards raises
-    :class:`ObjectClosedError`."""
+    :class:`ObjectClosedError`. An encrypt or decrypt already running on another thread completes,
+    and the key it uses is zeroed as it finishes."""
 
     def __init__(self, format_provider: EncryptedFormatProvider, key_version: int,
                  algorithm: AeadAlgorithm = AeadAlgorithm.AES_256_GCM) -> None:
@@ -298,5 +299,8 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
             if session is None:
                 return
             session.close()
-            ArrayUtility.zero_memory(self._dek)
+            # An AES-256-GCM session is keyed with this very buffer, and zeroes it once no operation
+            # is using it: zeroing it here would do so under one.
+            if self._dek is not session._key_buffer:
+                ArrayUtility.zero_memory(self._dek)
             ArrayUtility.zero_memory(self._base64)

@@ -122,11 +122,13 @@ class AeadCryptoSession:
     seal into the same layout, ``nonce(12) || ciphertext || tag(16)``, with a random nonce per
     encryption. Held for a while - by an in-memory provider, or by the pipeline protector for its
     whole lifetime - then closed, zeroing the key. ``cryptography``'s cipher object keeps its own copy
-    of the key, which that zeroing doesn't reach; closing releases the cipher holding it.
+    of the key, which that zeroing doesn't reach; closing releases the cipher holding it. Nothing
+    here depends on that copy: the key is zeroed only once no operation is using it.
 
     Thread-safe: ``cryptography``'s AEAD objects keep no per-operation state between calls, so one
-    instance serves concurrent operations. An operation that started before close completes on the
-    cipher it captured; one starting after close is refused. Plaintext is read from and written to
+    instance serves concurrent operations. An operation that started before close completes under
+    the key, which the last of them to finish then zeroes; one starting after close is refused, and
+    close never waits. Plaintext is read from and written to
     the caller's buffers directly (``encrypt_into``/``decrypt_into``), so this code makes no
     immutable copy of it. What the cipher library does with the bytes inside a call is its own.
     """
@@ -149,6 +151,9 @@ class AeadCryptoSession:
         self.budget: Final = budget if budget is not None else EncryptionBudget()
         self._logger = logger
         self._aes: AESGCM | ChaCha20Poly1305 | None = cipher(key)
+        # 1 while the session is open, plus one per operation in flight. close takes the 1 away;
+        # whoever takes the last zeroes the key, so it is never zeroed under a cipher that might read it.
+        self._references = 1
         self._lock = threading.Lock()
 
     @property
@@ -159,6 +164,19 @@ class AeadCryptoSession:
     @property
     def closed(self) -> bool:
         return self._aes is None
+
+    def _enter(self) -> AESGCM | ChaCha20Poly1305 | None:
+        # The cipher, for one operation that ends with _exit; None once closed.
+        with self._lock:
+            if self._aes is not None:
+                self._references += 1
+            return self._aes
+
+    def _exit(self) -> None:
+        with self._lock:
+            self._references -= 1
+            if self._references == 0:
+                ArrayUtility.zero_memory(self._key)
 
     def encrypt(self, plaintext: WritableBuffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
         written = self.try_encrypt(plaintext, result, aad=aad)
@@ -174,7 +192,7 @@ class AeadCryptoSession:
 
         :returns: the number of bytes written to ``result`` (layout: nonce | ciphertext | tag)
         """
-        aes = self._aes
+        aes = self._enter()
         if aes is None:
             return None
 
@@ -207,6 +225,7 @@ class AeadCryptoSession:
                 aes.encrypt_into(nonce, source, memoryview(aad), output[NONCE_SIZE:total])
                 return total
         finally:
+            self._exit()
             ArrayUtility.zero_memory(plaintext)
 
     def decrypt(self, ciphertext: Buffer, result: WritableBuffer, *, aad: Buffer = b"") -> int:
@@ -217,10 +236,15 @@ class AeadCryptoSession:
 
     def try_decrypt(self, ciphertext: Buffer, result: WritableBuffer, *, aad: Buffer = b"") -> int | None:
         """Decrypts, unless this session is closed - then returns ``None``, having done nothing."""
-        aes = self._aes
+        aes = self._enter()
         if aes is None:
             return None
+        try:
+            return self._decrypt_with(aes, ciphertext, result, aad)
+        finally:
+            self._exit()
 
+    def _decrypt_with(self, aes: AESGCM | ChaCha20Poly1305, ciphertext: Buffer, result: WritableBuffer, aad: Buffer) -> int:
         telemetry = HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED
         source = memoryview(ciphertext).cast("B")
         with telemetry.start_span(SpanNames.CryptoProviderManaged.DECRYPT) as span:
@@ -250,12 +274,13 @@ class AeadCryptoSession:
 
     def close(self) -> None:
         """Releases the cipher, and with it ``cryptography``'s own copy of the key, and zeroes this
-        session's key buffer. Safe to call more than once."""
+        session's key buffer - at once, or as the last operation already using it finishes, which this
+        doesn't wait for. Safe to call more than once."""
         with self._lock:
             if self._aes is None:
                 return
             self._aes = None
-            ArrayUtility.zero_memory(self._key)
+        self._exit()
 
 
 class AesGcmCryptoSession(AeadCryptoSession):
