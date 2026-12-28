@@ -67,6 +67,12 @@ _NON_ALPHANUMERIC: Final = re.compile(r"[^A-Za-z0-9]+")
 _CAMEL_BOUNDARY: Final = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _WHITESPACE: Final = re.compile(r"\s+")
 _METHODS: Final = ("get", "put", "post", "delete", "patch")
+# What the spec may put where no escaping protects it. The version goes into a comment heading every
+# file, and a path into docstrings and string literals: a newline in the version would start a line
+# of code, a quote in a path could end a string. Vault's own paths use these characters and no others
+# ("/{kv_v2_mount_path}/^.*$" among them).
+_SPEC_VERSION: Final = re.compile(r"[0-9A-Za-z.+-]{1,32}")
+_SPEC_PATH: Final = re.compile(r"/[/A-Za-z0-9_{}.\-^*$+]*")
 _SCHEMA_PREFIX: Final = "#/components/schemas/"
 _WIDTH: Final = 150
 # Prose the spec writes with typographic characters, in ASCII.
@@ -124,11 +130,17 @@ class OpenApiSpec:
     def read(root: Any) -> OpenApiSpec:
         """Reads the document root.
 
-        :raises ValueError: an operation lacks an id or tag, or uses something the generator doesn't handle
+        :raises ValueError: an operation lacks an id or tag, or uses something the generator doesn't
+            handle; the version isn't letters, digits, '.', '+' and '-' (at most 32); or a path holds a
+            character Vault's paths don't
         """
         version = _string(_member(root, "info"), "version")
+        if version is None or _SPEC_VERSION.fullmatch(version) is None:
+            raise ValueError(f"The spec's info.version {version!r} isn't a version: at most 32 letters, digits, '.', '+' and '-'.")
         operations: list[Operation] = []
         for path, item in _members(_member(root, "paths")).items():
+            if _SPEC_PATH.fullmatch(path) is None:
+                raise ValueError(f"The spec's path {path!r} holds a character Vault's paths don't: only letters, digits and /_{{}}.-^*$+.")
             shared = _parameters(item)
             for method, operation in _members(item).items():
                 if method not in _METHODS:
@@ -150,7 +162,7 @@ class OpenApiSpec:
                     _bool(operation, "x-vault-sudo") or _bool(item, "x-vault-sudo"),
                     every, _request_schema(operation_id, operation), _response_schema(operation)))
         schemas = _members(_member(_member(root, "components"), "schemas"))
-        return OpenApiSpec(version or "", operations, schemas)
+        return OpenApiSpec(version, operations, schemas)
 
 
 def ref_name(schema: Any) -> str | None:
@@ -538,7 +550,7 @@ def _method(operation: Operation, schemas: set[str]) -> str:  # noqa: PLR0912, P
     summary = operation.summary or description or operation.path_description
     if operation.summary is None:
         description = None
-    remarks = f"``{operation.method} /v1{operation.path}``" + (" with ``list=true``" if lists else "") + "."
+    remarks = f"``{operation.method} /v1{doc(operation.path)}``" + (" with ``list=true``" if lists else "") + "."
     if description is not None:
         remarks += " " + doc(description)
     if operation.unauthenticated:
@@ -561,7 +573,7 @@ def _method(operation: Operation, schemas: set[str]) -> str:  # noqa: PLR0912, P
 
     name = method_name(operation)
     return_type = f"VaultResponse[{response_type}] | None"
-    summary_doc = doc(summary) if summary else f"{operation.method} /v1{operation.path}."
+    summary_doc = doc(summary) if summary else f"{operation.method} /v1{doc(operation.path)}."
 
     statements = []
     if request_type is not None:
@@ -789,7 +801,9 @@ def _model(name: str, schema: Any, sent_by: list[Operation], returned_by: list[O
         properties.append(_Property(json_name, unique, type_of(f"{name}.{json_name}", member, is_request), is_request and json_name in required,
                                     _bool(member, "deprecated"), member))
 
-    code = [f"@dataclass(frozen=True, kw_only=True, slots=True)\nclass {type_name}(VaultModel):\n"]
+    # repr=False: VaultModel's repr names the fields set, never their values - a credential or a
+    # secret's data, which logging a model or a response would otherwise write out.
+    code = [f"@dataclass(frozen=True, kw_only=True, slots=True, repr=False)\nclass {type_name}(VaultModel):\n"]
     code.append(docstring(_model_summary(name, schema, sent_by, returned_by), "    "))
     if properties:
         code.append("\n")

@@ -5,9 +5,10 @@ account run on Windows only. test_trusted_key_file.py runs the rules against rea
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 import pytest
-from hkdfguard.securefile import KeyFileTrust
+from hkdfguard.securefile import KeyFileTrust, TrustedFile, _win32
 from hkdfguard.securefile._win32 import (
     ACCESS_ALLOWED_ACE_TYPE,
     ACCESS_DENIED_ACE_TYPE,
@@ -85,6 +86,7 @@ def test_trusted_principals_refuse_broad_groups(sid: str) -> None:
 @pytest.mark.parametrize("sid", [
     "S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-4", "S-1-5-7",  # Everyone, Authenticated Users, Users, Interactive, Anonymous
     "S-1-5-32-546", "S-1-15-2-1", "S-1-5-2", "S-1-5-6", "S-1-5-32-555", "S-1-3-0", "S-1-3-4",  # Guests ... Owner Rights
+    "S-1-5-80-0", "S-1-5-13", "S-1-5-64-10", "S-1-18-1",  # All Services, Terminal Server User, NTLM Authentication, asserted identity
 ])
 def test_the_broad_groups_include_the_ones_every_account_or_service_is_in(sid: str) -> None:
     assert sid in WindowsKeyFileChecks.NEVER_TRUSTED
@@ -330,3 +332,67 @@ def test_on_windows_invalid_sddl_is_refused() -> None:
 
     with pytest.raises(ValueError, match="Invalid SDDL"):
         _win32.security_descriptor_from_sddl("not SDDL")
+
+
+# --- What TrustedFile does before its checks pass (L10) ------------------------------------------------
+
+
+class _Win32Calls:
+    """Stands in for the Win32 calls TrustedFile makes on Windows, recording each; GetFullPathNameW
+    alone is string work, so it alone answers."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, drive: int = 3) -> None:
+        self.calls: list[str] = []
+        win32 = _win32
+
+        def record(name: str, result: object = None) -> Any:
+            def call(*arguments: object) -> object:
+                self.calls.append(name)
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            return call
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(win32, "absolute_path", lambda path: path)
+        monkeypatch.setattr(win32, "expand_short_names", record("GetLongPathNameW", "C:\\keys\\v1.key"))
+        monkeypatch.setattr(win32, "drive_type", record("GetDriveTypeW", drive))
+        monkeypatch.setattr(win32, "canonical_sid", lambda sid: sid)
+        monkeypatch.setattr(win32, "account_name", lambda sid: None)
+        monkeypatch.setattr(win32, "security_descriptor_of", record("GetNamedSecurityInfoW", PermissionError("folder refused")))
+        monkeypatch.setattr(win32, "file_attributes", record("GetFileAttributesW", 0))
+        monkeypatch.setattr(win32, "open_file", record("CreateFileW", FileNotFoundError("missing")))
+
+
+@pytest.mark.parametrize("path", ["\\\\attacker\\share\\x~1\\v1.key", "//attacker/share/x~1/v1.key", "\\\\?\\UNC\\attacker\\s\\v1.key",
+                                  "\\\\.\\pipe\\x~1"])
+def test_a_unc_or_device_path_is_refused_before_anything_looks_it_up(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    calls = _Win32Calls(monkeypatch)
+    with pytest.raises(PermissionError, match="UNC or device path"):
+        TrustedFile.read(path, KeyFileTrust.ADMINISTRATORS_ONLY, 16)
+    with pytest.raises(PermissionError, match="UNC or device path"):
+        TrustedFile.require_local_path(path)
+    assert calls.calls == []
+
+
+def test_a_network_drive_is_refused_before_its_short_names_are_expanded(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _Win32Calls(monkeypatch, drive=4)  # DRIVE_REMOTE
+    with pytest.raises(PermissionError, match="Network drive"):
+        TrustedFile.read("Z:\\keys\\x~1\\v1.key", KeyFileTrust.ADMINISTRATORS_ONLY, 16)
+    assert calls.calls == ["GetDriveTypeW"]
+
+
+def test_the_folders_are_checked_before_the_file_is_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A missing file in a folder that isn't trusted is refused, as a present one is - not reported missing.
+    calls = _Win32Calls(monkeypatch)
+    with pytest.raises(PermissionError, match="folder refused"):
+        TrustedFile.read("C:\\keys\\v1~1.key", KeyFileTrust.ADMINISTRATORS_ONLY, 16)
+    assert calls.calls == ["GetDriveTypeW", "GetLongPathNameW", "GetNamedSecurityInfoW"]
+
+
+def test_require_local_path_accepts_a_local_fixed_drive_and_elsewhere_does_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    if sys.platform != "win32":
+        TrustedFile.require_local_path("\\\\attacker\\share")  # Linux and macOS check when the file is read
+    calls = _Win32Calls(monkeypatch)
+    TrustedFile.require_local_path("C:\\keys")
+    assert calls.calls == ["GetDriveTypeW"]

@@ -10,7 +10,7 @@ from azure.core.exceptions import ResponseNotReadError
 from azure.core.pipeline import PipelineRequest, PipelineResponse
 from azure.core.pipeline.policies import HTTPPolicy
 from azure.core.rest import HttpRequest, HttpResponse
-from hkdfguard.cache import ResponseBody
+from hkdfguard.cache import InvalidSecretDataError, ResponseBody, SecretJsonBody
 
 CAPTURE_OPTION: Final = "hkdfguard_pipeline_secret_capture"
 """The per-request keyword a read's :class:`Capture` travels under: passed to
@@ -46,7 +46,9 @@ class SecretCapturePolicy(HTTPPolicy[HttpRequest, HttpResponse]):
     even with ``logging_enable``. A 200's body is then read, decompressed, through ``iter_bytes`` into
     :class:`~hkdfguard.cache.SecretJsonBody`'s bytearray by the capture's take, and the response's
     content replaced by the body with ``value`` blanked, which is what SecretClient deserializes. Any
-    other status is read in full, as azure-core would have read it, for SecretClient's error handling.
+    other status is read in full, as azure-core would have read it, for SecretClient's error handling -
+    with any top-level ``value`` blanked, since the error SecretClient raises quotes the body, and a
+    body that isn't a JSON object replaced by nothing.
 
     Not erased, because Python can't: each chunk ``iter_bytes`` yields is an immutable ``bytes``
     copied into the bytearray and then dropped, but never zeroed; a transport that buffers the body
@@ -63,6 +65,7 @@ class SecretCapturePolicy(HTTPPolicy[HttpRequest, HttpResponse]):
         http_response = response.http_response
         if http_response.status_code != 200:
             http_response.read()
+            _replace_content(http_response, _redact_refusal(http_response.content))
             return response
 
         try:
@@ -91,6 +94,35 @@ def _streamed(request: PipelineRequest[HttpRequest]) -> Capture | None:
 
     context.options["stream"] = True
     return capture
+
+
+def _redact_refusal(body: bytes) -> bytes:
+    # A refusal's body as SecretClient may quote it: azure-core's HttpResponseError appends up to 2 KiB
+    # of it to its message, which gets logged. Key Vault's own errors ({"error":{"code":...}}) pass
+    # unchanged; a top-level "value" - a hostile endpoint's 203 carrying the secret, say - is blanked
+    # and dropped; anything that isn't a JSON object, which can't be redacted, is dropped whole.
+    if not body:
+        return body
+    try:
+        return SecretJsonBody.capture(body, _DISCARD, "value")
+    except InvalidSecretDataError:
+        return b""
+
+
+class _Discard:
+    # Takes a refusal's value and keeps none of it: SecretJsonBody zeroes it once handed over.
+
+    def set_bytes(self, plaintext: object) -> None:
+        pass
+
+    def set_key_bytes(self, key: str, plaintext: object) -> None:
+        pass
+
+    def set_bytes_with_json_keys(self, plaintext: object) -> None:
+        pass
+
+
+_DISCARD: Final = _Discard()
 
 
 def _body_of(response: HttpResponse) -> bytes | _ChunkReader:

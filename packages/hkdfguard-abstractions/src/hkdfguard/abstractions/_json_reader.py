@@ -63,9 +63,19 @@ class JsonReader:
     """The deepest nesting of objects and arrays read."""
 
     def __init__(self, json: Buffer, length: int | None = None) -> None:
-        """A reader over ``json[0:length]`` - all of it when ``length`` is ``None``."""
+        """A reader over ``json[0:length]`` - all of it when ``length`` is ``None``.
+
+        :raises TypeError: ``length`` isn't an int
+        :raises ValueError: ``length`` is negative or longer than ``json``
+        """
         self._json = memoryview(json).cast("B")
-        self._end = len(self._json) if length is None else length
+        if length is None:
+            length = len(self._json)
+        elif isinstance(length, bool) or not isinstance(length, int):
+            raise TypeError(f"length must be an int; it is {type(length).__name__}.")
+        elif not 0 <= length <= len(self._json):
+            raise ValueError(f"length {length} is outside the {len(self._json)}-byte buffer.")
+        self._end = length
         # Whether each open container is an object (True) or an array.
         self._containers: list[bool] = []
         self._position = 0

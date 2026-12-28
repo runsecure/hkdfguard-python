@@ -92,6 +92,72 @@ def test_prose_cant_break_out_of_its_docstring() -> None:
     assert files["_secrets_api.py"].isascii()
 
 
+# A string that would end any string, docstring or comment it were written into as it is, and then run code.
+_HOSTILE = 'x"""\n__import__("os").system("id")\n#\'\'\' \\ \u2019 \u00e9 ${x} ; """'
+
+
+def _every_field(text: str) -> str:
+    """A spec with ``text`` in every field the generator accepts any text in: the prose, the names
+    that become identifiers, the defaults and enum values that become literals or docstring text."""
+    mount = {"name": "kv_mount_path", "in": "path", "required": True, "schema": {"type": "string", "default": text}}
+    query = {"name": text, "in": "query", "description": text, "schema": {"type": "string", "default": text, "enum": [text]}}
+    name = {"name": "name", "in": "path", "required": True, "description": text, "schema": {"type": "string"}}
+    model = "Thing" + text
+    return json.dumps({"openapi": "3.0.2", "info": {"title": text, "version": "1.0.0"}, "paths": {
+        "/{kv_mount_path}/things/{name}": {
+            "description": text, "parameters": [mount, name],
+            "post": {"operationId": "thing-write-" + text, "tags": ["secrets"], "summary": text, "description": text,
+                     "parameters": [query], "requestBody": json_body(model),
+                     "responses": {"200": {"content": {"application/json": {"schema": ref(model)}}}}},
+        },
+    }, "components": {"schemas": {model: {"type": "object", "description": text, "required": [text], "properties": {
+        text: {"type": "string", "description": text, "default": text, "enum": [text], "format": "duration"},
+    }}}}})
+
+
+def _shape(source: str) -> str:
+    """``source``'s syntax tree with every string and every name made the same: what code it is,
+    not what it says or what it calls things."""
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            node.value = "s"
+        for attribute in ("id", "attr", "arg", "name", "asname", "module"):
+            if isinstance(getattr(node, attribute, None), str):
+                setattr(node, attribute, "n")
+    return ast.dump(tree)
+
+
+def test_hostile_text_in_any_field_only_changes_strings_and_names_never_the_code() -> None:
+    benign = generator.generate(_every_field("plain"), None)
+    hostile = generator.generate(_every_field(_HOSTILE), None)
+    assert sorted(benign) == sorted(hostile)
+    for name in benign:
+        assert _shape(hostile[name]) == _shape(benign[name]), name
+    # And the text did get in: as strings, docstrings and names, which is all it may be.
+    assert "__import__" in hostile["_secrets_api.py"] and "__import__" in hostile["schema.py"]
+
+
+@pytest.mark.parametrize("version", ["1.0\nimport os", "1.0 # x", "x" * 33, "", None], ids=["newline", "space", "too-long", "empty", "missing"])
+def test_a_version_that_isnt_one_is_refused(version: str | None) -> None:
+    info: dict[str, Any] = {"title": "test"} if version is None else {"title": "test", "version": version}
+    document = json.dumps({"openapi": "3.0.2", "info": info, "paths": {"/a": {"get": operation("a-read")}}, "components": {"schemas": {}}})
+    with pytest.raises(ValueError, match=r"info\.version"):
+        generator.generate(document, None)
+
+
+@pytest.mark.parametrize("path", ['/a"""b', "/a\nb", "/a b", "/a\\b", "/a'b", "a", "/caf\u00e9"])
+def test_a_path_with_a_character_vaults_paths_dont_use_is_refused(path: str) -> None:
+    with pytest.raises(ValueError, match="holds a character Vault's paths don't"):
+        generator.generate(spec({path: {"get": operation("a-read")}}), None)
+
+
+def test_every_model_is_generated_without_a_dataclass_repr() -> None:
+    files = generator.generate(spec({"/a": {"post": operation("thing-write", requestBody=json_body("ThingWriteRequest"))}},
+                                    {"ThingWriteRequest": {"type": "object", "properties": {"secret": {"type": "string"}}}}), None)
+    assert "@dataclass(frozen=True, kw_only=True, slots=True, repr=False)\nclass ThingWriteRequest(VaultModel):" in files["schema.py"]
+
+
 def test_an_operation_overrides_a_path_parameter_and_its_first_2xx_response_types_it() -> None:
     shared = {"name": "name", "in": "path", "description": "shared", "schema": {"type": "string"}}
     own = {"name": "name", "in": "path", "description": "its own", "schema": {"type": "string"}}

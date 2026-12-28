@@ -2,8 +2,8 @@
 
 
 class CryptographicError(Exception):
-    """A cryptographic operation failed: a key wrapper could not reveal a key, a key is suspended or
-    over its encryption limit, or a native KMS call returned an error."""
+    """A cryptographic operation failed: a key is suspended or over its encryption limit, or a
+    native library call returned an error."""
 
 
 class AuthenticationTagMismatchError(CryptographicError):
@@ -16,10 +16,11 @@ class AuthenticationTagMismatchError(CryptographicError):
 
 
 class EncryptionLimitReachedError(CryptographicError):
-    """A key has performed as many encryptions as its cipher safely allows; rotate it. Decryption still
-    works. Raised when an AES-GCM key's encryption budget runs out, and when a key file passes its
-    maximum age (:meth:`KeyRingBuilder.with_key_file_max_age_days`). A :class:`CryptographicError`,
-    so code that catches every cryptographic failure still catches it."""
+    """A key can no longer encrypt; rotate it. Decryption still works. Raised when a managed key's
+    encryption budget runs out, and when a native key passes its policy's limits (its encryption
+    count, or ``encrypt_max_age_seconds``). A key ring holding the key as its current ephemeral
+    version rotates early when it sees this; the call that saw it still raises. A
+    :class:`CryptographicError`, so code that catches every cryptographic failure still catches it."""
 
 
 class EncryptedFormatError(ValueError):
@@ -27,10 +28,15 @@ class EncryptedFormatError(ValueError):
 
 
 class InvalidKeyFileError(OSError):
-    """A key file was read, but does not hold a wrapped key: it is empty, too short or too long, holds
-    what looks like an unwrapped key, or is the right size but not a valid wrapped payload - .NET's
-    ``InvalidDataException`` from ``ReadKeyFileAsync``. An ``OSError``, so code that handles every way
-    a key file can fail to load still catches it."""
+    """A key file was opened, but does not hold a wrapped key: it is empty, the wrong size, holds what
+    looks like an unwrapped key, or is not a valid wrapped payload - .NET's ``InvalidDataException``.
+    An ``OSError``, so code that handles every way a key file can fail to load still catches it."""
+
+
+class PlatformNotSupportedError(RuntimeError):
+    """What was asked for needs something this process doesn't have: a key file or a native ephemeral
+    key from a crypto provider factory without a native library, or an algorithm the platform has
+    no implementation of - .NET's ``PlatformNotSupportedException``."""
 
 
 class ObjectClosedError(RuntimeError):

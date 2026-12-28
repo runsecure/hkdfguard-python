@@ -8,6 +8,9 @@ from typing import Final
 
 _NANOS_PER_UNIT: Final = {"ns": 1, "us": 1_000, "µs": 1_000, "μs": 1_000, "ms": 1_000_000, "s": 1_000_000_000, "m": 60_000_000_000,
                           "h": 3_600_000_000_000}
+# The messages never quote the value: it may come from an environment variable that holds something
+# else by mistake, and the message gets logged.
+_NOT_A_DURATION: Final = "Not a duration, e.g. 1h30m or 300ms."
 # What a timedelta holds, in nanoseconds.
 _MAX_NANOS: Final = (timedelta.max.days * 86_400 + timedelta.max.seconds) * 1_000_000_000 + timedelta.max.microseconds * 1_000
 
@@ -28,7 +31,7 @@ def parse_go_duration(value: str) -> timedelta:
     if s == "0":
         return timedelta(0)
     if not s:
-        raise ValueError(f"Invalid duration '{value}'.")
+        raise ValueError(_NOT_A_DURATION)
 
     nanoseconds = Decimal(0)
     i = 0
@@ -38,22 +41,22 @@ def parse_go_duration(value: str) -> timedelta:
             i += 1
         number = s[start:i]
         if not number or number == "." or number.count(".") > 1:
-            raise ValueError(f"Invalid duration '{value}'.")
+            raise ValueError(_NOT_A_DURATION)
 
         unit_start = i
         while i < len(s) and not (s[i].isascii() and s[i].isdigit()) and s[i] != ".":
             i += 1
         unit = s[unit_start:i]
         if not unit:
-            raise ValueError(f"Missing unit in duration '{value}'.")
+            raise ValueError("A number in the duration has no unit, e.g. 30s.")
         per_unit = _NANOS_PER_UNIT.get(unit)
         if per_unit is None:
-            raise ValueError(f"Unknown unit '{unit}' in duration '{value}'.")
+            raise ValueError("The duration has a unit other than ns, us, ms, s, m or h.")
         nanoseconds += Decimal("0" + number if number.startswith(".") else number) * per_unit
 
     nanos = int(nanoseconds)
     if nanos > _MAX_NANOS:
-        raise ValueError(f"The duration '{value}' is too long.")
+        raise ValueError("The duration is longer than a timedelta holds.")
     duration = timedelta(microseconds=nanos // 1_000)
     return -duration if negative else duration
 

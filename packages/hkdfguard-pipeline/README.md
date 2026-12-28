@@ -15,11 +15,15 @@ import hkdfguard.pipeline
 ```
 
 A provisioning pipeline runs before a durable KEK exists. It reads the secrets an application needs
-from a secret store, encrypts each one at once with an `AesGcmPipelineDataProtector` (one in-memory
-key, no key ring), keeps only the ciphertext, and writes one file per secret into a folder - the
-folder `FilePerSecretCache` (`hkdfguard-cache`) reads at runtime. The protector's key is then handed
-to the native platform's wrap process (`get_key_as_base64()`, on standard input) and registered on
-the application's key ring at the protector's version.
+from a secret store, encrypts each one at once with a `PipelineDataProtector` (one DEK generated in
+memory, used with one algorithm - AES-256-GCM or ChaCha20-Poly1305 - and no key ring), keeps only
+the ciphertext, and writes one file per secret into a folder - the folder `FilePerSecretCache`
+(`hkdfguard-cache`) reads at runtime. The protector's DEK is then piped to `hkdfguard wrap
+--dek-stdin` on the host (or to `hkdfguard seal-dek --dek-stdin` in the pipeline, for signed
+delivery), and the host registers the key file in its `key_files` at the protector's
+`key_version` with the protector's `algorithm`. The DEK exists in memory only and is persisted only
+on the host: no API accepts one, so every run makes a new one, and it must never go to a secret
+store, a pipeline variable, an artifact, a cache or a log.
 
 `SecretPipelineWriter` is the shared base of the store writers - `hkdfguard-pipeline-awssecretsmanager`,
 `-azurekeyvault`, `-googlesecretmanager` and `-hashicorpvault` - which never depend on the runtime
@@ -34,22 +38,36 @@ caches:
   (`SecretPipelineWriter.get_file_name`): `prod/app#password` is written as `prod__app__password`.
   Each value is encrypted bound to its file name - the name `FilePerSecretCache` decrypts it under,
   so a renamed file fails authentication. A name whose file name `FilePerSecretCache` couldn't read
-  (1-255 ASCII letters, digits, `-`, `_` and `.`, not starting with `.`), or two names whose file
-  names differ only in case, are refused with `ValueError` when the writer is made.
+  (1-255 ASCII letters, digits, `-`, `_` and `.`, neither starting nor ending with `.`, and not a Windows device name such as `CON` or `com1.txt`), or two names whose file
+  names differ only in case, are refused with `ValueError` when the writer is made. So that a file
+  name comes from only one secret name, a name is also refused if it holds `__`, has `_` beside a
+  `/` or `#`, has an empty part (a leading or trailing `/`, or `//`), or has `/` or `#` in its key.
+  The one pair left, `a/b` and `a#b`, both write `a__b`: one writer refuses the two together, and
+  `replace_existing=False` (below) keeps separate runs from replacing each other's file.
 - **Values.** A string member is read as its text; a number, `true` or `false` as its JSON text; a
   null, object, array or empty value is missing. A value that isn't UTF-8 text is refused with
   `InvalidSecretDataError`, since the protector encrypts text, as is a JSON object naming a key twice.
 - **Pulling.** `pull_secrets()` reads every secret, then reports every missing one at once with
   `KeyNotFoundError`, keeping the rest; a pull again replaces what the last kept. Any other failure
-  propagates, and nothing is kept. `pull_secrets_async()` does the same without blocking the event
+  propagates, and nothing is kept. A set is delivered whole or not at all: after a pull that found
+  values missing, every write raises `RuntimeError` rather than deliver the incomplete set, unless
+  the writer was made with `allow_partial=True` (each store's writer takes it), which writes what
+  was found. `pull_secrets_async()` does the same without blocking the event
   loop. `protected_secrets` maps each file name (found ignoring case) to its encrypted value.
 - **Writing.** `write_protected_secret_files(folder)` creates the folder if need be and writes each
   value as UTF-8, with no byte order mark, replacing a file of the same name and leaving every other
-  file alone; before a pull it raises `RuntimeError`. Each file is written to a temporary file beside
-  it and renamed over it, so a failed or interrupted write never leaves a half-written file, and is
-  created `rw-r--r--` less the umask. Names are matched only within one writer: two writers sharing a
-  folder can both write `prod__app` (from `prod/app` and `prod__app`), and the last wins - give each
-  writer a folder of its own. Write where the deployment can make the folder
+  file alone; before a pull it raises `RuntimeError`. Every file is first written to a temporary file
+  beside it and flushed to disk, and only then is each renamed over its own, so a failed or
+  interrupted run never leaves a half-written file, and one that fails before the renames (a full
+  disk, say) leaves the folder as it was. Files are created `rw-r--r--` less the umask, and a new
+  folder `rwxr-xr-x`. A folder that is a symbolic link (or, on Windows, a junction), or on Linux and
+  macOS belongs to neither the user writing nor root, is refused with `PermissionError`. For a folder more than one run or writer writes into, pass
+  `write_protected_secret_files(folder, replace_existing=False)`: then nothing is written if any of
+  the files is already there, in any case, and a file that appears while it writes isn't replaced
+  either; it raises `FileExistsError` naming them. The tar archive from
+  `write_protected_secret_files_to_stream` has no such guard, since the remote `tar` replaces files
+  itself: unpack it into a folder just emptied, or use GNU tar's `--keep-old-files`. Write where the
+  deployment can make the folder
   and files modifiable only by administrators and the principals `FilePerSecretCache` trusts.
   `write_json_secrets(path)` writes them all as one JSON object instead - each file name mapped to
   its value, in file-name order, laid out byte for byte as .NET's `WriteJsonSecrets` writes it - the
@@ -60,7 +78,7 @@ caches:
   `write_json_secrets_to_stream` as the JSON (for `... tee /etc/app/secrets.json`), to a binary
   file-like object such as `Popen.stdin`; or `write_protected_secret_files_async` and
   `write_json_secrets_async` to an asyncio stream such as `asyncio.create_subprocess_exec(...).stdin`,
-  drained rather than flushed. The protector's key goes to the wrap tool the same way, with
+  drained rather than flushed. The protector's DEK goes to `hkdfguard wrap` or `seal-dek` the same way, with
   `PipelineDataProtector.write_dek` or `write_dek_async`.
 
 **A secret never becomes a `str`.** A store's writer takes the value out of the raw response with
@@ -110,15 +128,17 @@ the body instead, as the store writers do. Override `_read_secret_async` too if 
 asyncio-based; without it, `pull_secrets_async` runs `_read_secret` in a worker thread.
 
 ```python
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.abstractions import AeadAlgorithm
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 
 store = InMemoryStore({"db-login": b'{"username":"app","password":"s3cret"}', "api-key": b"k3y"})
-with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector,
+with (PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector,
       InMemorySecretPipelineWriter(store, protector, ["db-login#username", "db-login#password", "api-key"]) as writer):
     writer.pull_secrets()
     writer.write_protected_secret_files("secrets")  # secrets/db-login__username, db-login__password, api-key
-    # Then hand the key to the wrap tool - protector.write_dek(wrap_process.stdin) - and register it at version 3.
+    # Then pipe the DEK to hkdfguard wrap --dek-stdin - protector.write_dek(wrap_process.stdin) - and
+    # deploy the host's key_files entry with it: {"version": 3, "path": ..., "algorithm": protector.algorithm.name}.
 ```
 
 Requires Python 3.12 or later. See the

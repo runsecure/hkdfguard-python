@@ -26,6 +26,8 @@ from hkdfguard.options.certificate import (
     StoreName,
 )
 from hkdfguard.options.certificate._keys import RsaDecryption, RsaSignature
+from hkdfguard.securefile import KeyFileTrust
+from hkdfguard_test_support import current_user_trust
 
 TESTDATA = Path(__file__).parent / "testdata"
 SUBJECT = "CN=api.example.com, O=Contoso"
@@ -186,9 +188,12 @@ def entry(not_before_days: float, not_after_days: float, *, with_key: bool = Tru
 
 
 def loader(passwords: ProtectedReadOnlyCache | None = None, platform: str = "windows", store: FakeStore | None = None,
-           now: datetime = NOW) -> CertificateOptionsLoader:
+           now: datetime = NOW, file_trust: KeyFileTrust | None = None) -> CertificateOptionsLoader:
+    """A loader trusting the account running the tests (unless ``file_trust`` says otherwise) to have
+    written the files it reads - those a test writes to its ``tmp_path``, a trusted_directory."""
     return CertificateOptionsLoader(passwords, lambda: now, validator=CertificateOptionsValidator(platform),
-                                    store_reader=store.read if store is not None else None)
+                                    store_reader=store.read if store is not None else None,
+                                    file_trust=current_user_trust() if file_trust is None else file_trust)
 
 
 def pfx_options(path: Path | str, password_secret_name: str | None = "tls-password", *, allow_unprotected: bool = False,

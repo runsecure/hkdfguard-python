@@ -20,14 +20,14 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Buffer, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from hkdfguard.abstractions import KeyWrapper, ProtectedReadOnlyCache, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, ProtectedReadOnlyCache
 from hkdfguard.cache.googlesecretmanager import GoogleSecretManagerSecretCache
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 
@@ -123,26 +123,6 @@ async def decrypt_async(cache: ProtectedReadOnlyCache, name: str) -> str:
     return result[: await cache.decrypt_async(name, result)].decode()
 
 
-class _FixedKeyWrapper(KeyWrapper):
-    """The ring's one key, made up locally: these tests check the cache's Secret Manager calls, not wrapping."""
-
-    def __init__(self) -> None:
-        self._key = os.urandom(32)
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self._key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 @pytest.fixture(scope="module")
 def secret() -> tuple[str, str]:
     """The configured secret's project and ID. A value that isn't a secret's resource name (a
@@ -161,7 +141,7 @@ def secret() -> tuple[str, str]:
 @pytest.fixture
 def cache(secret: tuple[str, str]) -> Iterator[GoogleSecretManagerSecretCache]:
     with DefaultKeyRing(DefaultFormatProvider()) as ring:
-        ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(_FixedKeyWrapper(), b"wrapped", 60)))
+        ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
         with GoogleSecretManagerSecretCache.create(secret[0], ring) as cache:
             yield cache
 

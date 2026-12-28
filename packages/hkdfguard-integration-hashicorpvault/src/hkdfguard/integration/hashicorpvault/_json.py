@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 from abc import ABC, abstractmethod
@@ -16,6 +17,29 @@ from hkdfguard.integration.hashicorpvault._errors import VaultJsonError
 from hkdfguard.integration.hashicorpvault._token_provider import StaticVaultToken
 
 _MAX_DEPTH: Final = 64
+
+MAX_JSON_VALUES: Final = 1_000_000
+"""The most values - each object, array, string, number and literal - one response is read into: a
+32 MiB body of ``[0,0,0,...]`` would otherwise become 16 million :class:`JsonValue` objects, several
+GiB. A list of a million keys still fits."""
+
+
+class JsonBudget:
+    """How many more values may be read: shared by every :meth:`JsonValue.read_from` of one response."""
+
+    __slots__ = ("left",)
+
+    def __init__(self, values: int = MAX_JSON_VALUES) -> None:
+        self.left = values
+
+    def spend(self) -> None:
+        """Counts one value.
+
+        :raises VaultJsonError: the response holds more than the budget allows
+        """
+        self.left -= 1
+        if self.left < 0:
+            raise VaultJsonError(f"Vault's response holds more than {MAX_JSON_VALUES} JSON values, more than this client reads.")
 _HEX: Final = b"0123456789abcdef"
 _SHORT_ESCAPES: Final = {0x22: b'\\"', 0x5C: b"\\\\", 0x0A: b"\\n", 0x0D: b"\\r", 0x09: b"\\t", 0x08: b"\\b", 0x0C: b"\\f"}
 # Go writes up to nine fractional digits; datetime holds six.
@@ -125,6 +149,11 @@ class JsonValue:
 
     Strings are ordinary ``str``, as in any API client. To read a secret into memory an application
     uses, prefer hkdfguard-cache-hashicorpvault, which never makes one a ``str``.
+
+    ``repr()`` and ``str()`` give only the kind and size - ``JsonValue(object, 2 members)`` - never the
+    contents, which may be a secret's: a ``logger.debug("%r", response)``, a test's assertion diff or
+    an error reporter capturing locals would otherwise write it out. :meth:`to_json_text` gives the
+    JSON text, when it is wanted.
     """
 
     __slots__ = ("_bool", "_elements", "_kind", "_members", "_text")
@@ -159,7 +188,7 @@ class JsonValue:
             reader = JsonReader(data, length)
             if not reader.read():
                 raise VaultJsonError("Expected JSON, found nothing.")
-            value = JsonValue.read_from(reader)
+            value = JsonValue.read_from(reader, JsonBudget())
             if reader.read():
                 raise VaultJsonError("Expected one JSON value; more follows it.")
             return value
@@ -167,8 +196,16 @@ class JsonValue:
             raise VaultJsonError(str(error)) from None
 
     @staticmethod
-    def read_from(reader: JsonReader) -> JsonValue:  # noqa: PLR0911 - one per token
-        """The value ``reader`` has just read the first token of, leaving the reader at its last token."""
+    def read_from(reader: JsonReader, budget: JsonBudget | None = None) -> JsonValue:  # noqa: PLR0911 - one per token
+        """The value ``reader`` has just read the first token of, leaving the reader at its last token.
+
+        :param budget: counts the values read, shared by every read of one response; ``None`` for
+            one of :data:`MAX_JSON_VALUES` of its own
+        :raises VaultJsonError: the value holds more than ``budget`` allows
+        """
+        if budget is None:
+            budget = JsonBudget()
+        budget.spend()
         token = reader.token()
         if token is JsonToken.NULL:
             return JsonValue.NULL
@@ -188,12 +225,12 @@ class JsonValue:
                 name = reader.get_string()
                 reader.read()
                 # The last of a repeated name wins, in the place the first held.
-                members[name] = JsonValue.read_from(reader)
+                members[name] = JsonValue.read_from(reader, budget)
             return JsonValue(JsonKind.OBJECT, members=members)
         if token is JsonToken.START_ARRAY:
             elements: list[JsonValue] = []
             while reader.read() and reader.token() is not JsonToken.END_ARRAY:
-                elements.append(JsonValue.read_from(reader))
+                elements.append(JsonValue.read_from(reader, budget))
             return JsonValue(JsonKind.ARRAY, elements=tuple(elements))
         raise VaultJsonError(f"Expected a JSON value, not {token}.")
 
@@ -242,7 +279,7 @@ class JsonValue:
     def as_decimal(self) -> Decimal:
         """A number's value, exactly."""
         self._expect(JsonKind.NUMBER)
-        return Decimal(self._text or "")
+        return _decimal(self._text)
 
     def as_bool(self) -> bool:
         """A boolean's value."""
@@ -276,7 +313,7 @@ class JsonValue:
             case JsonKind.BOOLEAN:
                 return "true" if self._bool else "false"
             case _:
-                return str(self)
+                return self.to_json_text()
 
     def read_int(self) -> int | None:
         """A number, or a string holding one, that is an integer ("4.0" and "1e3" are); ``None`` for null."""
@@ -403,7 +440,7 @@ class JsonValue:
             case JsonKind.BOOLEAN:
                 return self._bool
             case JsonKind.NUMBER:
-                decimal = Decimal(self._text or "")
+                decimal = _decimal(self._text)
                 integer = _integral(decimal)
                 return decimal if integer is None else integer
             case JsonKind.OBJECT:
@@ -433,14 +470,24 @@ class JsonValue:
                     e.write_to(writer)
                 writer.end_array()
 
-    def __str__(self) -> str:
-        """This value as compact JSON text."""
+    def to_json_text(self) -> str:
+        """This value as compact JSON text - a secret's included, as an ordinary ``str``."""
         with SecureBuffer() as buffer:
             self.write_to(JsonWriter(buffer))
             return buffer.view().tobytes().decode("utf-8")
 
     def __repr__(self) -> str:
-        return f"JsonValue({self})"
+        # The kind and size only: the contents may be a secret's (see the class docstring).
+        match self._kind:
+            case JsonKind.OBJECT:
+                size = f", {len(self._members or {})} members"
+            case JsonKind.ARRAY:
+                size = f", {len(self._elements or ())} elements"
+            case JsonKind.STRING | JsonKind.NUMBER:
+                size = f", {len(self._text or '')} characters"
+            case _:
+                size = ""
+        return f"JsonValue({self._kind.value}{size})"
 
     def __eq__(self, other: object) -> bool:
         return (isinstance(other, JsonValue) and self._kind is other._kind and self._bool == other._bool and self._text == other._text
@@ -494,6 +541,14 @@ reads the plain form. A number's exponent is checked before it is expanded, so "
 - can't make ``int`` build ten million digits."""
 
 
+def _decimal(number: str | None) -> Decimal:
+    # A JSON number's value, exactly. Its exponent may be past what Decimal holds ("1e9999999999999999999").
+    try:
+        return Decimal(number or "")
+    except InvalidOperation:
+        raise VaultJsonError("A number's exponent is out of range.") from None
+
+
 def _integral(decimal: Decimal) -> int | None:
     # decimal as an int, or None if it isn't a whole number of at most _MAX_INTEGER_DIGITS digits.
     # adjusted() is the exponent of its leading digit, read without expanding it.
@@ -512,6 +567,15 @@ class VaultModel(ABC):
     @abstractmethod
     def write_json(self, writer: JsonWriter) -> None:
         """Writes this model as one JSON object."""
+
+    def __repr__(self) -> str:
+        """The model's name and which of its fields are set - never their values, which may be a
+        credential (``AppRoleLoginRequest.secret_id``) or a secret's data (``KvV2ReadResponse.data``).
+        The generated models are dataclasses made with ``repr=False``, so this is theirs."""
+        fields: tuple[dataclasses.Field[Any], ...] = dataclasses.fields(self) if dataclasses.is_dataclass(self) else ()
+        set_fields = [f.name for f in fields if getattr(self, f.name) is not None]
+        name = type(self).__name__
+        return f"{name}(set: {', '.join(set_fields)})" if set_fields else f"{name}()"
 
 
 class JsonWriter:

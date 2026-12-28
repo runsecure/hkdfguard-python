@@ -19,6 +19,7 @@ from hkdfguard.integration.hashicorpvault._duration import parse_go_duration
 from hkdfguard.integration.hashicorpvault._replication import ReplicationForwardingMode
 from hkdfguard.integration.hashicorpvault._retry import VaultRateLimiter, VaultRetryOptions
 from hkdfguard.integration.hashicorpvault._token_provider import StaticVaultToken, VaultTokenProvider
+from hkdfguard.securefile import KeyFileTrust
 
 if TYPE_CHECKING:
     from hkdfguard.integration.hashicorpvault._tls import VaultTlsOptions
@@ -95,7 +96,9 @@ class VaultClientOptions:
     the network in the clear."""
     ssl_context: ssl.SSLContext | None = None
     """The TLS settings to connect with, e.g. a context of your own; can't be combined with
-    :attr:`tls`. ``None`` (the default) for one :attr:`tls` makes - or ``ssl.create_default_context()``."""
+    :attr:`tls`. ``None`` (the default) for one :attr:`tls` makes - or ``ssl.create_default_context()``.
+    Used as given, not copied: each request connects with it, so a later change to it applies to the
+    next request."""
     request_timeout: timedelta = timedelta(seconds=60)
     """How long each request may take, its token, retries and redirect included - VAULT_CLIENT_TIMEOUT.
     Zero for none. Not applied to reading a :meth:`VaultClient.read_raw` body."""
@@ -113,12 +116,13 @@ class VaultClientOptions:
     across a cluster, at a cost on every request. Requires Vault Enterprise."""
     follow_redirects: bool = False
     """Follows one redirect (301, 302 or 307) per request, never from https to http, and only to the
-    address's own host or one of :attr:`redirect_hosts`. Off: a redirect fails with
+    address's own host and port or one of :attr:`redirect_hosts`. Off: a redirect fails with
     :class:`VaultRedirectError`, since it would carry the token wherever it points."""
     redirect_hosts: Sequence[str] = ()
     """Hosts besides the address's own that :attr:`follow_redirects` may follow a redirect to - the
     other nodes of an HA cluster, whose standbys redirect to the active node. Names as the redirect's
     location gives them (``vault-2.example.com``, ``10.0.0.12``), compared ignoring case; any port.
+    The address's own host is followed to its own port only, unless it is listed here too.
     A redirect anywhere else fails with :class:`VaultRedirectError`: it would carry the token, any
     MFA credentials and the request body to that host."""
     token: VaultTokenProvider | None = None
@@ -129,7 +133,8 @@ class VaultClientOptions:
     Vault Enterprise."""
 
     @staticmethod
-    def from_environment(token_protector: DataProtector | None = None, environ: Mapping[str, str] | None = None) -> VaultClientOptions:  # noqa: PLR0912, PLR0915 - one per variable
+    def from_environment(token_protector: DataProtector | None = None, environ: Mapping[str, str] | None = None,  # noqa: PLR0912, PLR0915 - one per variable
+                         *, tls_file_trust: KeyFileTrust | None = None) -> VaultClientOptions:
         """Options from the environment variables vault-client-go reads, over the defaults:
 
         - VAULT_ADDR, VAULT_AGENT_ADDR - :attr:`address` (VAULT_AGENT_ADDR wins if both are set)
@@ -145,8 +150,14 @@ class VaultClientOptions:
         :param token_protector: the protector the client will be given, to protect VAULT_TOKEN with;
             ``None`` to ignore VAULT_TOKEN
         :param environ: the variables; ``None`` for ``os.environ``
+        :param tls_file_trust: who besides administrators may have written the files VAULT_CACERT,
+            VAULT_CAPATH, VAULT_CLIENT_CERT and VAULT_CLIENT_KEY name (:attr:`VaultTlsOptions.file_trust`);
+            ``None`` for administrators only
         :raises ValueError: a variable is set to a value that isn't one
+        :raises TypeError: ``tls_file_trust`` isn't a KeyFileTrust
         """
+        if tls_file_trust is not None and not isinstance(tls_file_trust, KeyFileTrust):
+            raise TypeError("tls_file_trust must be a KeyFileTrust.")
         variables = os.environ if environ is None else environ
 
         def value(name: str) -> str | None:
@@ -197,6 +208,9 @@ class VaultClientOptions:
         if tls:
             from hkdfguard.integration.hashicorpvault._tls import VaultTlsOptions  # noqa: PLC0415 - only when the environment configures TLS
 
+            if tls_file_trust is not None:
+                tls["file_trust"] = tls_file_trust
+
             settings["tls"] = VaultTlsOptions(**tls)
 
         retry: dict[str, Any] = {}
@@ -206,7 +220,7 @@ class VaultClientOptions:
                 retry[option] = _parse(variable, wait, parse_go_duration)
         max_retries = value("VAULT_MAX_RETRIES")
         if max_retries is not None:
-            retry["retry_max"] = _parse("VAULT_MAX_RETRIES", max_retries, int)
+            retry["retry_max"] = _parse("VAULT_MAX_RETRIES", max_retries, _parse_count)
         if retry:
             settings["retry"] = VaultRetryOptions(**retry)
 
@@ -308,7 +322,9 @@ def _parse[T](name: str, value: str, parse: Callable[[str], T]) -> T:
     try:
         return parse(value)
     except ValueError as error:
-        raise ValueError(f"Configuration error: could not convert the {name} environment variable's value '{value}': {error}") from error
+        # The value isn't quoted: VAULT_ADDR, for one, can hold credentials, and this message is
+        # logged. The parser's own message says what is wrong with it.
+        raise ValueError(f"Configuration error: could not convert the {name} environment variable's value: {error}") from error
 
 
 def _parse_address(address: str) -> str:
@@ -326,10 +342,23 @@ def parse_go_bool(value: str) -> bool:
     raise ValueError("Expected a boolean: 1, t, T, TRUE, true, True, 0, f, F, FALSE, false or False.")
 
 
+def _parse_count(value: str) -> int:
+    # int()'s own message quotes the value, which _parse leaves out.
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError("Expected a whole number.") from None
+
+
 def _parse_rate_limit(value: str) -> VaultRateLimiter:
-    # "rate:burst", or "rate" with a burst of the rate rounded down (at least 1).
+    # "rate:burst", or "rate" with a burst of the rate rounded down (at least 1). float()'s and int()'s
+    # own messages quote the value, which _parse leaves out.
     rate_text, colon, burst_text = value.partition(":")
-    if colon:
-        return VaultRateLimiter(float(rate_text), int(burst_text))
-    rate = float(value)
+    try:
+        rate = float(rate_text)
+        burst = int(burst_text) if colon else None
+    except ValueError:
+        raise ValueError("Expected a rate, or rate:burst, e.g. 10 or 10:20.") from None
+    if burst is not None:
+        return VaultRateLimiter(rate, burst)
     return VaultRateLimiter(rate, max(1, int(min(rate, 2**31 - 1))) if math.isfinite(rate) else 1)

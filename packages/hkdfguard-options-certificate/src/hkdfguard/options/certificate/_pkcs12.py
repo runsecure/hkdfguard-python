@@ -59,8 +59,9 @@ def decode(data: bytes | bytearray, password: bytearray | None) -> Pkcs12Content
         has no MAC or holds a key in the clear
     :raises UnsupportedCertificateError: legacy RC2/RC4, PBMAC1, or public-key (enveloped) contents
     """
+    budget = _pbe.IterationBudget()
     try:
-        pfx = _der.sequence(_der.read(data), "A PKCS#12 file", 2, 3)
+        pfx = _der.sequence(_der.read(data, budget.elements), "A PKCS#12 file", 2, 3)
         if _der.integer(pfx[0], "The PKCS#12 version") != 3:
             raise UnsupportedCertificateError("Only PKCS#12 version 3 files are supported.")
         auth_type, auth_content = _content_info(pfx[1])
@@ -71,7 +72,6 @@ def decode(data: bytes | bytearray, password: bytearray | None) -> Pkcs12Content
         raise InvalidCertificateFileError(f"Not a PKCS#12 file: {error}") from None
 
     try:
-        budget = _pbe.IterationBudget()
         protected = bool(password)
         # The passwords to try: the one given; for none, the empty BMPString (00 00) and no bytes at all.
         candidates: list[bytearray | None] = [password] if password else [None, bytearray()]
@@ -142,7 +142,7 @@ def _read_authenticated_safe(auth_safe: bytearray, password: bytearray | None, b
     contents = Pkcs12Contents()
     try:
         try:
-            infos = _der.sequence(_der.read(auth_safe), "The PKCS#12 authenticated safe")
+            infos = _der.sequence(_der.read(auth_safe, budget.elements), "The PKCS#12 authenticated safe")
         except DerError as error:
             raise InvalidCertificateFileError(f"The PKCS#12 authenticated safe is malformed: {error}") from None
         for info in infos:
@@ -196,7 +196,7 @@ def _read_safe_contents(contents: Pkcs12Contents, safe: bytearray | memoryview, 
     if depth > _MAX_SAFE_DEPTH:
         raise InvalidCertificateFileError("The PKCS#12 safe contents are nested too deep.")
     try:
-        bags = _der.sequence(_der.read(safe), "PKCS#12 safe contents")
+        bags = _der.sequence(_der.read(safe, budget.elements), "PKCS#12 safe contents")
     except DerError as error:
         raise InvalidCertificateFileError(f"The PKCS#12 safe contents are malformed: {error}") from None
     for bag in bags:
@@ -249,13 +249,13 @@ def decrypt_pkcs8(encrypted: bytes | bytearray | memoryview, password: bytearray
     :raises WrongPasswordError: the password doesn't decrypt it to a key
     """
     try:
-        items = _der.sequence(_der.read(encrypted), "An encrypted private key", 2, 2)
+        items = _der.sequence(_der.read(encrypted, budget.elements), "An encrypted private key", 2, 2)
         ciphertext = _der.octets(items[1], "The encrypted key")
     except DerError as error:
         raise InvalidCertificateFileError(f"An encrypted private key is malformed: {error}") from None
     plaintext = _pbe.decrypt(items[0], password, ciphertext, budget)
     try:
-        key = _der.sequence(_der.read(plaintext), "A private key", 3)
+        key = _der.sequence(_der.read(plaintext, budget.elements), "A private key", 3)
         _der.integer(key[0], "A private key's version")
     except DerError:
         # A key that decrypted to nonsense was decrypted with the wrong password. The same message as

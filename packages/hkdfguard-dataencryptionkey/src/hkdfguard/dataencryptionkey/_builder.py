@@ -1,87 +1,106 @@
-"""Builds a key ring from wrapped key files and ephemeral keys."""
+"""Builds a key ring from key files and ephemeral keys."""
 
 from __future__ import annotations
 
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Final, Self
 
-from hkdfguard import abstractions
 from hkdfguard.abstractions import (
+    AeadAlgorithm,
     CryptoProvider,
     CryptoProviderFactory,
     EncryptedFormatProvider,
-    InvalidKeyFileError,
+    EphemeralKeyStorage,
     KeyVersions,
-    KeyWrapper,
-    RefreshFailurePolicy,
     ServiceNames,
-    WrappedKeyLimits,
 )
 from hkdfguard.dataencryptionkey._format import DefaultFormatProvider
-from hkdfguard.dataencryptionkey._ring import DataEncryptionKey, EncryptionDeadline, KeyRing
-from hkdfguard.diagnostics import HkdfGuardLog
+from hkdfguard.dataencryptionkey._ring import DataEncryptionKey, KeyRing
 
 _DEFAULT_LOGGER: Final = logging.getLogger("hkdfguard.dataencryptionkey")
-_DAY_SECONDS: Final = 24 * 60 * 60
+
+
+def _require_algorithm(algorithm: AeadAlgorithm | int, param_name: str) -> AeadAlgorithm:
+    """:raises ValueError: ``algorithm`` is not an AeadAlgorithm"""
+    if isinstance(algorithm, bool) or algorithm not in set(AeadAlgorithm):
+        raise ValueError(f"{param_name} must be an AeadAlgorithm; it is {algorithm!r}.")
+    return AeadAlgorithm(algorithm)
 
 
 class KeyRingBuilder:
-    """Builds a :class:`KeyRing` from wrapped-DEK files and/or ephemeral keys. One :class:`KeyWrapper`
-    serves every key - it's bound to a KEK, not to a payload. For each key file, build asks the
-    :class:`CryptoProviderFactory` for a provider over that file's wrapped bytes; for each ephemeral
-    version, for one around a fresh DEK. Every provider is wrapped in a :class:`DataEncryptionKey`
-    owned by the ring.
+    """Builds a :class:`KeyRing` from key files and/or ephemeral keys. Every key's
+    :class:`CryptoProvider` comes from the :class:`CryptoProviderFactory`: ``open_key_file`` once per
+    key file, with the service name and the file's full path, and once per ephemeral version
+    ``create_ephemeral`` - or ``create_native_ephemeral``, with :attr:`EphemeralKeyStorage.NATIVE`.
+    Only the native library reads key files: this class passes each path through
+    :func:`os.path.abspath` and does nothing else with it. Every provider is wrapped in a
+    :class:`DataEncryptionKey` owned by the ring.
 
-    Key files are rotated by deployment: each release brings its own. Ephemeral keys are rotated
-    here: a ring with any ephemeral key adds a fresh one as its current version every
+    Each key has one algorithm: the ring's default (:meth:`with_algorithm`, AES-256-GCM unless set)
+    or the one given for it to :meth:`with_key_file` or :meth:`with_ephemeral_key`. A value's key
+    version therefore decides its algorithm; switching algorithms means a new version.
+
+    Key files are rotated by deployment: each release brings its own, at higher versions. Ephemeral
+    keys are rotated here: a ring with any ephemeral key adds a fresh one as its current version every
     :attr:`ephemeral_key_rotation_interval` (24 hours unless configured otherwise). Each rotation
     lands above whatever is current, so while rotation is on, build refuses a key file registered
-    above every ephemeral version: the first rotation would replace it as the current version.
+    above every ephemeral version: the first rotation would replace it as the current version. How
+    long a key file may encrypt is the native policy's to say (``[payloads] encrypt_max_age_seconds``).
 
-    A key file also stops encrypting :attr:`key_file_max_age_days` after it was last written (365
-    days unless configured otherwise); see :meth:`with_key_file_max_age_days`.
+    An ephemeral key that can no longer encrypt (its budget, or the native policy's age limit) makes
+    the ring rotate early, with or without scheduled rotation; see :class:`KeyRing`.
     """
 
     DEFAULT_EPHEMERAL_KEY_ROTATION_INTERVAL: Final = timedelta(hours=24)
     MIN_EPHEMERAL_KEY_ROTATION_INTERVAL: Final = timedelta(hours=1)
-    """Rotating faster than this buys no security and only loads the KMS."""
+    """A native ephemeral key is generated through the KEK, so rotating faster than this buys no
+    security and only loads the KEK."""
     MAX_EPHEMERAL_KEY_ROTATION_INTERVAL: Final = timedelta(milliseconds=0xFFFFFFFF - 1)
     """About 49.7 days, as on every port."""
     DEFAULT_EPHEMERAL_KEY_RETENTION: Final = timedelta(hours=24)
     MIN_EPHEMERAL_KEY_RETENTION: Final = timedelta(minutes=1)
-    DEFAULT_MAX_REFRESH_FAILURES: Final = RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES
-    DEFAULT_KEY_FILE_MAX_AGE_DAYS: Final = 365
-    """How many days after it was last written a key file stops encrypting, unless configured otherwise.
-    AES-GCM with random nonces is safe for about 2^32 encryptions under one key in total, and a key
-    file outlives the process that counts them, so it is bounded by age instead: rotate key files by
-    deploying a new one at a higher version. Decryption under an old key file never stops."""
-    MIN_KEY_FILE_MAX_AGE_DAYS: Final = 1
-    MAX_KEY_FILE_MAX_AGE_DAYS: Final = 3650
-    """The longest key-file age accepted, in days."""
-    KEY_FILE_AGE_WARNING_FRACTION: Final = 0.9
-    """The fraction of the maximum age after which a warning is logged: 90%, about five weeks of a year."""
 
     def __init__(self) -> None:
-        self._key_files: dict[int, str] = {}
-        self._ephemeral_versions: list[int] = []
-        self._key_wrapper: KeyWrapper | None = None
+        self._key_files: dict[int, tuple[str, AeadAlgorithm | None]] = {}
+        self._ephemeral_keys: list[tuple[int, AeadAlgorithm | None]] = []
         self._factory: CryptoProviderFactory | None = None
         self._format_provider: EncryptedFormatProvider = DefaultFormatProvider()
         self._logger: logging.Logger | None = None
         self.service_name: str | None = None
-        """The service name identifying this ring's KEK, if one was given."""
-        self.key_refresh_interval: int | None = None
-        """Seconds between re-reveals of each key through the KEK; ``None`` until set."""
-        self.max_refresh_failures: int | None = self.DEFAULT_MAX_REFRESH_FAILURES
-        """Consecutive failed refreshes tolerated before failing closed; ``None`` only after fail-open."""
+        """The service whose KEK the ring's key files (and native ephemeral keys) are wrapped under;
+        required with any key file, and with native ephemeral keys."""
+        self.algorithm: AeadAlgorithm = AeadAlgorithm.AES_256_GCM
+        """The ring's default algorithm: every key registered without one of its own uses it."""
+        self.ephemeral_key_storage: EphemeralKeyStorage = EphemeralKeyStorage.MANAGED
+        """Where the ring's ephemeral keys live - those registered and those rotation creates."""
         self.ephemeral_key_rotation_interval: timedelta | None = self.DEFAULT_EPHEMERAL_KEY_ROTATION_INTERVAL
         """How often a ring with ephemeral keys adds a fresh one; ``None`` only after turning rotation off."""
         self.ephemeral_key_retention: timedelta = self.DEFAULT_EPHEMERAL_KEY_RETENTION
         """How long a superseded ephemeral key stays registered for decryption."""
-        self.key_file_max_age_days: int = self.DEFAULT_KEY_FILE_MAX_AGE_DAYS
-        """Days after a key file was last written that it stops encrypting."""
+
+    def with_algorithm(self, algorithm: AeadAlgorithm) -> Self:
+        """Sets the ring's default algorithm, used by every key registered without one of its own.
+
+        :raises ValueError: ``algorithm`` is not an AeadAlgorithm
+        """
+        self.algorithm = _require_algorithm(algorithm, "algorithm")
+        return self
+
+    def with_ephemeral_key_storage(self, storage: EphemeralKeyStorage) -> Self:
+        """Sets where the ring's ephemeral keys live. ``MANAGED``: a random DEK in this process's
+        memory, protected only by the process's memory. ``NATIVE``: a DEK the native library
+        generates and wraps under the service's KEK, which never enters this process; it needs
+        :meth:`with_service_name`, a factory that supports it, and a KEK for the service on the host.
+        There is no fallback from one to the other.
+
+        :raises ValueError: ``storage`` is not an EphemeralKeyStorage
+        """
+        if isinstance(storage, bool) or storage not in set(EphemeralKeyStorage):
+            raise ValueError(f"storage must be an EphemeralKeyStorage; it is {storage!r}.")
+        self.ephemeral_key_storage = EphemeralKeyStorage(storage)
+        return self
 
     def with_ephemeral_key_rotation(self, interval: timedelta) -> Self:
         """:raises ValueError: ``interval`` is outside the minimum to maximum range"""
@@ -112,73 +131,26 @@ class KeyRingBuilder:
         self.ephemeral_key_retention = retention
         return self
 
-    def with_key_file_max_age_days(self, days: int) -> Self:
-        """Days (1-3650) after a key file was last written that it stops encrypting; 365 unless set.
-        Its age is its modification time, so copy key files with their timestamps preserved (``cp -p``,
-        ``rsync -t``); a plain copy resets the clock. A warning is logged at 90% of the age; past it,
-        encrypt raises :class:`~hkdfguard.abstractions.EncryptionLimitReachedError`, and decryption
-        still works. Only the current version ever encrypts, so only it is reported.
-
-        :raises ValueError: not a whole number of days between 1 and 3650
-        """
-        low, high = self.MIN_KEY_FILE_MAX_AGE_DAYS, self.MAX_KEY_FILE_MAX_AGE_DAYS
-        if isinstance(days, bool) or not isinstance(days, int) or not low <= days <= high:
-            raise ValueError(f"key_file_max_age_days must be between {low} and {high}; it is {days}.")
-        self.key_file_max_age_days = days
-        return self
-
     def with_logger(self, logger: logging.Logger | None) -> Self:
-        """Receives an info entry per rotation and retirement and an error per failed one, and a
-        warning or critical entry for a current key file nearing or past its maximum age; ``None`` for
-        the ``hkdfguard.dataencryptionkey`` logger."""
+        """Receives an info entry per rotation, early rotation and retirement, and an error per failed
+        one; ``None`` for the ``hkdfguard.dataencryptionkey`` logger."""
         self._logger = logger
         return self
 
     def with_service_name(self, service_name: str) -> Self:
-        """:raises TypeError: ``service_name`` is ``None``
+        """The service name identifying this ring's KEK to the native library. Required when any key
+        file is registered, and with native ephemeral keys.
+
+        :raises TypeError: ``service_name`` is ``None``
         :raises ValueError: ``service_name`` breaks a ServiceNames rule"""
         ServiceNames.require_valid(service_name, "service_name")
         self.service_name = service_name
         return self
 
-    def with_key_refresh_interval(self, key_refresh_interval: int) -> Self:
-        """Seconds between re-reveals of each key through the KEK, 1-300 - a revocation check, not a
-        limit on how long the DEK is in memory.
-
-        It is also each refresh's deadline: a reveal that takes longer than one interval counts as a
-        failed refresh, so a hung key wrapper can't keep a revoked KEK's key in use. A short interval
-        is therefore a short deadline. A TPM-backed KEK can take more than a second to answer, longer
-        while other processes share the TPM, and a locked macOS keychain stalls the call; under the
-        default fail-closed policy, that many slow answers in a row suspend the key though the KEK is
-        healthy. Keep it at 10 seconds or more for TPM-backed keys.
-
-        :raises ValueError: not between 1 and 300
-        """
-        if not 1 <= key_refresh_interval <= 300:
-            raise ValueError(f"key_refresh_interval must be between 1 and 300 seconds; it is {key_refresh_interval}.")
-        self.key_refresh_interval = key_refresh_interval
-        return self
-
-    def with_max_refresh_failures(self, max_refresh_failures: int) -> Self:
-        """:raises ValueError: not between 1 and :attr:`RefreshFailurePolicy.MAX_ALLOWED_REFRESH_FAILURES` (100)"""
-        limit = RefreshFailurePolicy.MAX_ALLOWED_REFRESH_FAILURES
-        if not 1 <= max_refresh_failures <= limit:
-            raise ValueError(f"max_refresh_failures must be between 1 and {limit}; it is {max_refresh_failures}.")
-        self.max_refresh_failures = max_refresh_failures
-        return self
-
-    def with_fail_open_on_refresh_failure(self) -> Self:
-        """Keeps serving on the last good key however many refreshes fail, so losing the KEK never
-        stops a running process. Keep the provider's error log visible: it's the only sign."""
-        self.max_refresh_failures = None
-        return self
-
-    def with_key_wrapper(self, key_wrapper: KeyWrapper) -> Self:
-        self._key_wrapper = key_wrapper
-        return self
-
     def with_crypto_provider_factory(self, factory: CryptoProviderFactory) -> Self:
-        """e.g. ``AesGcmCryptoProviderFactory()``."""
+        """The factory build uses to create each key's provider: ``hkdfguard.native``'s
+        ``NativeCryptoProviderFactory``, or :class:`~hkdfguard.cryptoprovider.managed.ManagedCryptoProviderFactory`
+        for a ring of ephemeral keys alone."""
         self._factory = factory
         return self
 
@@ -188,130 +160,137 @@ class KeyRingBuilder:
         self._format_provider = format_provider
         return self
 
-    def with_key_file(self, version: int, path: str | os.PathLike[str]) -> Self:
-        """Registers a version whose wrapped DEK is read from ``path`` at build.
+    def with_key_file(self, version: int, path: str | os.PathLike[str], algorithm: AeadAlgorithm | None = None) -> Self:
+        """Registers a version whose DEK the native library opens from ``path`` at build. The path is
+        passed through :func:`os.path.abspath` and handed to the factory; Python never reads the file.
 
-        :raises ValueError: ``version`` is outside the signed 32-bit range, or a key file is already
-            registered for it
+        :param algorithm: the key's algorithm; ``None`` takes the ring's default (:attr:`algorithm`).
+            Every value under this version is encrypted and decrypted with it.
+        :raises ValueError: ``version`` is outside the signed 32-bit range, a key file is already
+            registered for it, or ``algorithm`` is not an AeadAlgorithm
         """
         KeyVersions.require_valid(version)
+        given = None if algorithm is None else _require_algorithm(algorithm, "algorithm")
         if version in self._key_files:
             raise ValueError(f"A key file is already registered for version {version}.")
-        self._key_files[version] = os.fspath(path)
+        self._key_files[version] = (os.fspath(path), given)
         return self
 
-    def with_ephemeral_key(self, version: int) -> Self:
-        """Registers a version whose DEK is generated at build time and never written to disk.
+    def with_ephemeral_key(self, version: int, algorithm: AeadAlgorithm | None = None) -> Self:
+        """Registers a version whose DEK is generated at build time (see
+        :meth:`with_ephemeral_key_storage`) and never written to disk.
 
-        :raises ValueError: ``version`` is outside the signed 32-bit range
+        :param algorithm: the key's algorithm; ``None`` takes the ring's default (:attr:`algorithm`).
+            A rotation that replaces this version keeps it.
+        :raises ValueError: ``version`` is outside the signed 32-bit range, or ``algorithm`` is not an
+            AeadAlgorithm
         """
         KeyVersions.require_valid(version)
-        self._ephemeral_versions.append(version)
+        given = None if algorithm is None else _require_algorithm(algorithm, "algorithm")
+        self._ephemeral_keys.append((version, given))
         return self
 
-    def build(self) -> KeyRing:
-        """Reads every key file, creates every ephemeral key, and returns a populated ring. If anything
-        fails partway, every provider created so far is closed.
+    def _resolve_key_files(self) -> list[tuple[int, str, AeadAlgorithm]]:
+        """Each key file's version, full path and algorithm, in version order. abspath works on the
+        string alone; nothing else is done with the path. One DEK under two version numbers would be
+        one key counted twice, so the same file at two versions is refused. This catches a
+        configuration mistake, by the full path as given: it can't see that a hard link, a copy, or
+        (on macOS) another case names the same DEK, since only the native library looks at key files.
+        Symbolic links the native library refuses.
 
-        Each key file's modification time, taken right after it is read, starts its age (see
-        :meth:`with_key_file_max_age_days`). The current version is checked once the ring is built, so
-        a current key file already nearing or past its age is logged now, not at its first encrypt.
-
-        Every key file is read through the key wrapper (:meth:`KeyWrapper.read_key_file`), so a native
-        KMS reads its own key files, with its own checks on who could have written them.
-
-        :raises RuntimeError: no key wrapper, factory, key refresh interval, or keys were configured,
-            or rotation is on and a key file is registered above every ephemeral version
-        :raises FileNotFoundError: a key file, or a folder in its path, does not exist
-        :raises PermissionError: a key file may not be read, or it or a directory above it fails the
-            key wrapper's permission check
-        :raises InvalidKeyFileError: a key file is not a wrapped key - empty, larger than
-            WrappedKeyLimits.MAX_BYTES, or (read natively) the wrong size, a plaintext key, or malformed
-        :raises OSError: a key file can't be read for another reason
+        :raises RuntimeError: one key file is registered at two versions
         """
-        if self._key_wrapper is None:
-            raise RuntimeError("A key wrapper is required - call with_key_wrapper first.")
+        key_files: list[tuple[int, str, AeadAlgorithm]] = []
+        versions_by_path: dict[str, int] = {}
+        for version in sorted(self._key_files):
+            path, algorithm = self._key_files[version]
+            full_path = os.path.abspath(path)
+            seen = os.path.normcase(full_path)
+            if seen in versions_by_path:
+                raise RuntimeError(f"Key file '{full_path}' is registered at versions {versions_by_path[seen]} and {version}; "
+                                   "each key file holds one DEK and belongs at one version.")
+            versions_by_path[seen] = version
+            key_files.append((version, full_path, algorithm if algorithm is not None else self.algorithm))
+        return key_files
+
+    def build(self) -> KeyRing:
+        """Opens each registered key file and mints each registered ephemeral key through the factory,
+        and returns a populated ring. If anything fails partway, every provider created so far is closed.
+
+        Each key file's path is made absolute (:func:`os.path.abspath`, on the string alone); one key
+        file registered at two versions is refused, by that full path as given - only the native
+        library looks at key files, so a hard link, a copy, or another spelling of the same file is
+        not caught here.
+
+        :raises RuntimeError: no factory or no keys were configured; a key file or native ephemeral
+            key is registered without a service name; one key file is registered at two versions; or
+            rotation is on and a key file is registered above every ephemeral version
+        :raises PlatformNotSupportedError: the factory can't create the keys asked for: a key file or
+            a native ephemeral key from a factory without a native library
+        """
         if self._factory is None:
             raise RuntimeError("A crypto provider factory is required - call with_crypto_provider_factory first.")
-        if not self._key_files and not self._ephemeral_versions:
+        if not self._key_files and not self._ephemeral_keys:
             raise RuntimeError("At least one key file or ephemeral key is required - call with_key_file or with_ephemeral_key first.")
-        if self.key_refresh_interval is None:
-            raise RuntimeError("A key refresh interval is required - call with_key_refresh_interval first.")
-        if self._key_files and self._ephemeral_versions and self.ephemeral_key_rotation_interval is not None:
+        if self._key_files and self.service_name is None:
+            raise RuntimeError("A service name is required with key files - call with_service_name first.")
+        native_ephemeral = self.ephemeral_key_storage == EphemeralKeyStorage.NATIVE
+        if native_ephemeral and self._ephemeral_keys and self.service_name is None:
+            raise RuntimeError("A service name is required with native ephemeral keys - call with_service_name first.")
+
+        key_files = self._resolve_key_files()
+
+        if self._key_files and self._ephemeral_keys and self.ephemeral_key_rotation_interval is not None:
             # Rotation adds each key at the current version + 1, so the first one would supersede a key
             # file above every ephemeral version, and everything encrypted after it would be lost on restart.
             highest_key_file = max(self._key_files)
-            if highest_key_file > max(self._ephemeral_versions):
+            if highest_key_file > max(version for version, _ in self._ephemeral_keys):
                 raise RuntimeError(f"Key file version {highest_key_file} is above every ephemeral version, so the first scheduled rotation "
                                    "would supersede it as the current version and new values would be encrypted under a key that does not "
                                    "survive a restart. Register the ephemeral key at a version above every key file, or call "
                                    "without_ephemeral_key_rotation().")
 
-        wrapper, factory, interval, failures = self._key_wrapper, self._factory, self.key_refresh_interval, self.max_refresh_failures
+        factory, service_name = self._factory, self.service_name
         logger = self._logger if self._logger is not None else _DEFAULT_LOGGER
         ring = KeyRing(self._format_provider)
         try:
-            for version in sorted(self._key_files):
-                # Read through the key wrapper: a native KMS reads its own key files, with its own
-                # checks on who could have written them.
-                path = self._key_files[version]
-                wrapped = wrapper.read_key_file(path)
-                modified = os.stat(path).st_mtime  # the key file's age starts here
-                # Whatever the key wrapper, a wrapped key is never empty and never over the limit.
-                if not wrapped:
-                    raise InvalidKeyFileError(f"Key file '{path}' is empty.")
-                if len(wrapped) > WrappedKeyLimits.MAX_BYTES:
-                    raise InvalidKeyFileError(f"Key file '{path}' is larger than {WrappedKeyLimits.MAX_BYTES} bytes "
-                                              "(WrappedKeyLimits.MAX_BYTES); a wrapped key never is.")
-                provider = factory.create(wrapper, wrapped, interval, failures)
-                _add_owned(ring, version, provider, _key_file_deadline(version, path, modified, self.key_file_max_age_days, logger))
+            for version, full_path, algorithm in key_files:
+                assert service_name is not None
+                _add_owned(ring, version, factory.open_key_file(service_name, full_path, algorithm))
 
-            for version in self._ephemeral_versions:
-                _add_owned(ring, version, factory.create_ephemeral(wrapper, interval, failures))
+            if not self._ephemeral_keys:
+                return ring
 
-            _report_current_key_file_age(ring)
+            # Every ephemeral key, at build and at each rotation, is made here.
+            def create_ephemeral_key(algorithm: AeadAlgorithm) -> DataEncryptionKey:
+                if native_ephemeral:
+                    assert service_name is not None
+                    return DataEncryptionKey(factory.create_native_ephemeral(service_name, algorithm))
+                return DataEncryptionKey(factory.create_ephemeral(algorithm))
 
-            if self._ephemeral_versions and self.ephemeral_key_rotation_interval is not None:
-                # Each rotation creates its key exactly as an ephemeral version above was created.
-                ring._configure_ephemeral_key_retention(self.ephemeral_key_retention, list(self._ephemeral_versions))
-                ring._start_ephemeral_key_rotation(
-                    self.ephemeral_key_rotation_interval,
-                    lambda: DataEncryptionKey(factory.create_ephemeral(wrapper, interval, failures)),
-                    logger)
+            ring._configure_ephemeral_key_creation(create_ephemeral_key, logger)
+            for version, given in self._ephemeral_keys:
+                key = create_ephemeral_key(given if given is not None else self.algorithm)
+                _add_owned_key(ring, version, key)
+                ring._track_ephemeral_key(version, key)
+
+            # Retention applies with or without the schedule: an early rotation supersedes keys too.
+            ring._configure_ephemeral_key_retention(self.ephemeral_key_retention, [version for version, _ in self._ephemeral_keys])
+            if self.ephemeral_key_rotation_interval is not None:
+                ring._start_ephemeral_key_rotation(self.ephemeral_key_rotation_interval)
             return ring
         except BaseException:
             ring.close()
             raise
 
 
-def _add_owned(ring: KeyRing, version: int, provider: CryptoProvider, deadline: EncryptionDeadline | None = None) -> None:
-    key: abstractions.DataEncryptionKey = DataEncryptionKey(provider, deadline)
+def _add_owned(ring: KeyRing, version: int, provider: CryptoProvider) -> None:
+    _add_owned_key(ring, version, DataEncryptionKey(provider))
+
+
+def _add_owned_key(ring: KeyRing, version: int, key: DataEncryptionKey) -> None:
     try:
         ring.add(version, key)
     except BaseException:
-        provider.close()
+        key.close()
         raise
-
-
-def _report_current_key_file_age(ring: KeyRing) -> None:
-    """Reports a current key file already nearing or past its age now, not at its first encrypt. A
-    superseded key file never encrypts, so it is never reported; an ephemeral key has no deadline."""
-    current = ring.find(ring.current_version)
-    if isinstance(current, DataEncryptionKey):
-        current.check_deadline()
-
-
-def _key_file_deadline(version: int, path: str, modified: float, max_age_days: int, logger: logging.Logger) -> EncryptionDeadline:
-    """When the key file at ``path``, last written at ``modified`` (seconds since the epoch), stops
-    encrypting, and who hears about it."""
-    refuse_at = modified + max_age_days * _DAY_SECONDS
-    written = datetime.fromtimestamp(modified, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    return EncryptionDeadline(
-        warn_at=modified + max_age_days * _DAY_SECONDS * KeyRingBuilder.KEY_FILE_AGE_WARNING_FRACTION,
-        refuse_at=refuse_at,
-        reason=f"Key file '{path}' (version {version}) was last written {written}, more than {max_age_days} days ago (key_file_max_age_days), "
-               "so it no longer encrypts: AES-GCM is only safe for a bounded number of encryptions under one key. Deploy a new key file at a "
-               "higher version; values under this one still decrypt.",
-        on_warning=lambda: HkdfGuardLog.key_file_age_warning(logger, version, path, datetime.fromtimestamp(refuse_at, UTC)),
-        on_expired=lambda: HkdfGuardLog.key_file_expired(logger, version, path),
-    )

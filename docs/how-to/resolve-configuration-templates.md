@@ -50,7 +50,9 @@ finally:
 
 The resolver looks up only the keys the reader read from the template. Read the template from a
 trusted source, since it decides which secrets are revealed. Write `$${name}` for the literal text
-`${name}`.
+`${name}`. In a `ResolvingProtectedCacheCollection`, a value from a source added with
+`templates=True` always reads that way, even when it holds no other item: `pa$${ss}word` reads as
+`pa${ss}word`. A value from a source added without it is answered exactly as stored, `$$` and all.
 
 A missing value raises `ConfigurationKeyError` with `error` set to `ConfigurationKeyErrorCode.NOT_FOUND`,
 and a destination that is too small raises `DestinationTooSmallError`. A cache's own exception, such
@@ -88,6 +90,14 @@ Any `ValueProvider` works. For one over your own settings that aren't secret, su
 ```python
 resolver = ConfigurationItemResolver(token, reader, ProtectedCacheValueProvider(secrets), my_settings_provider)
 ```
+
+> **Leave `max_resolution_depth` at 1 unless every value is trusted.** At 2 or more, the resolver
+> also resolves the items inside each value it inserts, and the only check on them is the reader's
+> list of allowed keys - the template's keys. So whoever can write one of those values can make it
+> name another: with the template `User=${username};Password=${password}`, setting `username` to
+> `${password}` resolves to `User=hunter2;Password=hunter2`, and the password lands in a field that
+> may be logged or shown. Raise it only when every provider's values are written by whoever writes
+> the template. `ResolvingProtectedCacheCollection` always resolves one level.
 
 ## 4. Keep templates in the caches themselves
 
@@ -133,10 +143,12 @@ Some things to know:
 
 - **Resolved values are kept until you invalidate them.** A value a template uses can change, for
   example through an `add_or_update` or a rotated remote secret. When it does, call
-  `invalidate(name)` with the template's name, or `clear()`. The next lookup resolves it again. A
-  resolution already under way when you call either doesn't cache its result.
+  `invalidate(name)` with the template's name, or `clear()`. The next lookup resolves it again.
+  `invalidate` forgets every spelling of the name that differs only in ASCII case, so `Conn`
+  doesn't keep the old value after `invalidate("conn")`. A resolution already under way when you
+  call either doesn't cache its result.
 - **Items are resolved one level deep.** An item whose value is itself a template inserts that
-  template's text unresolved.
+  template's text unresolved, so a value can't name another secret.
 - **A template that names a missing value raises** `ConfigurationKeyError` on lookup, rather than
   reporting the template's name missing. A template that resolves to nothing is reported missing, as
   an empty value can't be cached.

@@ -5,54 +5,50 @@ from __future__ import annotations
 import json
 import os
 import tomllib
-from collections.abc import Buffer
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from hkdfguard.abstractions import KeyWrapper, WritableBuffer
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProviderFactory
+from hkdfguard.abstractions import AeadAlgorithm, CryptoProvider, CryptoProviderFactory, EphemeralKeyStorage
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider, ManagedCryptoProviderFactory
 from hkdfguard.dataencryptionkey import KeyRingBuilder
+from hkdfguard.native._factory import _is_fully_qualified as native_rule
 from hkdfguard.options import HkdfGuardOptions, KeyFileOptions, OptionsValidationError
+from hkdfguard.options._options import _is_fully_qualified
+
+ROOT = Path(os.path.abspath(os.sep)).as_posix()
+"""The filesystem's root, fully qualified - ``/``, or ``C:/`` - for key file paths."""
 
 
-class FixedKeyWrapper(KeyWrapper):
-    """Always reveals and "generates" the same fixed key: isolates apply_to/build from the native KMS
-    while still running a real KeyRingBuilder.build."""
+class KeyFileFactory(CryptoProviderFactory):
+    """Stands in for the native factory: each key file "opens" as a fresh in-memory key, and the
+    path and algorithm asked for are recorded. Python never reads a key file."""
 
     def __init__(self) -> None:
-        self.key = os.urandom(32)
+        self.opened: list[tuple[str, str, AeadAlgorithm]] = []
 
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError("FixedKeyWrapper only reveals.")
+    def open_key_file(self, service_name: str, path: str, algorithm: AeadAlgorithm) -> CryptoProvider:
+        self.opened.append((service_name, path, algorithm))
+        return InMemoryCryptoProvider.create(algorithm)
 
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
+    def create_native_ephemeral(self, service_name: str, algorithm: AeadAlgorithm) -> CryptoProvider:
+        return InMemoryCryptoProvider.create(algorithm)
 
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        # Test double: a plain read. A real key wrapper must refuse a file another account could replace.
-        with open(path, "rb") as file:
-            return bytearray(file.read())
+    def create_ephemeral(self, algorithm: AeadAlgorithm) -> CryptoProvider:
+        return InMemoryCryptoProvider.create(algorithm)
 
 
-def finish(builder: KeyRingBuilder) -> KeyRingBuilder:
-    return builder.with_key_wrapper(FixedKeyWrapper()).with_crypto_provider_factory(AesGcmCryptoProviderFactory()).with_key_refresh_interval(60)
+def finish(builder: KeyRingBuilder, factory: CryptoProviderFactory | None = None) -> KeyRingBuilder:
+    return builder.with_crypto_provider_factory(factory if factory is not None else ManagedCryptoProviderFactory())
 
 
 def valid_options() -> HkdfGuardOptions:
-    return HkdfGuardOptions(service_name="my.service", key_refresh_interval=60, ephemeral_keys=[1])
+    return HkdfGuardOptions(service_name="my.service", ephemeral_keys=[1])
 
 
 @pytest.fixture
 def key_file(tmp_path: Path) -> Path:
-    path = tmp_path / "wrapped-dek-v1.bin"
-    path.write_bytes(b"wrapped")
-    return path
+    return tmp_path / "wrapped-dek-v1.bin"  # never read: only the native library opens key files
 
 
 # --- apply_to --------------------------------------------------------------------------------
@@ -63,20 +59,21 @@ def test_apply_to_returns_the_same_builder_for_chaining() -> None:
     assert HkdfGuardOptions().apply_to(builder) is builder
 
 
-def test_apply_to_sets_service_name_key_refresh_interval_and_max_refresh_failures() -> None:
-    builder = HkdfGuardOptions(service_name="my.service", key_refresh_interval=60, max_refresh_failures=3).apply_to(KeyRingBuilder())
+def test_apply_to_sets_service_name_algorithm_and_ephemeral_key_storage() -> None:
+    builder = HkdfGuardOptions(service_name="my.service", algorithm=AeadAlgorithm.CHACHA20_POLY1305,
+                               ephemeral_key_storage=EphemeralKeyStorage.NATIVE).apply_to(KeyRingBuilder())
 
     assert builder.service_name == "my.service"
-    assert builder.key_refresh_interval == 60
-    assert builder.max_refresh_failures == 3
+    assert builder.algorithm == AeadAlgorithm.CHACHA20_POLY1305
+    assert builder.ephemeral_key_storage == EphemeralKeyStorage.NATIVE
 
 
 def test_apply_to_unset_fields_leave_the_builder_defaults_untouched() -> None:
     builder = HkdfGuardOptions().apply_to(KeyRingBuilder())
 
     assert builder.service_name is None
-    assert builder.key_refresh_interval is None
-    assert builder.max_refresh_failures == KeyRingBuilder.DEFAULT_MAX_REFRESH_FAILURES
+    assert builder.algorithm == AeadAlgorithm.AES_256_GCM
+    assert builder.ephemeral_key_storage == EphemeralKeyStorage.MANAGED
     assert builder.ephemeral_key_rotation_interval == timedelta(hours=24)
     assert builder.ephemeral_key_retention == KeyRingBuilder.DEFAULT_EPHEMERAL_KEY_RETENTION
 
@@ -96,15 +93,10 @@ def test_apply_to_disable_ephemeral_key_rotation_turns_it_off() -> None:
     assert builder.ephemeral_key_rotation_interval is None
 
 
-def test_apply_to_fail_open_on_refresh_failure_clears_the_builders_policy() -> None:
-    builder = HkdfGuardOptions(fail_open_on_refresh_failure=True).apply_to(KeyRingBuilder())
-    assert builder.max_refresh_failures is None
-
-
 def test_apply_to_an_option_the_builder_rejects_raises() -> None:
     # apply_to doesn't validate; the builder's own checks still hold.
-    with pytest.raises(ValueError, match="key_refresh_interval"):
-        HkdfGuardOptions(key_refresh_interval=0).apply_to(KeyRingBuilder())
+    with pytest.raises(ValueError, match="rotation interval"):
+        HkdfGuardOptions(ephemeral_key_rotation_hours=0).apply_to(KeyRingBuilder())
 
 
 def test_apply_to_with_ephemeral_keys_registers_each_on_build() -> None:
@@ -113,15 +105,26 @@ def test_apply_to_with_ephemeral_keys_registers_each_on_build() -> None:
 
 
 def test_apply_to_with_key_files_registers_each_on_build(key_file: Path) -> None:
-    options = HkdfGuardOptions(key_files=[KeyFileOptions(1, key_file)])
-    with finish(options.apply_to(KeyRingBuilder())).build() as ring:
+    factory = KeyFileFactory()
+    options = HkdfGuardOptions(service_name="my.service", key_files=[KeyFileOptions(1, key_file)])
+    with finish(options.apply_to(KeyRingBuilder()), factory).build() as ring:
         assert ring.current_version == 1
+    assert factory.opened == [("my.service", os.path.abspath(key_file), AeadAlgorithm.AES_256_GCM)]
 
 
 def test_apply_to_with_key_files_and_ephemeral_keys_the_highest_version_becomes_current(key_file: Path) -> None:
-    options = HkdfGuardOptions(key_files=[KeyFileOptions(1, str(key_file))], ephemeral_keys=[2])
-    with finish(options.apply_to(KeyRingBuilder())).build() as ring:
+    options = HkdfGuardOptions(service_name="my.service", key_files=[KeyFileOptions(1, str(key_file))], ephemeral_keys=[2])
+    with finish(options.apply_to(KeyRingBuilder()), KeyFileFactory()).build() as ring:
         assert ring.current_version == 2
+
+
+def test_apply_to_gives_each_key_its_algorithm(key_file: Path) -> None:
+    factory = KeyFileFactory()
+    options = HkdfGuardOptions(service_name="my.service", algorithm=AeadAlgorithm.CHACHA20_POLY1305, ephemeral_keys=[3],
+                               key_files=[KeyFileOptions(1, key_file), KeyFileOptions(2, "dek-v2.bin", AeadAlgorithm.AES_256_GCM)])
+    with finish(options.apply_to(KeyRingBuilder()), factory).build() as ring:
+        assert ring.get(3).algorithm == AeadAlgorithm.CHACHA20_POLY1305
+    assert [algorithm for _, _, algorithm in factory.opened] == [AeadAlgorithm.CHACHA20_POLY1305, AeadAlgorithm.AES_256_GCM]
 
 
 # --- validate --------------------------------------------------------------------------------
@@ -152,20 +155,6 @@ def test_a_missing_service_name_fails(service_name: str | None) -> None:
     assert any("service_name" in f for f in options.validate())
 
 
-@pytest.mark.parametrize("interval", [-1, 0, 301])
-def test_a_key_refresh_interval_out_of_range_fails(interval: int) -> None:
-    options = valid_options()
-    options.key_refresh_interval = interval
-    assert any("key_refresh_interval" in f for f in options.validate())
-
-
-@pytest.mark.parametrize("interval", [1, 300, None])
-def test_a_key_refresh_interval_in_range_or_unset_succeeds(interval: int | None) -> None:
-    options = valid_options()
-    options.key_refresh_interval = interval
-    assert options.validate() == []
-
-
 def test_no_key_files_or_ephemeral_keys_fails() -> None:
     options = valid_options()
     options.ephemeral_keys = []
@@ -182,7 +171,7 @@ def test_a_key_file_without_a_path_fails(path: str) -> None:
 
 def test_a_version_registered_twice_across_key_files_and_ephemeral_keys_fails() -> None:
     options = valid_options()
-    options.key_files = [KeyFileOptions(1, "/tmp/dek.bin")]
+    options.key_files = [KeyFileOptions(1, f"{ROOT}tmp/dek.bin")]
     assert any("Version 1 is registered more than once" in f for f in options.validate())
 
 
@@ -195,34 +184,20 @@ def test_a_version_repeated_within_ephemeral_keys_fails() -> None:
 def test_unique_versions_across_key_files_and_ephemeral_keys_succeed() -> None:
     options = valid_options()
     options.ephemeral_keys = [2]
-    options.key_files = [KeyFileOptions(1, "/tmp/dek.bin")]
+    options.key_files = [KeyFileOptions(1, f"{ROOT}tmp/dek.bin")]
     assert options.validate() == []
 
 
 def test_a_key_file_above_every_ephemeral_key_fails_while_rotation_is_on() -> None:
     options = valid_options()
-    options.key_files = [KeyFileOptions(5, "/tmp/dek.bin")]
+    options.key_files = [KeyFileOptions(5, f"{ROOT}tmp/dek.bin")]
     assert any("key_files version 5 is above every ephemeral key version" in f for f in options.validate())
 
 
 def test_a_key_file_above_every_ephemeral_key_succeeds_with_rotation_disabled() -> None:
     options = valid_options()
-    options.key_files = [KeyFileOptions(5, "/tmp/dek.bin")]
+    options.key_files = [KeyFileOptions(5, f"{ROOT}tmp/dek.bin")]
     options.disable_ephemeral_key_rotation = True
-    assert options.validate() == []
-
-
-@pytest.mark.parametrize("failures", [0, -1])
-def test_max_refresh_failures_below_one_fails(failures: int) -> None:
-    options = valid_options()
-    options.max_refresh_failures = failures
-    assert any("max_refresh_failures" in f for f in options.validate())
-
-
-@pytest.mark.parametrize("failures", [1, 10, None])
-def test_max_refresh_failures_at_least_one_or_unset_succeeds(failures: int | None) -> None:
-    options = valid_options()
-    options.max_refresh_failures = failures
     assert options.validate() == []
 
 
@@ -247,8 +222,8 @@ def test_the_rotation_hour_limit_is_the_builders_limit() -> None:
     assert limit <= KeyRingBuilder.MAX_EPHEMERAL_KEY_ROTATION_INTERVAL < limit + timedelta(hours=1)
 
 
-@pytest.mark.parametrize("hours", [1, 24, 24 * 365])
-def test_ephemeral_key_retention_hours_at_least_one_succeed(hours: int) -> None:
+@pytest.mark.parametrize("hours", [1, 24, HkdfGuardOptions.MAX_EPHEMERAL_KEY_RETENTION_HOURS])
+def test_ephemeral_key_retention_hours_in_range_succeed(hours: int) -> None:
     options = valid_options()
     options.ephemeral_key_retention_hours = hours
 
@@ -256,8 +231,8 @@ def test_ephemeral_key_retention_hours_at_least_one_succeed(hours: int) -> None:
     assert options.apply_to(KeyRingBuilder()).ephemeral_key_retention == timedelta(hours=hours)
 
 
-@pytest.mark.parametrize("hours", [0, -1])
-def test_ephemeral_key_retention_hours_below_one_fail(hours: int) -> None:
+@pytest.mark.parametrize("hours", [0, -1, HkdfGuardOptions.MAX_EPHEMERAL_KEY_RETENTION_HOURS + 1])
+def test_ephemeral_key_retention_hours_out_of_range_fail(hours: int) -> None:
     options = valid_options()
     options.ephemeral_key_retention_hours = hours
     assert any("ephemeral_key_retention_hours" in f for f in options.validate())
@@ -276,32 +251,43 @@ def test_disabling_rotation_alone_succeeds() -> None:
     assert options.validate() == []
 
 
-def test_fail_open_alone_succeeds() -> None:
+def test_validate_reports_every_failure_at_once() -> None:
+    failures = HkdfGuardOptions(service_name="bad..name", ephemeral_key_rotation_hours=0, ephemeral_key_retention_hours=0).validate()
+    assert len(failures) == 4  # service name, rotation, retention, and no keys
+
+
+def test_a_key_file_without_a_service_name_fails() -> None:
+    options = HkdfGuardOptions(key_files=[KeyFileOptions(1, "dek.bin")])
+    assert "service_name is required with key files: it names the KEK they are wrapped under." in options.validate()
+
+
+def test_native_ephemeral_keys_without_a_service_name_fail() -> None:
+    options = HkdfGuardOptions(ephemeral_key_storage=EphemeralKeyStorage.NATIVE, ephemeral_keys=[1])
+    assert "service_name is required with native ephemeral keys: it names the KEK they are wrapped under." in options.validate()
+
+
+@pytest.mark.parametrize("algorithm", list(AeadAlgorithm))
+def test_every_algorithm_is_valid(algorithm: AeadAlgorithm) -> None:
     options = valid_options()
-    options.fail_open_on_refresh_failure = True
+    options.algorithm = algorithm
+    options.key_files = [KeyFileOptions(0, f"{ROOT}dek.bin", algorithm)]
     assert options.validate() == []
 
 
-def test_fail_open_with_max_refresh_failures_fails() -> None:
+@pytest.mark.parametrize("value", [0, 3, True])
+def test_an_unknown_algorithm_fails(value: int) -> None:
     options = valid_options()
-    options.fail_open_on_refresh_failure = True
-    options.max_refresh_failures = 3
-    assert any("fail_open_on_refresh_failure" in f for f in options.validate())
+    options.algorithm = value  # type: ignore[assignment]
+    options.key_files = [KeyFileOptions(0, f"{ROOT}dek.bin", value)]  # type: ignore[arg-type]
+    assert options.validate() == ["algorithm must be Aes256Gcm or ChaCha20Poly1305.",
+                                  "key_files version 0 has an unknown algorithm; it must be Aes256Gcm or ChaCha20Poly1305."]
 
 
-def test_validate_reports_every_failure_at_once() -> None:
-    failures = HkdfGuardOptions(service_name="bad..name", key_refresh_interval=0, max_refresh_failures=0).validate()
-    assert len(failures) == 4  # service name, interval, max failures, and no keys
-
-
-@pytest.mark.parametrize(("failures", "valid"), [(1, True), (100, True), (0, False), (101, False)])
-def test_max_refresh_failures_must_be_from_one_to_one_hundred(failures: int, valid: bool) -> None:
+@pytest.mark.parametrize("value", [2, -1, False])
+def test_an_unknown_ephemeral_key_storage_fails(value: int) -> None:
     options = valid_options()
-    options.max_refresh_failures = failures
-    problems = options.validate()
-    assert (problems == []) is valid
-    if not valid:
-        assert problems == ["max_refresh_failures must be between 1 and 100."]
+    options.ephemeral_key_storage = value  # type: ignore[assignment]
+    assert options.validate() == ["ephemeral_key_storage must be Managed or Native."]
 
 
 def test_require_valid_returns_the_same_options() -> None:
@@ -311,79 +297,94 @@ def test_require_valid_returns_the_same_options() -> None:
 
 def test_require_valid_raises_with_every_failure() -> None:
     with pytest.raises(OptionsValidationError) as raised:
-        HkdfGuardOptions(key_refresh_interval=0).require_valid()
+        HkdfGuardOptions(ephemeral_key_retention_hours=0).require_valid()
 
     assert len(raised.value.failures) == 3
     assert isinstance(raised.value, ValueError)
-    assert "key_refresh_interval must be between 1 and 300 seconds." in str(raised.value)
+    assert "ephemeral_key_retention_hours must be between 1 and 87600." in str(raised.value)
 
 
 # --- from_mapping ----------------------------------------------------------------------------
 
-DOTNET_APPSETTINGS = """
-{
-  "HkdfGuard": {
+DOTNET_APPSETTINGS = f"""
+{{
+  "HkdfGuard": {{
     "ServiceName": "com.example.orders",
-    "KeyRefreshInterval": 60,
-    "MaxRefreshFailures": 3,
+    "Algorithm": "ChaCha20Poly1305",
+    "EphemeralKeyStorage": "Native",
     "EphemeralKeyRotationHours": 12,
     "EphemeralKeyRetentionHours": 48,
-    "KeyFiles": [ { "Version": 1, "Path": "/etc/myapp/wrapped-dek-v1.bin" } ],
+    "KeyFiles": [ {{ "Version": 1, "Path": "{ROOT}etc/myapp/wrapped-dek-v1.bin", "Algorithm": "Aes256Gcm" }} ],
     "EphemeralKeys": [ 2 ]
-  }
-}
+  }}
+}}
 """
 
 
 def test_from_mapping_reads_a_dotnet_appsettings_section() -> None:
     options = HkdfGuardOptions.from_mapping(json.loads(DOTNET_APPSETTINGS)["HkdfGuard"])
 
-    assert options == HkdfGuardOptions(service_name="com.example.orders", key_refresh_interval=60, max_refresh_failures=3,
+    assert options == HkdfGuardOptions(service_name="com.example.orders", algorithm=AeadAlgorithm.CHACHA20_POLY1305,
+                                       ephemeral_key_storage=EphemeralKeyStorage.NATIVE,
                                        ephemeral_key_rotation_hours=12, ephemeral_key_retention_hours=48,
-                                       key_files=[KeyFileOptions(1, "/etc/myapp/wrapped-dek-v1.bin")], ephemeral_keys=[2])
+                                       key_files=[KeyFileOptions(1, f"{ROOT}etc/myapp/wrapped-dek-v1.bin", AeadAlgorithm.AES_256_GCM)],
+                                       ephemeral_keys=[2])
     assert options.validate() == []
 
 
 def test_from_mapping_reads_a_snake_case_toml_table() -> None:
-    settings = tomllib.loads("""
+    settings = tomllib.loads(f"""
         [hkdfguard]
         service_name = "com.example.orders"
-        key_refresh_interval = 60
-        fail_open_on_refresh_failure = true
+        algorithm = "chacha20_poly1305"
+        ephemeral_key_storage = "managed"
         disable_ephemeral_key_rotation = true
         ephemeral_keys = [1]
-        key_files = [{ version = 2, path = "dek-v2.bin" }]
+        key_files = [{{ version = 2, path = "{ROOT}dek-v2.bin" }}]
     """)
 
     options = HkdfGuardOptions.from_mapping(settings["hkdfguard"])
 
-    assert options.fail_open_on_refresh_failure
+    assert options.algorithm == AeadAlgorithm.CHACHA20_POLY1305
+    assert options.ephemeral_key_storage == EphemeralKeyStorage.MANAGED
     assert options.disable_ephemeral_key_rotation
-    assert options.key_files == [KeyFileOptions(2, "dek-v2.bin")]
+    assert options.key_files == [KeyFileOptions(2, f"{ROOT}dek-v2.bin")]
     assert options.validate() == []
 
 
 def test_from_mapping_matches_keys_ignoring_case_and_underscores() -> None:
-    options = HkdfGuardOptions.from_mapping({"SERVICENAME": "a.b", "Key_Refresh_Interval": 5, "ephemeralkeys": [1]})
-    assert (options.service_name, options.key_refresh_interval, options.ephemeral_keys) == ("a.b", 5, [1])
+    options = HkdfGuardOptions.from_mapping({"SERVICENAME": "a.b", "Ephemeral_Key_Rotation_Hours": 5, "ephemeralkeys": [1]})
+    assert (options.service_name, options.ephemeral_key_rotation_hours, options.ephemeral_keys) == ("a.b", 5, [1])
 
 
 def test_from_mapping_converts_strings_as_ini_files_and_environment_variables_supply_them() -> None:
     options = HkdfGuardOptions.from_mapping({
-        "KeyRefreshInterval": " 60 ", "MaxRefreshFailures": "+3", "FailOpenOnRefreshFailure": "False",
+        "EphemeralKeyRetentionHours": " 60 ", "Algorithm": " 2 ", "EphemeralKeyStorage": "1",
         "DisableEphemeralKeyRotation": "TRUE", "EphemeralKeys": ["1", 2], "KeyFiles": [{"Version": "3", "Path": "k.bin"}],
     })
 
-    assert options.key_refresh_interval == 60
-    assert options.max_refresh_failures == 3
-    assert options.fail_open_on_refresh_failure is False
+    assert options.ephemeral_key_retention_hours == 60
+    assert options.algorithm == AeadAlgorithm.CHACHA20_POLY1305
+    assert options.ephemeral_key_storage == EphemeralKeyStorage.NATIVE
     assert options.disable_ephemeral_key_rotation is True
     assert options.ephemeral_keys == [1, 2]
     assert options.key_files == [KeyFileOptions(3, "k.bin")]
 
 
+@pytest.mark.parametrize(("value", "expected"), [
+    ("Aes256Gcm", AeadAlgorithm.AES_256_GCM), ("aes256gcm", AeadAlgorithm.AES_256_GCM), ("AES_256_GCM", AeadAlgorithm.AES_256_GCM),
+    ("ChaCha20Poly1305", AeadAlgorithm.CHACHA20_POLY1305), ("CHACHA20_POLY1305", AeadAlgorithm.CHACHA20_POLY1305),
+    (1, AeadAlgorithm.AES_256_GCM), ("2", AeadAlgorithm.CHACHA20_POLY1305), (AeadAlgorithm.CHACHA20_POLY1305, AeadAlgorithm.CHACHA20_POLY1305),
+])
+def test_from_mapping_reads_an_algorithm_by_name_or_number(value: object, expected: AeadAlgorithm) -> None:
+    options = HkdfGuardOptions.from_mapping({"Algorithm": value, "KeyFiles": [{"Version": 1, "Path": "k.bin", "Algorithm": value}]})
+    assert options.algorithm == expected
+    assert options.key_files[0].algorithm == expected
+
+
 def test_from_mapping_treats_none_as_unset() -> None:
-    options = HkdfGuardOptions.from_mapping(dict.fromkeys(["ServiceName", "KeyRefreshInterval", "FailOpenOnRefreshFailure", "KeyFiles", "EphemeralKeys"]))
+    options = HkdfGuardOptions.from_mapping(dict.fromkeys(["ServiceName", "Algorithm", "EphemeralKeyStorage", "DisableEphemeralKeyRotation",
+                                                           "KeyFiles", "EphemeralKeys"]))
     assert options == HkdfGuardOptions()
 
 
@@ -397,8 +398,8 @@ def test_from_mapping_accepts_key_file_options_and_path_objects() -> None:
 
 
 def test_from_mapping_leaves_validation_to_the_caller() -> None:
-    options = HkdfGuardOptions.from_mapping({"KeyRefreshInterval": 0})
-    assert any("key_refresh_interval" in f for f in options.validate())
+    options = HkdfGuardOptions.from_mapping({"EphemeralKeyRotationHours": 0})
+    assert any("ephemeral_key_rotation_hours" in f for f in options.validate())
 
 
 def test_from_mapping_key_file_without_a_path_reads_and_then_fails_validation() -> None:
@@ -407,10 +408,10 @@ def test_from_mapping_key_file_without_a_path_reads_and_then_fails_validation() 
 
 
 def test_from_mapping_then_require_valid_then_apply_to_builds_a_ring(key_file: Path) -> None:
-    settings = {"ServiceName": "my.service", "KeyRefreshInterval": 60, "KeyFiles": [{"Version": 1, "Path": str(key_file)}], "EphemeralKeys": [2]}
+    settings = {"ServiceName": "my.service", "KeyFiles": [{"Version": 1, "Path": str(key_file)}], "EphemeralKeys": [2]}
 
     builder = HkdfGuardOptions.from_mapping(settings).require_valid().apply_to(KeyRingBuilder())
-    with builder.with_key_wrapper(FixedKeyWrapper()).with_crypto_provider_factory(AesGcmCryptoProviderFactory()).build() as ring:
+    with finish(builder, KeyFileFactory()).build() as ring:
         assert ring.current_version == 2
 
 
@@ -419,11 +420,17 @@ def test_from_mapping_then_require_valid_then_apply_to_builds_a_ring(key_file: P
     ({"ServiceName": "a.b", "service_name": "c.d"}, r"'service_name' more than once"),
     ({1: "a.b"}, r"key that is not a string"),
     ({"ServiceName": 5}, r"settings\.service_name must be a string"),
-    ({"KeyRefreshInterval": "sixty"}, r"settings\.key_refresh_interval must be an integer"),
-    ({"KeyRefreshInterval": 60.5}, r"must be an integer"),
-    ({"KeyRefreshInterval": True}, r"must be an integer"),
-    ({"FailOpenOnRefreshFailure": "yes"}, r"settings\.fail_open_on_refresh_failure must be true or false"),
-    ({"FailOpenOnRefreshFailure": 1}, r"must be true or false"),
+    ({"EphemeralKeyRotationHours": "sixty"}, r"settings\.ephemeral_key_rotation_hours must be an integer"),
+    ({"EphemeralKeyRotationHours": 60.5}, r"must be an integer"),
+    ({"EphemeralKeyRotationHours": True}, r"must be an integer"),
+    ({"DisableEphemeralKeyRotation": "yes"}, r"settings\.disable_ephemeral_key_rotation must be true or false"),
+    ({"DisableEphemeralKeyRotation": 1}, r"must be true or false"),
+    ({"Algorithm": "AesGcm"}, r"settings\.algorithm must be Aes256Gcm or ChaCha20Poly1305; it is 'AesGcm'"),
+    ({"Algorithm": 3}, r"settings\.algorithm must be Aes256Gcm or ChaCha20Poly1305"),
+    ({"Algorithm": "0"}, r"settings\.algorithm must be"),
+    ({"Algorithm": True}, r"settings\.algorithm must be"),
+    ({"EphemeralKeyStorage": "Tpm"}, r"settings\.ephemeral_key_storage must be Managed or Native"),
+    ({"KeyFiles": [{"Version": 1, "Path": "a", "Algorithm": "x"}]}, r"settings\.key_files\[0\]\.algorithm must be"),
     ({"EphemeralKeys": "1"}, r"settings\.ephemeral_keys must be a list"),
     ({"EphemeralKeys": 1}, r"must be a list"),
     ({"EphemeralKeys": [1, "x"]}, r"settings\.ephemeral_keys\[1\] must be an integer"),
@@ -455,24 +462,19 @@ def test_a_version_outside_the_signed_32_bit_range_is_reported() -> None:
     assert not any("Version 1 " in f for f in failures)
 
 
-@pytest.mark.parametrize("days", [0, -1, HkdfGuardOptions.MAX_KEY_FILE_MAX_AGE_DAYS + 1])
-def test_key_file_max_age_days_out_of_range_fail(days: int) -> None:
+@pytest.mark.parametrize("path", ["dek.bin", "keys/dek.bin", "./dek.bin", "../dek.bin", "~/dek.bin"])
+def test_a_relative_key_file_path_fails(path: str) -> None:
     options = valid_options()
-    options.key_file_max_age_days = days
-    assert options.validate() == ["key_file_max_age_days must be between 1 and 3650."]
+    options.key_files = [KeyFileOptions(0, path)]
+    assert options.validate() == [f"key_files version 0 has the path {path!r}, which isn't fully qualified: the file opened would depend "
+                                  "on the working directory. Give the full path."]
 
 
-@pytest.mark.parametrize("days", [1, 365, HkdfGuardOptions.MAX_KEY_FILE_MAX_AGE_DAYS])
-def test_key_file_max_age_days_in_range_succeed_and_apply_to_the_builder(days: int) -> None:
-    options = valid_options()
-    options.key_file_max_age_days = days
-
-    assert options.validate() == []
-    assert options.apply_to(KeyRingBuilder()).key_file_max_age_days == days
-
-
-def test_key_file_max_age_days_unset_keeps_the_builders_default_and_reads_from_appsettings() -> None:
-    assert HkdfGuardOptions().apply_to(KeyRingBuilder()).key_file_max_age_days == KeyRingBuilder.DEFAULT_KEY_FILE_MAX_AGE_DAYS == 365
-    assert HkdfGuardOptions.MAX_KEY_FILE_MAX_AGE_DAYS == KeyRingBuilder.MAX_KEY_FILE_MAX_AGE_DAYS == 3650
-    assert HkdfGuardOptions.from_mapping(json.loads('{"HkdfGuard": {"KeyFileMaxAgeDays": "180"}}')["HkdfGuard"]).key_file_max_age_days == 180
-    assert HkdfGuardOptions.from_mapping({"key_file_max_age_days": 90}).key_file_max_age_days == 90
+@pytest.mark.parametrize(("path", "platform", "qualified"), [
+    ("/etc/k.bin", "linux", True), ("etc/k.bin", "linux", False), ("C:\\keys\\k.bin", "linux", False),
+    ("C:\\keys\\k.bin", "win32", True), ("C:/keys/k.bin", "win32", True), ("C:keys\\k.bin", "win32", False),
+    ("\\keys\\k.bin", "win32", False), ("\\\\server\\share\\k.bin", "win32", True), ("/etc/k.bin", "win32", False),
+])
+def test_a_key_file_path_is_fully_qualified_as_the_native_factory_judges_it(path: str, platform: str, qualified: bool) -> None:
+    assert _is_fully_qualified(path, platform) is qualified
+    assert native_rule(path, platform) is qualified

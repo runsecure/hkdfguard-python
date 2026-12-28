@@ -8,7 +8,11 @@ The provider must be loaded into the libcrypto ``ssl`` itself uses: this finds t
 process's mappings (``/proc/self/maps``), checks it is the version ``ssl`` reports, and calls its
 ``OSSL_PROVIDER_load`` - also loading ``default`` first when it isn't yet, since an explicit load
 would otherwise stop it loading on its own. A Python whose ``ssl`` has OpenSSL built in (as
-python-build-standalone's does) has no such library to load a provider into, and is refused."""
+python-build-standalone's does) has no such library to load a provider into, and is refused.
+
+Before the first load, every location the environment could make a provider load code from - OpenSSL's
+module, engine and configuration locations, the PKCS#11 module, a TCTI module path, the dynamic
+linker's search and preload lists - must be root's alone (see :mod:`._provider_environment`)."""
 
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ import ssl
 import threading
 from typing import Any, Final
 
-from hkdfguard.options.certificate import _der
+from hkdfguard.options.certificate import _der, _provider_environment
 from hkdfguard.options.certificate._errors import UnsupportedCertificateError
 
 PKCS11_URI_LABEL: Final = "PKCS#11 PROVIDER URI"
@@ -72,12 +76,15 @@ def ensure_loaded(provider: str) -> None:
 
     :raises UnsupportedCertificateError: this Python's ``ssl`` can't host a provider, or the provider
         can't be loaded (not installed, or its module fails to initialize)
+    :raises PermissionError: the environment names a location a provider could load code from that
+        isn't root's alone - checked before each provider not yet loaded
     """
     if ssl.OPENSSL_VERSION_INFO[0] < 3:
         raise UnsupportedCertificateError(f"OpenSSL providers need OpenSSL 3; this Python's ssl module has {ssl.OPENSSL_VERSION}.")
     with _lock:
         if provider in _loaded:
             return
+        _provider_environment.verify_process_environment()
         library = _libcrypto()
         for name in ("default", provider):
             if name in _loaded or (name == "default" and library.OSSL_PROVIDER_available(None, name.encode())):

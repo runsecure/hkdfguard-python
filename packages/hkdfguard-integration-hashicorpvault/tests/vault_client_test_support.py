@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+import socket
 import ssl
 import threading
 import time
@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from hkdfguard.abstractions import DataProtector, KeyWrapper, WritableBuffer
+from hkdfguard.abstractions import DataProtector
 from hkdfguard.integration.hashicorpvault import StaticVaultToken, VaultClient
 
 TOKEN = "hvs.CAESIFakeTokenForTests"
@@ -145,26 +145,6 @@ class FakeVault:
         self._server.server_close()
 
 
-class FixedKeyWrapper(KeyWrapper):
-    """A KeyWrapper that always reveals the same fixed key."""
-
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Any, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Any, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 def decrypt(protector: DataProtector, protected: str | StaticVaultToken) -> str:
     """What a protected token decrypts to."""
     text = protected.get_token() if isinstance(protected, StaticVaultToken) else protected
@@ -182,3 +162,53 @@ class Tls:
 
     ca_pem: bytes
     server_context: ssl.SSLContext
+
+
+class DripServer:
+    """A server on 127.0.0.1 that answers each request a byte at a time, one every ``interval`` - as a
+    hostile Vault or proxy could, to hold a request far past its timeout: the status line and headers
+    (``head``, dripped too if ``drip_head``), then ``body``."""
+
+    def __init__(self, head: bytes, body: bytes, *, interval: float = 0.05, drip_head: bool = False) -> None:
+        self._head = head
+        self._body = body
+        self._interval = interval
+        self._drip_head = drip_head
+        self._stop = threading.Event()
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self._listener.settimeout(0.05)
+        self.port: int = self._listener.getsockname()[1]
+        self.address = f"http://127.0.0.1:{self.port}"
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                connection, _ = self._listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            threading.Thread(target=self._answer, args=(connection,), daemon=True).start()
+
+    def _answer(self, connection: socket.socket) -> None:
+        with connection:
+            received = b""
+            while b"\r\n\r\n" not in received:
+                chunk = connection.recv(4096)
+                if not chunk:
+                    return
+                received += chunk
+            try:
+                if not self._drip_head:
+                    connection.sendall(self._head)
+                for byte in (self._head if self._drip_head else b"") + self._body:
+                    if self._stop.wait(self._interval):
+                        return
+                    connection.sendall(bytes([byte]))
+            except OSError:
+                return
+
+    def close(self) -> None:
+        self._stop.set()
+        self._listener.close()

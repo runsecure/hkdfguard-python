@@ -57,17 +57,40 @@ To trust a private CA or present a client certificate, set `tls` to a `VaultTlsO
 PEM, as vault-client-go does, or a password-protected PKCS#12 trust store (`trust_store_file`) and
 client key store (`client_key_store_file`). JKS isn't read.
 
+Every TLS file must come from where only administrators could put it. The CA certificate file
+(`VAULT_CACERT`), each file in the CA directory (`VAULT_CAPATH`), the client certificate and key
+(`VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY`) and both key stores are read through `TrustedFile`. Each
+is refused unless only administrators, and the principals `VaultTlsOptions.file_trust` names, could
+have written or replaced it and every folder above it. Whoever can add a CA certificate can have the
+client trust their own server and send it the token. Add the account or group that deploys the
+files to `file_trust` (`from_environment`'s `tls_file_trust`), never the account the application
+runs as, except on a developer machine:
+
+```python
+from hkdfguard.securefile import KeyFileTrust
+
+options = VaultClientOptions.from_environment(token_protector, tls_file_trust=KeyFileTrust(unix_group_ids=[deploy_gid]))
+```
+
 A store's password is given encrypted, by a protector on your key ring created for
 `VaultTlsOptions.PASSWORD_PURPOSE` (`VaultTlsOptions.protect_password`). It's decrypted only while
 the store is read. To supply your own `ssl.SSLContext` instead, set `ssl_context`. You can't combine
 the two.
 
-The transit key wrapper and the secret cache take the same `VaultTlsOptions` through their own
-`tls` option.
+The secret cache and the pipeline writer take the same `VaultTlsOptions` through their own `tls`
+option.
 
 > **Security:** The address must be `https`. Plain `http` is allowed only on a loopback address (a
 > local Vault Agent or dev server), or when you set `allow_unencrypted_http`, because every request
-> carries a token.
+> carries a token. Loopback means a loopback IP address (`127.0.0.1`, `[::1]`), or `localhost`
+> only if it resolves to loopback addresses alone, checked when the client is created and before a
+> redirect is followed. Prefer the IP address: a name is resolved again when the client connects.
+
+Errors keep secrets out of what gets logged. A response that isn't Vault's error list (a proxy's
+page, say) is never quoted in the exception's message; it is in `raw_response_bytes`. An
+exception's `request_url` and `redirect_location` hold no user info, query or fragment, an address
+that is refused is quoted without them, and an environment variable that can't be read is named
+but never quoted, since `VAULT_ADDR` can hold credentials.
 
 ## 3. Authenticate
 
@@ -91,8 +114,7 @@ asks it for a protected token on every request.
 These are the same token types `HashiCorpVaultSecretCache` takes. A protected token only works for
 the protector it was protected with, though. The cache's purpose
 (`HashiCorpVaultSecretCache.TOKEN_PURPOSE`) isn't the client's, so protect a token separately for
-each. The transit key wrapper takes a `VaultTokenSource` instead, because it runs before there is a
-key ring.
+each. The pipeline writer takes a `VaultTokenSource` instead, because a pipeline has no key ring.
 
 ## 4. Call Vault
 
@@ -117,6 +139,13 @@ takes:
 It returns a `VaultResponse` whose `data` is a typed model from `schema`. Where Vault's spec
 doesn't type the response, `data` is a `dict[str, JsonValue]`. Every method has an `_async`
 counterpart (`kv_v2_read_async`) for asyncio.
+
+None of these prints what it holds. A model's `repr()` names only the fields that are set
+(`AppRoleLoginRequest(set: role_id, secret_id)`), a `JsonValue`'s only its kind and size
+(`JsonValue(object, 2 members)`), and a `VaultResponse`'s leaves out `data`, `auth` and `wrap_info`.
+So logging a request or response, an assertion diff, or an error reporter that captures locals
+never writes a credential or a secret's data. `JsonValue.to_json_text()` gives the JSON text when
+you want it.
 
 ```python
 from hkdfguard.integration.hashicorpvault import VaultRequestOptions
@@ -184,7 +213,7 @@ can't use it as it is.
 
 A request fails with `VaultResponseError` when Vault refuses it, carrying Vault's status and error
 messages. A redirect the client won't follow fails with `VaultRedirectError`. Both are a
-`VaultRequestError`, which the cache and the transit key wrapper fail with too.
+`VaultRequestError`, which the cache and the pipeline writer fail with too.
 
 A request that gets no answer fails with the `OSError` or `http.client.HTTPException` the
 connection raised. One that outlives `request_timeout` (60 seconds by default) fails with
@@ -209,14 +238,15 @@ except VaultResponseError as error:
 | Login and wrapping tokens in responses | Strings | Protected as they're read (`StaticVaultToken`) |
 | Address | Any scheme | `https`, or `http` on loopback; any other `http` needs `allow_unencrypted_http` |
 | Unix domain sockets | Yes | No |
-| Redirects | Follows one, never `https` to `http`, to any host | Refused (`VaultRedirectError`) unless `follow_redirects` is set; then one, never `https` to `http`, and only to the address's host or one listed in `redirect_hosts` (an HA cluster's other nodes) |
+| Redirects | Follows one, never `https` to `http`, to any host | Refused (`VaultRedirectError`) unless `follow_redirects` is set; then one, never `https` to `http`, and only to the address's own host and port or a host listed in `redirect_hosts` (an HA cluster's other nodes) |
 | Address with a path | Path dropped | Kept as a prefix, for Vault behind a reverse proxy |
 | Free-form values | `map[string]interface{}` | `dict[str, object]` sent, `dict[str, JsonValue]` returned |
 | Optional fields | Zero values left out (`omitempty`) | `None` by default and left out, so `False` and `0` can be sent |
 | Response fields Vault types differently from its spec | Decoding fails | A number where the spec says string is read as its text |
 | Rate limiting | `rate.Limiter` | `VaultRateLimiter`, the same token bucket |
-| Retries | Yes | Yes, as vault-client-go - except `sys/wrapping/unwrap` and `rewrap`, which use up their token: retried only if the request never left the process, or Vault answered 412 or 429 |
-| Response size | Unlimited | At most `VaultClient.MAX_RESPONSE_LENGTH` (32 MiB, Vault's own request limit); `read_raw` streams larger bodies |
+| Retries | Yes, every method | Yes, as vault-client-go - except `sys/wrapping/unwrap` and `rewrap` (under any namespace, with or without a trailing slash), which use up their token, and every `POST`, which may be made twice: retried only if the request never left the process, or Vault answered 412 or 429. `VaultRetryOptions(replay_writes=True)` retries a `POST` as vault-client-go does |
+| Response size | Unlimited | At most `VaultClient.MAX_RESPONSE_LENGTH` (32 MiB, Vault's own request limit) and a million JSON values; `read_raw` streams larger bodies |
+| Timeout | Go's client timeout, for the whole exchange | `request_timeout` is a deadline for the whole request, retries included: a server answering a byte at a time is cut off at it |
 | MFA, namespaces, replication, callbacks, TLS | Yes | Yes, as vault-client-go |
 | Every request | | Sends `X-Vault-Request: true`, as the `vault` CLI does |
 | Typed endpoints | All 907 | The 103 `generator.json` names: logins and tokens, KV, cubbyhole, transit, and a few of `sys/` |
@@ -267,6 +297,11 @@ To update:
    It reads `generator.json` beside the spec, or the file `--settings` names. It rewrites only the
    files that changed, and deletes `.py` files it no longer produces. `--spec` and `--output`
    choose other files.
+
+   The spec's text becomes code, so the generator escapes all of it. It refuses an `info.version`
+   that isn't a plain version (letters, digits, `.`, `+` and `-`, at most 32), and a path holding
+   anything but letters, digits and `/_{}.-^*$+`. Even so, review the regenerated diff, and take the
+   spec only from a source you trust.
 3. Run the tests. `test_the_generated_code_is_what_the_spec_generates` fails whenever the
    checked-in code isn't what the spec and `generator.json` generate, so a hand edit to
    `_generated` doesn't survive. `test_the_generated_api_is_the_subset_generator_json_names` pins

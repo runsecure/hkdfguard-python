@@ -124,7 +124,8 @@ class CertificateFileOptions:
     """A certificate and its key read from files, by absolute paths. The key must be protected by a
     password - a password-protected PKCS#12 file, or an encrypted PKCS#8 PEM key - and the password
     comes from the secret :attr:`password_secret_name` names, never from configuration. An
-    unprotected key file is refused unless :attr:`allow_unprotected_private_key` is set."""
+    unprotected key file - as a container's mounted secret is - is refused unless
+    :attr:`allow_unprotected_private_key` is set."""
 
     path: str | None = None
     """The certificate file - PKCS#12, or a PEM certificate."""
@@ -142,8 +143,18 @@ class CertificateFileOptions:
 
     allow_unprotected_private_key: bool = False
     """Accepts a key file with no password - a PKCS#12 file without one, or a plain PEM key - whose
-    private key is then plaintext on disk, protected only by file permissions. Set it only for
-    development."""
+    private key is then plaintext, protected only by who can read the file.
+
+    Set it where the platform delivers and guards the key: a secret mounted into a container (a
+    Kubernetes secret or CSI secrets-store volume, a Docker or Podman secret), which the
+    orchestrator writes from its own secret store and only the container sees; a file a sidecar or
+    agent writes for a short-lived certificate; or development. On a host, where the key would sit
+    plaintext on disk, prefer an encrypted key and :attr:`password_secret_name`, or a store or TPM.
+
+    The file is read through :class:`~hkdfguard.securefile.TrustedFile`, which checks who can
+    *write* it and the folders above it - not who can read it: a plain key other accounts can read
+    still loads. Limit who can read it yourself: mode ``0400`` or ``0600`` for the service's
+    account (a Kubernetes volume's ``defaultMode: 0400`` with the pod's ``runAsUser``), or an ACL."""
 
 
 @dataclass

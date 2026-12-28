@@ -150,9 +150,7 @@ activemq-data/
 *.sage.py
 
 # Local settings for the integration tests that call cloud services: which
-# keys they use (see docs/how-to/run-azure-key-vault-integration-tests.md,
-# docs/how-to/run-google-kms-integration-tests.md and
-# docs/how-to/run-hashicorp-vault-transit-integration-tests.md).
+# secrets they use (see the run-*-integration-tests.md pages in docs/how-to).
 # Kept on each developer's machine, like hkdfguard-dotnet's *.runsettings.
 *.test.properties
 
@@ -228,3 +226,6 @@ __marimo__/
 
 # JetBrains IDE settings
 .idea/
+
+# Claude Code local config and skills (generated tests are committed, not the skill)
+.claude/

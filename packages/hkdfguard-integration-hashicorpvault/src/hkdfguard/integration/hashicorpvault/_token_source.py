@@ -1,5 +1,5 @@
-"""The Vault token a key wrapper (HashiCorpVaultTransitKeyWrapper) makes its requests with, copied into memory the
-wrapper zeroes."""
+"""The Vault token a pipeline writer (HashiCorpVaultSecretPipelineWriter) makes its requests with, copied into
+memory the writer zeroes."""
 
 from __future__ import annotations
 
@@ -19,20 +19,19 @@ MAX_TOKEN_LENGTH: Final = 2048
 
 
 class VaultTokenSource(ABC):
-    """Supplies the Vault token every transit request is made with. Getting that token - logging in
-    with AppRole, Kubernetes or a certificate, renewing it, replacing it before it expires - is the
-    source's job, not the wrapper's, so any auth method can sit behind it.
+    """Supplies the Vault token every request is made with. Getting that token - logging in with
+    AppRole, Kubernetes or a certificate, renewing it, replacing it before it expires - is the
+    source's job, not the cache's or the writer's, so any auth method can sit behind it.
     :class:`StaticVaultTokenSource` is a token you already hold.
 
     The token is copied into a bytearray the wrapper owns and zeroes once the request has been sent,
     rather than returned as a ``str`` that would live until collected. (The cache's
-    ``VaultTokenProvider`` hands its token over protected by the key ring instead; a key wrapper
-    can't, since it runs before there is a key ring.)
+    ``VaultTokenProvider`` hands its token over protected by the key ring instead; a pipeline writer
+    can't, since a pipeline has no key ring.)
 
-    Asked once per wrap, unwrap or generate - not per retry - on a thread of its own. The wrapper waits
-    at most its :attr:`~HashiCorpVaultTransitKeyWrapperOptions.timeout` for it; a source that takes
-    longer fails the call with ``TimeoutError``, and whatever it copies afterwards is zeroed rather
-    than used. A source's failure fails the call as it is, and isn't retried: retrying a login is the
+    Asked once per request - not per retry - on a thread of its own. The writer waits at most its
+    request timeout for it; a source that takes longer fails the call with ``TimeoutError``, and
+    whatever it copies afterwards is zeroed rather than used. A source's failure fails the call as it is, and isn't retried: retrying a login is the
     source's own business.
     """
 

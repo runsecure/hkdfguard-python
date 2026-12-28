@@ -3,12 +3,17 @@
 The reader never copies: every element is a ``memoryview`` slice of the buffer it was read from, so
 decrypted contents can be parsed where they lie and wiped once used. It reads BER as well as DER -
 indefinite lengths and constructed strings, as NSS and older Java tools write PKCS#12 files - and
-:func:`octets` joins a constructed OCTET STRING's segments into a new buffer the caller wipes."""
+:func:`octets` joins a constructed OCTET STRING's segments into a new buffer the caller wipes.
+
+Every byte is parsed once: an element's children are kept once read, whether :func:`read` parsed them
+to find an indefinite length's end or :meth:`Element.children` did. Each file shares an
+:class:`ElementBudget`, so a crafted file - a deep nest of indefinite lengths, a flat SEQUENCE of
+two-byte elements - costs bounded time and memory before anything authenticates it."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 BOOLEAN: Final = 0x01
@@ -24,10 +29,35 @@ CONTEXT_0: Final = 0xA0  # [0], constructed
 
 _CONSTRUCTED: Final = 0x20
 _MAX_DEPTH: Final = 32
+# A constructed string's segments are themselves primitive in every encoder seen; BER allows nesting,
+# but a few levels are all anything writes.
+_MAX_STRING_NESTING: Final = 3
+# An OID arc as long as a UUID's (2.25.<128 bits>) takes 19 base-128 octets.
+_MAX_ARC_OCTETS: Final = 20
+
+MAX_ELEMENTS: Final = 10_000
+"""The most elements one file is read as: far more than a PKCS#12 file or key holds (each
+certificate is a few, being parsed by ``cryptography``, not here), and few enough that a file of two-byte
+elements can't take hundreds of megabytes as objects."""
 
 
 class DerError(ValueError):
     """The bytes aren't the ASN.1 they were read as."""
+
+
+class ElementBudget:
+    """The elements one file may still be read as, shared by every :func:`read` of it."""
+
+    __slots__ = ("remaining",)
+
+    def __init__(self, limit: int = MAX_ELEMENTS) -> None:
+        self.remaining = limit
+
+    def spend(self) -> None:
+        """:raises DerError: the file has been read as :data:`MAX_ELEMENTS` elements already"""
+        if self.remaining <= 0:
+            raise DerError(f"The data holds more than {MAX_ELEMENTS} elements, more than any certificate or key file.")
+        self.remaining -= 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +71,10 @@ class Element:
     contents: memoryview
     encoding: memoryview
     indefinite: bool = False
+    depth: int = field(default=0, compare=False, repr=False)
+    budget: ElementBudget = field(default_factory=ElementBudget, compare=False, repr=False)
+    # Its children once read - by _read, finding an indefinite length's end, or by children().
+    parsed: tuple[Element, ...] | None = field(default=None, compare=False, repr=False)
 
     @property
     def number(self) -> int:
@@ -48,10 +82,15 @@ class Element:
         return self.tag & ~_CONSTRUCTED
 
     def children(self) -> list[Element]:
-        """The elements a constructed element holds."""
+        """The elements a constructed element holds, read once and kept.
+
+        :raises DerError: it's primitive, a child is malformed, or the file's budget is spent"""
         if not self.constructed:
             raise DerError(f"A primitive element (tag 0x{self.tag:02X}) holds no elements.")
-        return list(_elements(self.contents, 0))
+        if self.parsed is None:
+            object.__setattr__(self, "parsed", tuple(_elements(self.contents, self.depth + 1, self.budget)))
+        assert self.parsed is not None
+        return list(self.parsed)
 
     def expect(self, tag: int, what: str) -> Element:
         """``self``, if it has ``tag``."""
@@ -60,21 +99,21 @@ class Element:
         return self
 
 
-def read(data: memoryview | bytes | bytearray) -> Element:
-    """The one element ``data`` holds, refusing anything after it."""
+def read(data: memoryview | bytes | bytearray, budget: ElementBudget | None = None) -> Element:
+    """The one element ``data`` holds, refusing anything after it.
+
+    :param budget: the elements the file this is part of may still be read as; ``None`` for a new
+        budget of :data:`MAX_ELEMENTS`
+    """
     view = memoryview(data).cast("B") if not isinstance(data, memoryview) or data.format != "B" else data
-    element, end = _read(view, 0, 0)
+    element, end = _read(view, 0, 0, ElementBudget() if budget is None else budget)
     if end != len(view):
         raise DerError("There is data after the element.")
     return element
 
 
-def _read(view: memoryview, offset: int, depth: int) -> tuple[Element, int]:  # noqa: PLR0912 - one TLV, every case of it
-    if depth > _MAX_DEPTH:
-        raise DerError("The elements are nested too deep.")
-    start = offset
-    if offset + 2 > len(view):
-        raise DerError("An element is truncated.")
+def _read_tag(view: memoryview, offset: int) -> tuple[int, int]:
+    """The tag at ``offset`` - a high tag number folded in above the first octet - and the offset after it."""
     first = view[offset]
     offset += 1
     tag = first
@@ -91,7 +130,18 @@ def _read(view: memoryview, offset: int, depth: int) -> tuple[Element, int]:  # 
             if not octet & 0x80:
                 break
         tag = (first & 0xE0) | (number << 8) | 0x1F
-    constructed = bool(first & _CONSTRUCTED)
+    return tag, offset
+
+
+def _read(view: memoryview, offset: int, depth: int, budget: ElementBudget) -> tuple[Element, int]:
+    if depth > _MAX_DEPTH:
+        raise DerError("The elements are nested too deep.")
+    budget.spend()
+    start = offset
+    if offset + 2 > len(view):
+        raise DerError("An element is truncated.")
+    tag, offset = _read_tag(view, offset)
+    constructed = bool(view[start] & _CONSTRUCTED)
 
     if offset >= len(view):
         raise DerError("A length is truncated.")
@@ -101,14 +151,16 @@ def _read(view: memoryview, offset: int, depth: int) -> tuple[Element, int]:  # 
         if not constructed:
             raise DerError("A primitive element has an indefinite length.")
         contents_start = offset
-        while True:  # its elements, up to the end-of-contents octets 00 00
+        children: list[Element] = []
+        while True:  # its elements, up to the end-of-contents octets 00 00 - kept, not read again
             if offset + 2 > len(view):
                 raise DerError("An indefinite length has no end-of-contents.")
             if view[offset] == 0 and view[offset + 1] == 0:
                 contents = view[contents_start:offset]
                 offset += 2
-                return Element(tag, True, contents, view[start:offset], indefinite=True), offset
-            _, offset = _read(view, offset, depth + 1)
+                return Element(tag, True, contents, view[start:offset], True, depth, budget, tuple(children)), offset
+            child, offset = _read(view, offset, depth + 1, budget)
+            children.append(child)
     if length_octet & 0x80:
         count = length_octet & 0x7F
         if count > 4 or offset + count > len(view):
@@ -120,13 +172,13 @@ def _read(view: memoryview, offset: int, depth: int) -> tuple[Element, int]:  # 
     end = offset + length
     if end > len(view):
         raise DerError("An element is longer than its data.")
-    return Element(tag, constructed, view[offset:end], view[start:end]), end
+    return Element(tag, constructed, view[offset:end], view[start:end], False, depth, budget), end
 
 
-def _elements(view: memoryview, depth: int) -> Iterator[Element]:
+def _elements(view: memoryview, depth: int, budget: ElementBudget) -> Iterator[Element]:
     offset = 0
     while offset < len(view):
-        element, offset = _read(view, offset, depth)
+        element, offset = _read(view, offset, depth, budget)
         yield element
 
 
@@ -145,11 +197,17 @@ def oid(element: Element) -> str:
         raise DerError("An object identifier is malformed.")
     arcs: list[int] = []
     value = 0
+    length = 0
     for octet in data:
         value = (value << 7) | (octet & 0x7F)
+        length += 1
+        if length > _MAX_ARC_OCTETS:
+            # str() of a far longer arc raises a ValueError of its own past 4,300 digits.
+            raise DerError("An object identifier has an arc too long to be one.")
         if not octet & 0x80:
             arcs.append(value)
             value = 0
+            length = 0
     first = arcs[0]
     head = [0, first] if first < 40 else [1, first - 40] if first < 80 else [2, first - 80]
     return ".".join(str(arc) for arc in head + arcs[1:])
@@ -170,7 +228,7 @@ def octets(element: Element, what: str, tag: int = OCTET_STRING, depth: int = 0)
         raise DerError(f"{what} isn't tag 0x{tag:02X} but 0x{element.tag:02X}.")
     if not element.constructed:
         return bytearray(element.contents)
-    if depth > _MAX_DEPTH:
+    if depth >= _MAX_STRING_NESTING:
         raise DerError(f"{what} is nested too deep.")
     segments = element.children()
     out = bytearray(sum(len(segment.contents) for segment in segments))  # sized once: growing it would leave copies behind

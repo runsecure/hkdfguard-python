@@ -7,11 +7,10 @@ import asyncio
 import base64
 import json
 import logging
-import os
 import threading
 import time
 import uuid
-from collections.abc import Buffer, Callable, Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -22,10 +21,10 @@ from botocore.config import Config
 from botocore.credentials import CredentialResolver
 from botocore.exceptions import ClientError, NoCredentialsError
 from botocore.stub import Stubber
-from hkdfguard.abstractions import KeyWrapper, ProtectedReadOnlyCache, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, CryptographicError, ProtectedReadOnlyCache
 from hkdfguard.cache import InvalidSecretDataError, ProtectedCache, ProtectedCacheCollection, SecretJsonBody
 from hkdfguard.cache.awssecretsmanager import AwsSecretsManagerSecretCache, SecretsManagerClient
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, MetricNames, SpanNames
@@ -165,26 +164,8 @@ class Recorded:
             self.responses.append(parsed)
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 def new_key() -> DataEncryptionKey:
-    return DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60))
+    return DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM))
 
 
 class RecordingHandler(logging.Handler):
@@ -742,3 +723,27 @@ def test_the_constructor_refuses_a_none_client_or_ring_or_a_client_without_an_ev
     with pytest.raises(TypeError, match="botocore client"):
         AwsSecretsManagerSecretCache(not_botocore, ring)
     assert AwsSecretsManagerSecretCache(client, ring, None).decrypt("missing", bytearray(16)) == 0
+
+
+def test_a_store_supplied_name_in_a_refusal_is_quoted_and_bounded(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache) -> None:
+    aws.raw_body = ('{"Name":' + json.dumps("x\r\nERROR forged" + "y" * 10_000) + ',"SecretString":"s3cret","VersionId":"v"}').encode()
+    with pytest.raises(CryptographicError, match="answered a request for secret 'prod/Db' with 'x") as raised:
+        cache.decrypt("prod/Db", bytearray(64))
+    message = str(raised.value)
+    assert "\n" not in message and "\r" not in message and len(message) < 400
+
+
+@pytest.mark.parametrize("answered", ["prod/other", "Prod/Db", None])
+def test_a_response_for_another_secret_is_refused_and_nothing_is_cached(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache,
+                                                                         answered: str | None) -> None:
+    # Names are exact in Secrets Manager, and the cache asks by name: anything else isn't the answer.
+    name_member = "" if answered is None else '"Name":' + json.dumps(answered) + ","
+    aws.raw_body = ("{" + name_member + '"SecretString":"s3cret","VersionId":"v"}').encode()
+    with pytest.raises(CryptographicError, match="answered a request for secret 'prod/Db'"):
+        cache.decrypt("prod/Db", bytearray(64))
+
+    # Nothing from it was kept: the next lookup fetches again.
+    aws.raw_body = None
+    aws.set_string("prod/Db", "right")
+    assert decrypt_string(cache, "prod/Db") == "right"
+    assert aws.gets == ["prod/Db", "prod/Db"]

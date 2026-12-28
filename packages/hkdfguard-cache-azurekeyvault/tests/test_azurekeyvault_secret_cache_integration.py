@@ -23,16 +23,16 @@ import asyncio
 import json
 import os
 import uuid
-from collections.abc import Buffer, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
 from azure.identity import DefaultAzureCredential
-from hkdfguard.abstractions import KeyWrapper, ProtectedReadOnlyCache, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, ProtectedReadOnlyCache
 from hkdfguard.cache.azurekeyvault import AzureKeyVaultSecretCache
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 
@@ -46,8 +46,7 @@ HOW_TO = "docs/how-to/run-azure-key-vault-secret-cache-integration-tests.md"
 def settings() -> dict[str, str]:
     """The settings file at the repository root - the nearest directory above this file that holds
     uv.lock - as ``NAME=value`` lines, ``#`` and ``!`` starting a comment; empty if there is none. The
-    same local file, ignored by git, that hkdfguard-keywrapping-azurekeyvault's integration tests and
-    hkdfguard-java's read: it names a secret only - DefaultAzureCredential signs in with az login, so
+    same local file, ignored by git, that hkdfguard-java's integration tests read: it names a secret only - DefaultAzureCredential signs in with az login, so
     no credential ever goes in it."""
     for directory in Path(__file__).resolve().parents:
         if (directory / "uv.lock").exists():
@@ -134,25 +133,6 @@ skip_without_separate_secrets = pytest.mark.skipif(
            "as a secret of its own.")
 
 
-class FixedKeyWrapper(KeyWrapper):
-    # The ring's key is local: only the secret comes from Azure.
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 @pytest.fixture(scope="module")
 def credential() -> Iterator[DefaultAzureCredential]:
     credential = DefaultAzureCredential()
@@ -166,7 +146,7 @@ def credential() -> Iterator[DefaultAzureCredential]:
 def cache(credential: DefaultAzureCredential) -> Iterator[AzureKeyVaultSecretCache]:
     vault_url, _ = secret_id()
     with DefaultKeyRing(DefaultFormatProvider()) as ring:
-        ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+        ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
         with AzureKeyVaultSecretCache(vault_url, credential, ring) as cache:
             yield cache
 

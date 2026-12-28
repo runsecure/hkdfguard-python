@@ -60,7 +60,9 @@ class RemoteSecretCache(ProtectedReadOnlyCache):
     uncached secret - of any of its keys or spellings, from any thread, task or event loop,
     synchronous or asynchronous - share one fetch. A cached value is kept for the life of the
     instance: a later fetch of the same secret adds keys that weren't cached yet, but never replaces
-    one that was.
+    one that was. The exception is a value whose key the ring has retired: the lookup that finds it
+    drops every cached value under a retired key - all of a secret's keys at once - and fetches the
+    secret again, so a value fetched long ago never fails with ``KeyNotFoundError``.
 
     decrypt_async and find_max_decrypted_length_async fetch through :meth:`_fetch_async`, which a
     store with an asyncio client overrides, so a miss doesn't block the event loop; decrypt and
@@ -264,6 +266,17 @@ class _Store(ProtectedCacheBase):
 
     def _encrypt_entry(self, entry_name: str, plaintext: WritableBuffer) -> KeyTrackingValue:
         return self._encrypt(entry_name, plaintext)
+
+    def _try_evict_retired(self, name: str, entry: KeyTrackingValue) -> bool:
+        # A value under a retired key can be fetched again. Every entry under a retired key is
+        # dropped, not just this one: one fetch stores all of a secret's keys and never replaces a
+        # cached one, so a sibling left behind would keep its dead value. Each entry is removed only
+        # if it is still the one seen, so a value a fetch stored meanwhile is kept.
+        self._remove_entry_if(name, entry)
+        for cached_name, cached in self._entries():
+            if not self._is_key_version_registered(cached.key_version):
+                self._remove_entry_if(cached_name, cached)
+        return True
 
     def _try_populate(self, name: str) -> bool:
         # Fetches the secret name belongs to, or waits for the fetch already running;

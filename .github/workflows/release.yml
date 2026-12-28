@@ -1,10 +1,11 @@
 name: Release
 
-# Publishes hkdfguard and the twenty-five hkdfguard-* distributions together.
+# Publishes hkdfguard and the twenty-two hkdfguard-* distributions together.
 #
 #   * Push a tag "vX.Y.Z" that is on main: tests, builds, checks, creates a GitHub Release with
 #     signed provenance, and publishes the wheels and sdists to PyPI using trusted publishing.
-#     The tag must equal the version in the root and every packages/*/pyproject.toml.
+#     The tag must equal the version in the root and every packages/*/pyproject.toml, and every
+#     sibling dependency must be pinned to it (python scripts/set-version.py X.Y.Z writes both).
 #   * Run manually (Actions > Release > Run workflow): tests, builds and checks only; nothing is published.
 #
 # No PyPI API token is stored in this workflow.
@@ -30,6 +31,10 @@ jobs:
           fetch-depth: 0 # the tag's commit is compared with main
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          # The attested artifacts are built from nothing a cache restores: a cache another run
+          # wrote could hold an unpacked build backend that --require-hashes never re-hashes.
+          enable-cache: false
 
       - name: A release tag must be on main
         if: github.ref_type == 'tag'

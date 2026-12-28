@@ -86,6 +86,10 @@ class WindowsKeyFileChecks:
         "S-1-5-2",       # Network
         "S-1-5-3",       # Batch
         "S-1-5-6",       # Service
+        "S-1-5-80-0",    # All Services
+        "S-1-5-13",      # Terminal Server User
+        "S-1-5-64-10",   # NTLM Authentication
+        "S-1-18-1",      # Authentication authority asserted identity
         "S-1-5-14",      # Remote Interactive Logon
         "S-1-5-15",      # This Organization
         "S-1-5-113",     # Local account

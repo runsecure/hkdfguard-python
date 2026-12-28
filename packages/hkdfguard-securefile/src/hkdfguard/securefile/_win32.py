@@ -1,4 +1,4 @@
-"""The Win32 calls TrustedKeyFile makes on Windows, through ctypes: the full and long form of a path
+"""The Win32 calls TrustedFile makes on Windows, through ctypes: the full and long form of a path
 (GetFullPathNameW, GetLongPathNameW), the drive type, opening and reading the file with read sharing
 only (CreateFileW, ReadFile), the opened handle's final path (GetFinalPathNameByHandleW: the file it
 actually refers to, after every symbolic link, junction, mount point and substituted drive has been
@@ -7,7 +7,7 @@ resolved, in long-name form), file attributes, and the owner and DACL of the ope
 
 kernel32 is a KnownDLL, always mapped from System32; advapi32 is loaded by its absolute System32 path
 with its dependencies resolved from System32 only, never the application directory or PATH. These
-are this package's own bindings - it doesn't depend on hkdfguard-keywrapping-v1 - and every function
+are this package's own bindings - it doesn't depend on the native library - and every function
 is given explicit argument and result types. Everything is bound on first use, so importing this
 module is safe off Windows. 64-bit Windows only.
 """
@@ -38,6 +38,8 @@ _FILE_SHARE_READ: Final = 0x1
 _OPEN_EXISTING: Final = 3
 _FILE_ATTRIBUTE_NORMAL: Final = 0x80
 _FILE_FLAG_SEQUENTIAL_SCAN: Final = 0x08000000
+_SECURITY_SQOS_PRESENT: Final = 0x00100000
+_SECURITY_IDENTIFICATION: Final = 0x00010000
 _FINAL_PATH_FLAGS: Final = 0  # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
 
 _SE_FILE_OBJECT: Final = 1
@@ -61,7 +63,9 @@ def _last_error() -> int:
 
 @functools.cache
 def _kernel32() -> Any:
-    kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    # Only System32's: the default search starts in python.exe's folder, where a planted kernel32.dll
+    # would answer every check made through it (L1). It's a KnownDLL, so this only makes that explicit.
+    kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)  # type: ignore[attr-defined,unused-ignore]
     kernel32.GetSystemDirectoryW.argtypes = [c_wchar_p, c_uint32]
     kernel32.GetSystemDirectoryW.restype = c_uint32
     kernel32.GetFullPathNameW.argtypes = [c_wchar_p, c_uint32, c_wchar_p, c_void_p]
@@ -130,11 +134,9 @@ def _local_free(pointer: int | None) -> None:
 # --- Paths ---------------------------------------------------------------------------------------
 
 
-def full_path(path: str) -> str:
-    """What .NET's Path.GetFullPath returns: GetFullPathNameW's absolute, normalized form (a relative
-    path resolved against the working directory), with every 8.3 short name that exists on disk
-    expanded to its long name. A short name for something that doesn't exist stays short, and the
-    final-path check then refuses it.
+def absolute_path(path: str) -> str:
+    """GetFullPathNameW's absolute, normalized form of ``path`` (a relative path resolved against the
+    working directory): string work alone, which touches no file, drive or server.
 
     :raises OSError: the path can't be made absolute
     """
@@ -142,13 +144,19 @@ def full_path(path: str) -> str:
     length = _kernel32().GetFullPathNameW(path, _MAX_PATH_CHARS, buffer, None)
     if length <= 0 or length >= _MAX_PATH_CHARS:
         raise OSError(f"Could not make '{path}' an absolute path (error {_last_error()}).")
-    full = buffer.value
-    return full if "~" not in full else _expand_short_names(full)
+    return buffer.value
 
 
-def _expand_short_names(full: str) -> str:
-    """Expands the longest leading part of ``full`` that exists, as .NET does: GetLongPathNameW fails
-    outright for a path whose last component is missing."""
+def expand_short_names(full: str) -> str:
+    """What .NET's Path.GetFullPath returns for :func:`absolute_path`'s answer: every 8.3 short name
+    that exists on disk expanded to its long name. GetLongPathNameW looks each one up, so ``full``
+    must already have passed the path-form check - a UNC path would reach its server. A short name
+    for something that doesn't exist stays short, and the final-path check then refuses it.
+
+    Expands the longest leading part that exists, as .NET does: GetLongPathNameW fails outright for
+    a path whose last component is missing."""
+    if "~" not in full:
+        return full
     prefix = full
     rest = ""
     while True:
@@ -192,8 +200,11 @@ def open_file(path: str) -> OpenFile:
     :raises PermissionError: this account may not read it (or it is a folder)
     :raises OSError: another process has it open for writing, or it can't be opened
     """
+    # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: should the path ever reach a named pipe, its
+    # server may identify this process but not act as it.
     handle = _kernel32().CreateFileW(path, _GENERIC_READ, _FILE_SHARE_READ, None, _OPEN_EXISTING,
-                                     _FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_SEQUENTIAL_SCAN, None)
+                                     _FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_SEQUENTIAL_SCAN | _SECURITY_SQOS_PRESENT | _SECURITY_IDENTIFICATION,
+                                     None)
     error = _last_error()
     # INVALID_HANDLE_VALUE is -1: all bits set in a pointer-sized value.
     if handle is not None and handle != c_void_p(-1).value:
@@ -318,12 +329,16 @@ class _AllowOrDenyAce(Structure):
 def security_descriptor_of(path: str) -> SecurityDescriptorInfo:
     """The owner and DACL of a file or folder, by path.
 
+    :raises FileNotFoundError: it, or a folder in its path, doesn't exist
     :raises PermissionError: this account may not read them
     :raises OSError: they could not be read
     """
     descriptor = c_void_p()
     error = _advapi32().GetNamedSecurityInfoW(path, _SE_FILE_OBJECT, _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
                                               None, None, None, None, byref(descriptor))
+    if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+        # A missing file or folder is missing, not unreadable: callers report it as absent (FileNotFoundError), as opening it would.
+        raise FileNotFoundError(f"'{path}' was not found.")
     if error == _ERROR_ACCESS_DENIED:
         raise PermissionError(f"This account may not read the permissions of '{path}'.")
     if error != 0:

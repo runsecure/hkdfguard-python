@@ -8,6 +8,7 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -22,12 +23,14 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
-from hkdfguard.abstractions import DataProtector, KeyWrapper, WritableBuffer
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.abstractions import AeadAlgorithm, DataProtector
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
-from hkdfguard.integration.hashicorpvault import VaultTlsOptions, _tls
+from hkdfguard.integration.hashicorpvault import VaultClientOptions, VaultTlsOptions, _tls
 from hkdfguard.integration.hashicorpvault._http import VaultConnector
+from hkdfguard.securefile import FileTooLargeError, KeyFileTrust
+from hkdfguard_test_support import current_user_trust, trusted_directory
 
 PASSWORD = "store-password"
 
@@ -96,34 +99,23 @@ class Pki:
 
 
 @pytest.fixture(scope="module")
-def pki(tmp_path_factory: pytest.TempPathFactory) -> Pki:
+def pki() -> Iterator[Pki]:
+    """The test's certificates and keys, and a folder TrustedFile accepts under current_user_trust
+    (and refuses under KeyFileTrust.ADMINISTRATORS_ONLY, unless the tests run as root) to write them to."""
     ca = issue("Test CA", ca=True)
-    return Pki(ca, issue("localhost", ca, dns="localhost"), issue("vault.test", ca, dns="vault.test"), issue("vault-client", ca),
-               tmp_path_factory.mktemp("pki"))
+    with trusted_directory() as directory:
+        yield Pki(ca, issue("localhost", ca, dns="localhost"), issue("vault.test", ca, dns="vault.test"), issue("vault-client", ca), directory)
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Any, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Any, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
+def trusted(**options: Any) -> VaultTlsOptions:
+    """VaultTlsOptions trusting the account running the tests to have written its files."""
+    return VaultTlsOptions(file_trust=current_user_trust(), **options)
 
 
 @pytest.fixture
 def protector() -> Iterator[DataProtector]:
     ring = DefaultKeyRing(DefaultFormatProvider())
-    ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+    ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
     yield ring.create_protector(VaultTlsOptions.PASSWORD_PURPOSE)
     ring.close()
 
@@ -199,7 +191,7 @@ def chain(error: BaseException) -> list[BaseException]:
 
 
 def test_nothing_set_is_empty_and_is_the_systems_defaults() -> None:
-    options = VaultTlsOptions()
+    options = trusted()
     assert options.is_empty
     context = options.create_ssl_context()
     assert context.check_hostname
@@ -215,7 +207,7 @@ def test_any_file_makes_it_not_empty(field: str) -> None:
 
 def test_pem_ca_and_client_certificate_authenticate_both_ways(pki: Pki, servers: Callable[..., TlsServer]) -> None:
     server = servers()
-    tls = VaultTlsOptions(server_certificate_file=pki.write("ca.pem", pki.ca.certificate_pem),
+    tls = trusted(server_certificate_file=pki.write("ca.pem", pki.ca.certificate_pem),
                           client_certificate_file=pki.write("client.pem", pki.client.certificate_pem),
                           client_certificate_key_file=pki.write("client.key", pki.client.key_pem))
     assert get(server, tls) == "vault-client"
@@ -223,26 +215,28 @@ def test_pem_ca_and_client_certificate_authenticate_both_ways(pki: Pki, servers:
 
 def test_pem_in_memory_authenticates_both_ways(pki: Pki, servers: Callable[..., TlsServer]) -> None:
     server = servers()
-    tls = VaultTlsOptions(server_certificate_pem=pki.ca.certificate_pem, client_certificate_pem=pki.client.certificate_pem,
+    tls = trusted(server_certificate_pem=pki.ca.certificate_pem, client_certificate_pem=pki.client.certificate_pem,
                           client_certificate_key_pem=bytearray(pki.client.key_pem))
     assert get(server, tls) == "vault-client"
 
 
-def test_a_ca_directory_is_read(pki: Pki, servers: Callable[..., TlsServer], tmp_path: Path) -> None:
-    (tmp_path / "ca.pem").write_bytes(pki.ca.certificate_pem)
-    assert get(servers(require_client=False), VaultTlsOptions(server_certificate_directory=tmp_path)) == "anonymous"
+def test_a_ca_directory_is_read(pki: Pki, servers: Callable[..., TlsServer]) -> None:
+    directory = pki.directory / "cas"
+    directory.mkdir(exist_ok=True)
+    (directory / "ca.pem").write_bytes(pki.ca.certificate_pem)
+    assert get(servers(require_client=False), trusted(server_certificate_directory=directory)) == "anonymous"
 
 
 def test_an_empty_ca_directory_is_refused_rather_than_trusting_the_systems_roots(tmp_path: Path) -> None:
     (tmp_path / "subfolder").mkdir()  # only regular files are read
     with pytest.raises(ValueError, match="holds no certificate"):
-        VaultTlsOptions(server_certificate_directory=tmp_path).create_ssl_context()
+        trusted(server_certificate_directory=tmp_path).create_ssl_context()
 
 
 def test_pkcs12_stores_authenticate_both_ways(pki: Pki, servers: Callable[..., TlsServer], protector: DataProtector) -> None:
     server = servers()
     password = VaultTlsOptions.protect_password(protector, PASSWORD)
-    tls = VaultTlsOptions(trust_store_file=pki.trust_store(), trust_store_password=password, client_key_store_file=pki.key_store(),
+    tls = trusted(trust_store_file=pki.trust_store(), trust_store_password=password, client_key_store_file=pki.key_store(),
                           client_key_store_password=password, password_protector=protector)
     assert get(server, tls) == "vault-client"
 
@@ -250,30 +244,33 @@ def test_pkcs12_stores_authenticate_both_ways(pki: Pki, servers: Callable[..., T
 def test_the_client_key_store_alias_is_matched_ignoring_case(pki: Pki, servers: Callable[..., TlsServer], protector: DataProtector) -> None:
     server = servers()
     password = VaultTlsOptions.protect_password(protector, PASSWORD)
-    tls = VaultTlsOptions(server_certificate_pem=pki.ca.certificate_pem, client_key_store_file=pki.key_store("Vault-Client"),
+    tls = trusted(server_certificate_pem=pki.ca.certificate_pem, client_key_store_file=pki.key_store("Vault-Client"),
                           client_key_store_password=password, client_key_store_alias="vault-CLIENT", password_protector=protector)
     assert get(server, tls) == "vault-client"
 
 
 def test_an_alias_the_store_doesnt_hold_is_refused(pki: Pki, protector: DataProtector) -> None:
-    tls = VaultTlsOptions(client_key_store_file=pki.key_store(), client_key_store_password=VaultTlsOptions.protect_password(protector, PASSWORD),
+    tls = trusted(client_key_store_file=pki.key_store(), client_key_store_password=VaultTlsOptions.protect_password(protector, PASSWORD),
                           client_key_store_alias="other", password_protector=protector)
     with pytest.raises(ValueError, match="no private key named 'other'"):
         tls.create_ssl_context()
 
 
 @pytest.mark.skipif(shutil.which("keytool") is None, reason="keytool makes the store of two keys cryptography can't")
-def test_a_store_of_several_keys_needs_an_alias_and_presents_the_one_it_names(protector: DataProtector, tmp_path: Path,
+def test_a_store_of_several_keys_needs_an_alias_and_presents_the_one_it_names(pki: Pki, protector: DataProtector,
                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
-    store = tmp_path / "two.p12"
+    store = pki.directory / "two.p12"
+    store.unlink(missing_ok=True)
     keytool = shutil.which("keytool")
     assert keytool is not None
+    # RSA, not EC: keytool before JDK 15 writes ecdsa-with-SHA256 with NULL parameters, which RFC 5758
+    # forbids and cryptography refuses before the loader ever counts the keys.
     for alias in ("first", "second"):
-        subprocess.run([keytool, "-genkeypair", "-alias", alias, "-keyalg", "EC", "-groupname", "secp256r1", "-dname", f"CN={alias}",
+        subprocess.run([keytool, "-genkeypair", "-alias", alias, "-keyalg", "RSA", "-keysize", "2048", "-dname", f"CN={alias}",
                         "-storetype", "PKCS12", "-keystore", str(store), "-storepass", PASSWORD, "-validity", "2"], check=True, capture_output=True)
     password = VaultTlsOptions.protect_password(protector, PASSWORD)
     with pytest.raises(ValueError, match="more than one private key"):
-        VaultTlsOptions(client_key_store_file=store, client_key_store_password=password, password_protector=protector).create_ssl_context()
+        trusted(client_key_store_file=store, client_key_store_password=password, password_protector=protector).create_ssl_context()
 
     presented: list[str] = []
     real = _tls._load_client_key
@@ -282,20 +279,20 @@ def test_a_store_of_several_keys_needs_an_alias_and_presents_the_one_it_names(pr
         real(context, key, chain)
 
     monkeypatch.setattr(_tls, "_load_client_key", recording)
-    VaultTlsOptions(client_key_store_file=store, client_key_store_password=password, client_key_store_alias="SECOND",
+    trusted(client_key_store_file=store, client_key_store_password=password, client_key_store_alias="SECOND",
                     password_protector=protector).create_ssl_context()
     assert presented == ["CN=second"]
 
 
 def test_a_store_without_its_password_or_protector_is_refused(pki: Pki, protector: DataProtector) -> None:
     with pytest.raises(ValueError, match="needs its password"):
-        VaultTlsOptions(client_key_store_file=pki.key_store(), password_protector=protector).create_ssl_context()
+        trusted(client_key_store_file=pki.key_store(), password_protector=protector).create_ssl_context()
     with pytest.raises(ValueError, match="set password_protector"):
-        VaultTlsOptions(trust_store_file=pki.trust_store(), trust_store_password="protected").create_ssl_context()
+        trusted(trust_store_file=pki.trust_store(), trust_store_password="protected").create_ssl_context()
 
 
 def test_an_unprotected_password_is_refused_without_quoting_or_chaining(pki: Pki, protector: DataProtector) -> None:
-    tls = VaultTlsOptions(client_key_store_file=pki.key_store(), client_key_store_password=PASSWORD, password_protector=protector)
+    tls = trusted(client_key_store_file=pki.key_store(), client_key_store_password=PASSWORD, password_protector=protector)
     with pytest.raises(ValueError, match="isn't protected") as raised:
         tls.create_ssl_context()
     assert PASSWORD not in str(raised.value)
@@ -304,17 +301,17 @@ def test_an_unprotected_password_is_refused_without_quoting_or_chaining(pki: Pki
 
 def test_a_password_protected_for_another_purpose_is_refused(pki: Pki, protector: DataProtector) -> None:
     ring = DefaultKeyRing(DefaultFormatProvider())
-    ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+    ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
     try:
         other = ring.create_protector("another purpose").encrypt(PASSWORD)
     finally:
         ring.close()
     with pytest.raises(ValueError, match="isn't protected"):
-        VaultTlsOptions(client_key_store_file=pki.key_store(), client_key_store_password=other, password_protector=protector).create_ssl_context()
+        trusted(client_key_store_file=pki.key_store(), client_key_store_password=other, password_protector=protector).create_ssl_context()
 
 
 def test_a_wrong_password_is_refused(pki: Pki, protector: DataProtector) -> None:
-    tls = VaultTlsOptions(client_key_store_file=pki.key_store(), client_key_store_password=VaultTlsOptions.protect_password(protector, "wrong"),
+    tls = trusted(client_key_store_file=pki.key_store(), client_key_store_password=VaultTlsOptions.protect_password(protector, "wrong"),
                           password_protector=protector)
     with pytest.raises(ValueError, match="Could not read the client key store"):
         tls.create_ssl_context()
@@ -330,7 +327,7 @@ def test_a_password_is_decrypted_only_while_the_store_is_read_and_zeroed(pki: Pk
         return original(data, password, *args)
 
     monkeypatch.setattr(pkcs12, "load_pkcs12", recording)
-    VaultTlsOptions(client_key_store_file=pki.key_store(), client_key_store_password=VaultTlsOptions.protect_password(protector, PASSWORD),
+    trusted(client_key_store_file=pki.key_store(), client_key_store_password=VaultTlsOptions.protect_password(protector, PASSWORD),
                     password_protector=protector).create_ssl_context()
     assert decrypted
     assert all(isinstance(p, bytearray) and not any(p) for p in decrypted)
@@ -345,7 +342,7 @@ def test_the_client_key_reaches_ssl_only_encrypted_and_its_file_is_deleted(pki: 
         real_remove(path)
 
     monkeypatch.setattr(os, "remove", remove)
-    VaultTlsOptions(client_certificate_pem=pki.client.certificate_pem, client_certificate_key_pem=pki.client.key_pem).create_ssl_context()
+    trusted(client_certificate_pem=pki.client.certificate_pem, client_certificate_key_pem=pki.client.key_pem).create_ssl_context()
     assert len(removed) == 1
     path, content = next(iter(removed.items()))
     assert not Path(path).exists()
@@ -355,25 +352,25 @@ def test_the_client_key_reaches_ssl_only_encrypted_and_its_file_is_deleted(pki: 
 
 def test_a_jks_store_is_refused_with_how_to_convert_it(pki: Pki, protector: DataProtector) -> None:
     store = pki.write("store.jks", b"\xfe\xed\xfe\xed" + bytes(60))
-    tls = VaultTlsOptions(trust_store_file=store, trust_store_password=VaultTlsOptions.protect_password(protector, PASSWORD), password_protector=protector)
+    tls = trusted(trust_store_file=store, trust_store_password=VaultTlsOptions.protect_password(protector, PASSWORD), password_protector=protector)
     with pytest.raises(ValueError, match=r"JKS or JCEKS.*-deststoretype PKCS12"):
         tls.create_ssl_context()
 
 
 def test_a_trust_store_holding_a_key_is_refused(pki: Pki, protector: DataProtector) -> None:
-    tls = VaultTlsOptions(trust_store_file=pki.key_store(), trust_store_password=VaultTlsOptions.protect_password(protector, PASSWORD),
+    tls = trusted(trust_store_file=pki.key_store(), trust_store_password=VaultTlsOptions.protect_password(protector, PASSWORD),
                           password_protector=protector)
     with pytest.raises(ValueError, match="holds a private key"):
         tls.create_ssl_context()
 
 
 @pytest.mark.parametrize(("make", "match"), [
-    (lambda p, s: VaultTlsOptions(trust_store_file=s, server_certificate_pem=p.ca.certificate_pem), "trust store and PEM"),
-    (lambda p, s: VaultTlsOptions(client_key_store_file=s, client_certificate_pem=p.client.certificate_pem), "client key store and a PEM"),
-    (lambda p, s: VaultTlsOptions(client_certificate_pem=p.client.certificate_pem), "must be given together"),
-    (lambda p, s: VaultTlsOptions(client_certificate_key_pem=p.client.key_pem), "must be given together"),
-    (lambda p, s: VaultTlsOptions(server_certificate_pem=b"not a certificate"), "no PEM-encoded certificate"),
-    (lambda p, s: VaultTlsOptions(server_certificate_file=s.parent / "missing.pem"), "Could not read"),
+    (lambda p, s: trusted(trust_store_file=s, server_certificate_pem=p.ca.certificate_pem), "trust store and PEM"),
+    (lambda p, s: trusted(client_key_store_file=s, client_certificate_pem=p.client.certificate_pem), "client key store and a PEM"),
+    (lambda p, s: trusted(client_certificate_pem=p.client.certificate_pem), "must be given together"),
+    (lambda p, s: trusted(client_certificate_key_pem=p.client.key_pem), "must be given together"),
+    (lambda p, s: trusted(server_certificate_pem=b"not a certificate"), "no PEM-encoded certificate"),
+    (lambda p, s: trusted(server_certificate_file=s.parent / "missing.pem"), "Could not read"),
 ])
 def test_conflicting_or_unreadable_settings_are_refused(pki: Pki, make: Callable[[Pki, Path], VaultTlsOptions], match: str) -> None:
     with pytest.raises(ValueError, match=match):
@@ -383,9 +380,9 @@ def test_conflicting_or_unreadable_settings_are_refused(pki: Pki, make: Callable
 def test_an_encrypted_or_missing_client_key_is_refused_without_quoting_it(pki: Pki) -> None:
     encrypted = pki.client.key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.BestAvailableEncryption(b"pw"))
     with pytest.raises(ValueError, match="encrypted"):
-        VaultTlsOptions(client_certificate_pem=pki.client.certificate_pem, client_certificate_key_pem=encrypted).create_ssl_context()
+        trusted(client_certificate_pem=pki.client.certificate_pem, client_certificate_key_pem=encrypted).create_ssl_context()
     with pytest.raises(ValueError, match="no private key") as raised:
-        VaultTlsOptions(client_certificate_pem=pki.client.certificate_pem, client_certificate_key_pem=b"garbage").create_ssl_context()
+        trusted(client_certificate_pem=pki.client.certificate_pem, client_certificate_key_pem=b"garbage").create_ssl_context()
     assert raised.value.__cause__ is None
 
 
@@ -401,19 +398,52 @@ def test_options_of_the_wrong_type_are_refused() -> None:
 def test_an_untrusted_server_is_refused(pki: Pki, servers: Callable[..., TlsServer]) -> None:
     server = servers(require_client=False)
     with pytest.raises(ssl.SSLCertVerificationError):
-        get(server, VaultTlsOptions(server_certificate_pem=issue("Other CA", ca=True).certificate_pem))
+        get(server, trusted(server_certificate_pem=issue("Other CA", ca=True).certificate_pem))
 
 
 def test_the_server_name_replaces_the_host_for_verification(pki: Pki, servers: Callable[..., TlsServer]) -> None:
     server = servers(pki.named_server, require_client=False)
     with pytest.raises(ssl.SSLCertVerificationError):
-        get(server, VaultTlsOptions(server_certificate_pem=pki.ca.certificate_pem))
-    assert get(server, VaultTlsOptions(server_certificate_pem=pki.ca.certificate_pem, server_name="vault.test")) == "anonymous"
+        get(server, trusted(server_certificate_pem=pki.ca.certificate_pem))
+    assert get(server, trusted(server_certificate_pem=pki.ca.certificate_pem, server_name="vault.test")) == "anonymous"
+
+
+def test_a_restriction_made_to_a_used_context_applies_to_the_next_request(pki: Pki, servers: Callable[..., TlsServer]) -> None:
+    # L5 in .NET: a handler's TLS settings are copied at its first request, so a CA applied to a used
+    # handler was silently ignored. A connector opens a connection per request from the context, and
+    # Python reads the context's settings at each handshake, so a later restriction applies at once.
+    server = servers(pki.named_server, require_client=False)
+    context = ssl.create_default_context(cadata=pki.ca.certificate_pem.decode())
+    context.check_hostname = False
+    connector = VaultConnector(True, "127.0.0.1", server.port, timedelta(seconds=5), ssl_context=context)
+
+    def request() -> str:
+        connection = connector.connect()
+        try:
+            connection.request("GET", "/v1/sys/health")
+            return connection.getresponse().read().decode()
+        finally:
+            connection.close()
+
+    assert request() == "anonymous"
+    context.check_hostname = True
+    with pytest.raises(ssl.SSLCertVerificationError):
+        request()
+
+
+def test_tls_options_never_apply_to_a_context_the_caller_holds(pki: Pki) -> None:
+    # Nor is there a used context for VaultTlsOptions to be applied to: it builds a new one for each
+    # connector, and refuses to be given with one.
+    tls = trusted(server_certificate_pem=pki.ca.certificate_pem)
+    first, second = (VaultConnector(True, "127.0.0.1", 8200, timedelta(seconds=5), tls=tls).ssl_context for _ in range(2))
+    assert first is not None and second is not None and first is not second
+    with pytest.raises(ValueError, match="can't be given together"):
+        VaultConnector(True, "127.0.0.1", 8200, timedelta(seconds=5), ssl.create_default_context(), tls)
 
 
 def test_insecure_skip_verify_trusts_any_certificate(servers: Callable[..., TlsServer]) -> None:
     server = servers(require_client=False)
-    assert get(server, VaultTlsOptions(insecure_skip_verify=True)) == "anonymous"
+    assert get(server, trusted(insecure_skip_verify=True)) == "anonymous"
 
 
 def test_protect_password_refuses_nothing_to_protect(protector: DataProtector) -> None:
@@ -427,6 +457,94 @@ def test_protect_password_refuses_nothing_to_protect(protector: DataProtector) -
 
 
 def test_the_repr_holds_no_password_or_key(pki: Pki) -> None:
-    text = repr(VaultTlsOptions(client_key_store_password="protected-value", client_certificate_key_pem=pki.client.key_pem))
+    text = repr(trusted(client_key_store_password="protected-value", client_certificate_key_pem=pki.client.key_pem))
     assert "protected-value" not in text
     assert "PRIVATE KEY" not in text
+
+
+# --- Files read through TrustedFile (L2) ----------------------------------------------------------
+
+
+def every_tls_file(pki: Pki, protector: DataProtector) -> list[dict[str, Any]]:
+    """Options naming each file VaultTlsOptions reads, one at a time."""
+    cas = pki.directory / "cas"
+    cas.mkdir(exist_ok=True)
+    (cas / "ca.pem").write_bytes(pki.ca.certificate_pem)
+    password = VaultTlsOptions.protect_password(protector, PASSWORD)
+    return [
+        {"server_certificate_file": pki.write("ca.pem", pki.ca.certificate_pem)},
+        {"server_certificate_directory": cas},
+        {"client_certificate_file": pki.write("client.pem", pki.client.certificate_pem), "client_certificate_key_pem": pki.client.key_pem},
+        {"client_certificate_pem": pki.client.certificate_pem, "client_certificate_key_file": pki.write("client.key", pki.client.key_pem)},
+        {"trust_store_file": pki.trust_store(), "trust_store_password": password, "password_protector": protector},
+        {"client_key_store_file": pki.key_store(), "client_key_store_password": password, "password_protector": protector},
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="Running as root, whose files are trusted.")
+def test_every_tls_file_is_refused_unless_its_writer_is_trusted(pki: Pki, protector: DataProtector) -> None:
+    # Whoever can write a CA file can have the client trust a server of theirs, and send it the token.
+    for options in every_tls_file(pki, protector):
+        with pytest.raises(ValueError, match="Could not read") as refused:
+            VaultTlsOptions(**options).create_ssl_context()
+        assert isinstance(refused.value.__cause__, PermissionError), options
+
+        with pytest.raises(ValueError, match="Could not read"):
+            VaultTlsOptions(file_trust=KeyFileTrust.ADMINISTRATORS_ONLY, **options).create_ssl_context()
+        VaultTlsOptions(file_trust=current_user_trust(), **options).create_ssl_context()
+
+
+def test_a_tls_file_over_a_mebibyte_is_refused(pki: Pki) -> None:
+    large = pki.write("large.pem", pki.ca.certificate_pem + b"\n" * (1024 * 1024))
+    with pytest.raises(ValueError, match="Could not read") as refused:
+        trusted(server_certificate_file=large).create_ssl_context()
+    assert isinstance(refused.value.__cause__, FileTooLargeError)
+
+
+def test_a_client_key_file_is_read_into_a_buffer_zeroed_once_parsed(pki: Pki, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[memoryview] = []
+    real = _tls._load_private_key
+
+    def recording(pem: memoryview) -> Any:
+        seen.append(pem.obj)  # type: ignore[arg-type]  # the buffer TrustedFile read into
+        return real(pem)
+
+    monkeypatch.setattr(_tls, "_load_private_key", recording)
+    trusted(client_certificate_pem=pki.client.certificate_pem, client_certificate_key_file=pki.write("client.key", pki.client.key_pem)).create_ssl_context()
+    assert len(seen) == 1
+    assert not any(seen[0])
+
+
+def test_the_key_bags_of_a_key_store_are_zeroed_once_read(pki: Pki, protector: DataProtector, monkeypatch: pytest.MonkeyPatch) -> None:
+    bags: list[Any] = []
+    real = _tls._key_bags
+
+    def recording(data: memoryview) -> Any:
+        found = real(data)
+        bags.extend(found or ())
+        return found
+
+    monkeypatch.setattr(_tls, "_key_bags", recording)
+    trusted(client_key_store_file=pki.key_store(), client_key_store_password=VaultTlsOptions.protect_password(protector, PASSWORD),
+            password_protector=protector).create_ssl_context()
+    assert bags
+    assert all(not any(value) for _, _, value in bags)
+
+
+def test_file_trust_of_the_wrong_type_is_refused() -> None:
+    with pytest.raises(TypeError, match="file_trust"):
+        VaultTlsOptions(file_trust="everyone").create_ssl_context()  # type: ignore[arg-type]
+
+
+def test_the_environment_s_tls_files_are_read_with_the_trust_given(pki: Pki) -> None:
+    environ = {"VAULT_CACERT": str(pki.write("ca.pem", pki.ca.certificate_pem))}
+
+    default = VaultClientOptions.from_environment(environ=environ)
+    assert default.tls is not None and default.tls.file_trust == KeyFileTrust.ADMINISTRATORS_ONLY
+
+    options = VaultClientOptions.from_environment(environ=environ, tls_file_trust=current_user_trust())
+    assert options.tls is not None and options.tls.file_trust == current_user_trust()
+    options.tls.create_ssl_context()
+
+    with pytest.raises(TypeError, match="tls_file_trust"):
+        VaultClientOptions.from_environment(environ=environ, tls_file_trust="everyone")  # type: ignore[arg-type]

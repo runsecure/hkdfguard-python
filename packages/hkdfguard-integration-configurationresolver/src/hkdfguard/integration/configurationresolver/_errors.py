@@ -46,6 +46,10 @@ class ConfigurationKeyError(Exception):
         self._error = error
         self._source_index = source_index
 
+    def __reduce__(self) -> tuple[type[ConfigurationKeyError], tuple[str, ConfigurationKeyErrorCode, int | None]]:
+        # Exception pickles its args - the message - which __init__ doesn't take.
+        return type(self), (self._key, self._error, self._source_index)
+
     @property
     def key(self) -> str:
         """The configuration key. When raised by a resolver it comes from the source text and may be untrusted."""

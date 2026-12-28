@@ -41,7 +41,8 @@ from hkdfguard.options.certificate._options import (
     StoreLocation,
     StoreName,
 )
-from hkdfguard.options.certificate._validator import CertificateOptionsValidator
+from hkdfguard.options.certificate._validator import CertificateOptionsValidator, is_pkcs11_uri, key_file_path
+from hkdfguard.securefile import KeyFileTrust
 
 
 class StoreCertificate(Protocol):
@@ -90,7 +91,10 @@ class CertificateOptionsLoader:
     * A Linux OpenSSL provider key (:attr:`~CertificateOptions.linux`) is checked by loading it
       through the provider into a TLS context once, and then reached the same way by each
       :meth:`LoadedCertificate.create_ssl_context`; it never enters the process.
-    * A file (:attr:`~CertificateOptions.file`) is read with its password, which is decrypted from
+    * A file (:attr:`~CertificateOptions.file`) - and a Linux provider's certificate file - is read
+      through ``hkdfguard.securefile.TrustedFile``: only once it and every folder above it could have
+      been written by no one but the operating system's administrators and the loader's
+      ``file_trust``, and only up to 1 MiB. It is read with its password, which is decrypted from
       the password source into a ``bytearray`` only while the key is read, and zeroed at once; it is
       never a ``str``. The key is decrypted into a buffer of its own, re-encrypted under a random
       throwaway password at once, and that buffer zeroed: it is held encrypted from then on.
@@ -100,17 +104,28 @@ class CertificateOptionsLoader:
     """
 
     def __init__(self, passwords: ProtectedReadOnlyCache | None = None, now: Callable[[], datetime] | None = None, *,
-                 validator: CertificateOptionsValidator | None = None, store_reader: StoreReader | None = None) -> None:
+                 validator: CertificateOptionsValidator | None = None, store_reader: StoreReader | None = None,
+                 file_trust: KeyFileTrust | None = None) -> None:
         """
         :param passwords: where a file's password is read from, by
-            :attr:`CertificateFileOptions.password_secret_name` - a ``FilePerSecretCache``, a remote
-            secret cache, protected configuration. Needed only for a file with a password.
+            :attr:`CertificateFileOptions.password_secret_name` - on Linux, a
+            ``hkdfguard.native.NativeSecretSource`` over files ``hkdfguard protect`` wrote; or a
+            ``FilePerSecretCache``, a remote secret cache, protected configuration. Needed only for a
+            file with a password.
         :param now: the clock a certificate's validity is judged by (timezone-aware); ``None`` for
             the system's
         :param validator: the validator, for tests; ``None`` for this platform's
         :param store_reader: reads a store's certificates, for tests; ``None`` for the operating
             system's own
+        :param file_trust: who besides the operating system's administrators is trusted to have
+            written a certificate or key file, and every folder above it; ``None`` for
+            :attr:`KeyFileTrust.ADMINISTRATORS_ONLY`. Name the account a deployment writes the
+            files as, when it isn't an administrator.
+        :raises TypeError: ``file_trust`` isn't a :class:`KeyFileTrust`
         """
+        if file_trust is not None and not isinstance(file_trust, KeyFileTrust):
+            raise TypeError(f"file_trust must be a KeyFileTrust, not {type(file_trust).__name__}.")
+        self._file_trust = KeyFileTrust.ADMINISTRATORS_ONLY if file_trust is None else file_trust
         self._passwords = passwords
         self._now = now or (lambda: datetime.now(UTC))
         self._validator = validator or CertificateOptionsValidator()
@@ -131,7 +146,8 @@ class CertificateOptionsLoader:
         :raises InvalidCertificateFileError: a file isn't a certificate or key
         :raises WrongPasswordError: the password doesn't open the key file
         :raises UnsupportedCertificateError: what this port can't open
-        :raises OSError: a file can't be read
+        :raises OSError: a file can't be read, or isn't where only ``file_trust`` could have written it
+          (``PermissionError``)
         """
         self._validate(options, name)
         password_name = self._password_name(options)
@@ -204,10 +220,10 @@ class CertificateOptionsLoader:
         elif options.mac_os is not None:
             loaded = self._from_store(options.mac_os, options.require_private_key, "the macOS keychain")
         elif options.linux is not None:
-            loaded = self._from_provider(options.linux, options.require_private_key)
+            loaded = self._from_provider(options.linux, options.require_private_key, self._file_trust)
         else:
             assert options.file is not None
-            loaded = self._from_file(options.file, options.require_private_key, password)
+            loaded = self._from_file(options.file, options.require_private_key, password, self._file_trust)
         try:
             subject = describe(loaded.certificate.subject)
             if options.require_private_key and not loaded.has_private_key:
@@ -268,16 +284,16 @@ class CertificateOptionsLoader:
                     candidate.close()
 
     @staticmethod
-    def _from_provider(linux: LinuxOpenSslProviderOptions, require_private_key: bool) -> LoadedCertificate:
+    def _from_provider(linux: LinuxOpenSslProviderOptions, require_private_key: bool, trust: KeyFileTrust) -> LoadedCertificate:
         assert linux.certificate_file is not None
-        certificates = _read_certificates(linux.certificate_file)
+        certificates = _read_certificates(linux.certificate_file, trust)
         if not require_private_key:
             return LoadedCertificate(certificates, None)
         assert linux.key_uri is not None
-        if linux.key_uri.startswith("pkcs11:"):
-            source = ProviderKeySource(linux.provider, None, pkcs11_uri_pem(linux.key_uri))
+        if is_pkcs11_uri(linux.key_uri):
+            source = ProviderKeySource(linux.provider, "key-uri.pem", bytearray(pkcs11_uri_pem(linux.key_uri)))
         else:
-            source = ProviderKeySource(linux.provider, linux.key_uri.removeprefix("file:"), None)
+            source = ProviderKeySource(linux.provider, "key.pem", _files.tss2_key(key_file_path(linux.key_uri), trust))
         loaded = LoadedCertificate(certificates, source)
         try:
             # Opens the key through the provider once, now, so a key that isn't there - or isn't the
@@ -291,15 +307,16 @@ class CertificateOptionsLoader:
             raise
 
     @staticmethod
-    def _from_file(file: CertificateFileOptions, require_private_key: bool, password: bytearray | None) -> LoadedCertificate:
+    def _from_file(file: CertificateFileOptions, require_private_key: bool, password: bytearray | None,
+                   trust: KeyFileTrust) -> LoadedCertificate:
         assert file.path is not None
         if file.format == CertificateFileFormat.PKCS12:
-            return _from_pkcs12(file.path, password, require_private_key)
-        certificates = _read_certificates(file.path)
+            return _from_pkcs12(file.path, password, trust, require_private_key)
+        certificates = _read_certificates(file.path, trust)
         if not require_private_key:
             return LoadedCertificate(certificates, None)
         assert file.key_path is not None
-        key_data = _files.read_file(file.key_path)
+        key_data = _files.read_file(file.key_path, trust)
         try:
             if password is None:
                 # Read once and held encrypted, as a protected key is. The PKCS#8 cryptography writes is
@@ -328,8 +345,8 @@ def _with_key(certificates: list[x509.Certificate], private_key_info: bytearray,
     return LoadedCertificate(ordered, source(private_key_info))
 
 
-def _from_pkcs12(path: str, password: bytearray | None, require_private_key: bool = True) -> LoadedCertificate:
-    data = _files.read_file(path)
+def _from_pkcs12(path: str, password: bytearray | None, trust: KeyFileTrust, require_private_key: bool = True) -> LoadedCertificate:
+    data = _files.read_file(path, trust)
     try:
         contents = _pkcs12.decode(data, password)
     except BaseException:
@@ -359,8 +376,8 @@ def _from_pkcs12(path: str, password: bytearray | None, require_private_key: boo
         _pbe.wipe(data)
 
 
-def _read_certificates(path: str) -> list[x509.Certificate]:
-    data = _files.read_file(path)
+def _read_certificates(path: str, trust: KeyFileTrust) -> list[x509.Certificate]:
+    data = _files.read_file(path, trust)
     try:
         return _files.parse_certificates(data, path)
     finally:

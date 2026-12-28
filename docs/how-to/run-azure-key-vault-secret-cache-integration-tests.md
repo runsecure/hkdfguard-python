@@ -47,9 +47,7 @@ If the subscription isn't the one you want, run `az account set --subscription "
 ## 2. Create a test vault
 
 Use a vault only for tests, never one that holds real secrets. Vault names are globally unique: 3
-to 24 letters, digits and hyphens. The key wrapping tests' vault
-([Run the Azure Key Vault integration tests](run-azure-key-vault-integration-tests.md)) can hold the
-test secret too.
+to 24 letters, digits and hyphens.
 
 ```bash
 rg=hkdfguard-test-rg

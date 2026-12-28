@@ -1,22 +1,21 @@
 from __future__ import annotations
 
 import logging
-import os
-from collections.abc import Buffer, Callable, Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from hkdfguard.abstractions import (
+    AeadAlgorithm,
     AuthenticationTagMismatchError,
     KeyRing,
     KeyTrackingValue,
-    KeyWrapper,
     ProtectedCacheBase,
     ProtectedReadOnlyCache,
     WritableBuffer,
 )
 from hkdfguard.cache import ProtectedCache, ProtectedCacheCollection
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardEventId, HkdfGuardLog, HkdfGuardTelemetry, MetricNames, SpanNames
@@ -30,28 +29,8 @@ from opentelemetry.trace import StatusCode
 # --- Helpers ----------------------------------------------------------------------------------
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        # Test double: a plain read. A real key wrapper must refuse a file another account could replace.
-        with open(path, "rb") as file:
-            return bytearray(file.read())
-
-
 def new_key() -> DataEncryptionKey:
-    return DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60))
+    return DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM))
 
 
 @pytest.fixture
@@ -169,6 +148,16 @@ def test_immutable_bytes_are_refused_because_they_cannot_be_zeroed(ring: Default
     assert cache.find_max_decrypted_length("item") is None
 
 
+def test_a_name_in_a_refusal_is_quoted_so_it_cant_forge_a_log_line(ring: DefaultKeyRing) -> None:
+    # The refusal is logged at ERROR and recorded on the span, sensitive logging on or off.
+    cache = ProtectedCache(ring)
+    cache.add("a\r\nERROR forged", bytearray(b"x"))
+    with pytest.raises(ValueError, match="already been added") as raised:
+        cache.add("a\r\nERROR forged", bytearray(b"y"))
+    assert "\n" not in str(raised.value) and "\r" not in str(raised.value)
+    assert "'a\\r\\nERROR forged'" in str(raised.value)
+
+
 def test_adding_a_name_twice_is_refused_whatever_the_ascii_case_and_keeps_the_first(ring: DefaultKeyRing) -> None:
     cache = ProtectedCache(ring)
     cache.add("Item", bytearray(b"original"))
@@ -189,6 +178,15 @@ def test_add_or_update_replaces_the_value_whatever_the_ascii_case(ring: DefaultK
     max_length = cache.find_max_decrypted_length("item-name")
     assert max_length is not None
     assert read(cache, "item-name", max_length) == "third-value"
+
+
+def test_a_too_small_buffer_is_left_untouched(ring: DefaultKeyRing) -> None:
+    cache = ProtectedCache(ring)
+    cache.add("name", "SECRET-VALUE")
+    result = bytearray(b"\xaa" * 8)
+    with pytest.raises(ValueError, match="too small"):
+        cache.decrypt("name", result)
+    assert result == bytearray(b"\xaa" * 8)
 
 
 def test_an_unknown_name_reads_as_nothing(ring: DefaultKeyRing) -> None:

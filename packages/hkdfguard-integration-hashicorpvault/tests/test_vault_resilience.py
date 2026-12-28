@@ -27,7 +27,23 @@ from hkdfguard.integration.hashicorpvault import (
     default_retry_policy,
     linear_jitter_backoff,
 )
-from vault_client_test_support import DROP, TOKEN, Answer, FakeVault, MakeClient, Tls
+from hkdfguard.integration.hashicorpvault._client import is_single_use
+from vault_client_test_support import DROP, TOKEN, Answer, DripServer, FakeVault, MakeClient, Tls
+
+
+def test_a_refusals_errors_are_bounded_and_escaped_in_its_message_and_kept_whole(vault: FakeVault, make_client: MakeClient) -> None:
+    import json
+
+    errors = ["forged\r\nERROR line\x1b[2J", "x" * 5_000_000, *(f"e{i}" for i in range(20))]
+    vault.respond = lambda _: Answer(400, json.dumps({"errors": errors}))
+    with pytest.raises(VaultResponseError) as raised:
+        make_client().read("a")
+    message = str(raised.value)
+    assert len(message) < 8_000
+    assert "\r" not in message and "\n" not in message and "\x1b" not in message
+    assert message.startswith("400 Bad Request: forged\\r\\nERROR line\\x1b[2J, xxx")
+    assert message.endswith(", e5, and 14 more")
+    assert raised.value.errors == errors
 
 
 def test_once_retries_run_out_the_last_response_is_the_error(vault: FakeVault, make_client: MakeClient) -> None:
@@ -163,14 +179,25 @@ def test_a_redirect_to_another_host_fails_unless_it_is_listed(vault: FakeVault, 
         other.close()
 
 
-def test_a_redirect_to_the_same_host_on_another_port_is_followed(vault: FakeVault, make_client: MakeClient) -> None:
+def test_a_redirect_to_the_same_host_on_another_port_is_followed_only_when_the_host_is_listed(vault: FakeVault, make_client: MakeClient) -> None:
+    # Another port on Vault's host may be another service, which would get the token.
     other = FakeVault()
     try:
         vault.then(307, Location=f"http://127.0.0.1:{other.port}/v1/b")
-        make_client(follow_redirects=True).read("a")
+        with pytest.raises(VaultRedirectError, match="to another host"):
+            make_client(follow_redirects=True).read("a")
+        assert other.requests == []
+        vault.then(307, Location=f"http://127.0.0.1:{other.port}/v1/b")
+        make_client(follow_redirects=True, redirect_hosts=["127.0.0.1"]).read("a")
         assert other.single().target == "/v1/b"
     finally:
         other.close()
+
+
+def test_a_redirect_to_the_same_host_and_port_is_followed(vault: FakeVault, make_client: MakeClient) -> None:
+    vault.then(307, Location=f"http://127.0.0.1:{vault.port}/v1/b")
+    make_client(follow_redirects=True).read("a")
+    assert [request.target for request in vault.requests] == ["/v1/a", "/v1/b"]
 
 
 def test_redirect_hosts_must_be_names(make_client: MakeClient) -> None:
@@ -209,6 +236,63 @@ def test_a_request_using_up_its_token_isnt_retried_once_vault_may_have_acted_on_
     assert len(vault.requests) == 1
 
 
+@pytest.mark.parametrize(("path", "expected"), [
+    ("/v1/sys/wrapping/unwrap", True),
+    ("/v1/sys/wrapping/rewrap", True),
+    ("/v1/sys/wrapping/unwrap/", True),
+    ("/v1//sys//wrapping/unwrap", True),
+    ("/v1/team-a/sys/wrapping/unwrap", True),
+    ("/v1/team-a/child/sys/wrapping/rewrap/", True),
+    ("/v1/%73ys/wrapping/unwrap", True),
+    ("/v1/sys/wrapping/lookup", False),
+    ("/v1/sys/wrapping/wrap", False),
+    ("/v1/secret/data/unwrap", False),
+])
+def test_a_single_use_path_is_known_however_vault_would_read_it(path: str, expected: bool) -> None:
+    assert is_single_use(path) is expected
+
+
+def test_a_namespaced_unwrap_with_a_trailing_slash_isnt_retried_once_vault_may_have_acted_on_it(vault: FakeVault, make_client: MakeClient) -> None:
+    # A GET, which would otherwise be retried: the path alone decides.
+    vault.respond = lambda _: Answer(500, '{"errors":["internal error"]}')
+    with pytest.raises(VaultResponseError):
+        make_client().read("team-a/sys/wrapping/unwrap/")
+    assert len(vault.requests) == 1
+
+
+def test_a_write_isnt_replayed_once_vault_may_have_acted_on_it_unless_asked(vault: FakeVault, make_client: MakeClient) -> None:
+    # Sent twice, a write may be made twice: a second token, secret ID or version.
+    vault.respond = lambda _: Answer(503, '{"errors":["unavailable"]}')
+    with pytest.raises(VaultResponseError):
+        make_client().write("auth/approle/role/app/secret-id", {})
+    assert len(vault.requests) == 1
+
+    vault.requests.clear()
+    vault.respond = lambda _: DROP
+    with pytest.raises((OSError, http.client.HTTPException)):
+        make_client().write("auth/approle/role/app/secret-id", {})
+    assert len(vault.requests) == 1
+
+    # Turned away before Vault acted on it, it is retried.
+    vault.requests.clear()
+    vault.respond = lambda _: Answer(200, '{"data":{"a":"b"}}')
+    vault.then(429).then(412)
+    assert make_client().write("auth/approle/role/app/secret-id", {}) is not None
+    assert len(vault.requests) == 3
+
+    vault.requests.clear()
+    vault.respond = lambda _: Answer(503, '{"errors":["unavailable"]}')
+    with pytest.raises(VaultResponseError):
+        make_client(retry=VaultRetryOptions(replay_writes=True, retry_wait_min=timedelta(0), retry_wait_max=timedelta(0))).write("secret/data/a", {})
+    assert len(vault.requests) == 3
+
+    # Reads are retried as before.
+    vault.requests.clear()
+    with pytest.raises(VaultResponseError):
+        make_client().read("a")
+    assert len(vault.requests) == 3
+
+
 def test_a_request_using_up_its_token_is_retried_when_vault_turned_it_away(vault: FakeVault, make_client: MakeClient, protector: DataProtector) -> None:
     vault.then(429).then(412).then(200, '{"data":{"a":"b"}}')
     response = make_client(retry=VaultRetryOptions(retry_max=2, retry_wait_min=timedelta(0), retry_wait_max=timedelta(0))).unwrap(
@@ -245,9 +329,15 @@ def test_a_client_that_doesnt_verify_vaults_certificate_says_so(protector: DataP
         unverified.check_hostname = False
         unverified.verify_mode = ssl.CERT_NONE
         VaultClient(protector, VaultClientOptions(address="https://vault.example.com:8200", ssl_context=unverified)).close()
+        # A certificate required, but from anyone: any valid certificate for any name will do.
+        any_name = ssl.create_default_context()
+        any_name.check_hostname = False
+        VaultClient(protector, VaultClientOptions(address="https://vault.example.com:8200", ssl_context=any_name)).close()
         VaultClient(protector, VaultClientOptions(address="https://vault.example.com:8200")).close()
+        VaultClient(protector, VaultClientOptions(address="http://127.0.0.1:8200", ssl_context=unverified)).close()
     warnings = [record for record in caplog.records if "isn't verified" in record.getMessage()]
-    assert len(warnings) == 2
+    assert len(warnings) == 3
+    assert all("https://vault.example.com:8200" in record.getMessage() for record in warnings)
     assert all(getattr(record, "event_id", None) == 3 for record in warnings)
 
 
@@ -267,6 +357,24 @@ def test_a_request_outliving_the_timeout_fails_with_timeout_error(vault: FakeVau
     with pytest.raises(TimeoutError, match="didn't answer GET /v1/slow"):
         make_client(request_timeout=timedelta(milliseconds=300)).read("slow")
     assert time.monotonic() - started < 1.2
+
+
+def test_a_response_dripped_a_byte_at_a_time_times_out_at_the_deadline(protector: DataProtector) -> None:
+    # Each read gets a byte well within the socket timeout; the request mustn't outlive its own.
+    body = b'{"data":{"a":"' + b"x" * 40 + b'"}}'
+    for head, drip_head in ((b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body), False),
+                            (b"HTTP/1.1 200 OK\r\nX-Padding: " + b"p" * 40 + b"\r\n\r\n", True)):
+        drip = DripServer(head, body, drip_head=drip_head)
+        try:
+            client = VaultClient(protector, VaultClientOptions(address=drip.address, request_timeout=timedelta(milliseconds=500),
+                                                               retry=VaultRetryOptions(retry_max=0)))
+            started = time.monotonic()
+            with pytest.raises(TimeoutError, match=r"didn't answer GET /v1/a within 0:00:00\.500000"):
+                client.read("a")
+            assert time.monotonic() - started < 1.2
+            client.close()
+        finally:
+            drip.close()
 
 
 def test_a_slow_token_provider_counts_against_the_timeout(vault: FakeVault, make_client: MakeClient, protector: DataProtector) -> None:

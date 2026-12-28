@@ -141,20 +141,24 @@ class PlainKeyFileSource(EncryptedKeySource):
 
 
 class ProviderKeySource(_KeySource):
-    """A key an OpenSSL provider holds, opened by ``ssl`` through the provider's decoder from a key
-    file - the TSS2 key file named, or a private temporary file holding a ``pkcs11:`` URI."""
+    """A key an OpenSSL provider holds, opened by ``ssl`` through the provider's decoder from a PEM
+    file this source writes into the private temporary directory: the vetted TSS2 key the
+    configuration named, or a ``pkcs11:`` URI. ``ssl`` never reads the configured path itself, so the
+    file it decodes is the one :class:`~hkdfguard.securefile.TrustedFile` checked."""
 
-    def __init__(self, provider: str, key_file: str | None, uri_pem: bytes | None) -> None:
+    def __init__(self, provider: str, file_name: str, key_pem: bytearray) -> None:
         self._provider = provider
-        self._key_file = key_file
-        self._uri_pem = uri_pem
+        self._file_name = file_name
+        self._key_pem = key_pem
         self.description = f"the OpenSSL provider '{provider}'"
 
     def load_tls(self, context: ssl.SSLContext, directory: _private_files.PrivateDirectory, chain_file: str) -> None:
         _openssl_provider.ensure_loaded(self._provider)
-        key_file = self._key_file if self._key_file is not None else directory.write("key-uri.pem", self._uri_pem or b"")
+        key_file = directory.write(self._file_name, self._key_pem)
         try:
-            context.load_cert_chain(chain_file, key_file)
+            # A key that wants a password or PIN fails here rather than OpenSSL prompting on the
+            # terminal: the provider's own configuration (pin-source, its auth settings) supplies it.
+            context.load_cert_chain(chain_file, key_file, password=_no_password)
         except ssl.SSLError as error:
             raise UnsupportedCertificateError(
                 f"The OpenSSL provider '{self._provider}' didn't give the key ({error}): check the key is there, that the provider is "
@@ -167,6 +171,15 @@ class ProviderKeySource(_KeySource):
     def decrypt(self, ciphertext: Buffer, scheme: AsymmetricPadding, public_key: _keys.PublicKey) -> bytearray:
         raise UnsupportedCertificateError(f"A key held by {self.description} is used through create_ssl_context(); Python has no API to "
                                           "decrypt with it directly.")
+
+    def close(self) -> None:
+        ArrayUtility.zero_memory(self._key_pem)
+
+
+def _no_password() -> bytes:
+    raise UnsupportedCertificateError("The provider's key asked for a password or PIN, which isn't read from a terminal here: give it in "
+                                      "the provider's configuration - pin-source=file:... in a pkcs11: URI, or the tpm2 provider's auth "
+                                      "settings.")
 
 
 def _sign_with(key: object, data: Buffer, algorithm: HashChoice, scheme: AsymmetricPadding | None) -> bytes:
@@ -261,8 +274,14 @@ class LoadedCertificate:
             return key.sign(data, algorithm, padding, self.public_key())
 
     def decrypt(self, ciphertext: Buffer, padding: AsymmetricPadding) -> bytearray:
-        """Decrypts ``ciphertext`` with the RSA private key: ``padding.PKCS1v15()`` or
-        ``padding.OAEP(...)``. A new buffer the caller wipes once used.
+        """Decrypts ``ciphertext`` with the RSA private key: ``padding.OAEP(...)``, or
+        ``padding.PKCS1v15()`` for data an older system wrote. A new buffer the caller wipes once used.
+
+        Use OAEP. PKCS #1 v1.5 decryption is legacy: a service that decrypts ciphertext an attacker
+        sends and lets them tell a padding failure from success - by its error, its response or its
+        timing - is a Bleichenbacher oracle, through which they can decrypt other ciphertexts, or sign,
+        with the key. A store key can't leave its store, but the oracle needs only its use. Where
+        v1.5 must be read, treat every failure alike, as TLS does.
 
         :raises NoPrivateKeyError: it came without one
         :raises UnsupportedCertificateError: not an RSA key, or a source that can't decrypt this way
@@ -281,6 +300,11 @@ class LoadedCertificate:
           place of the system's roots - for a client that pins its server's CA, say.
 
         The context holds its own copy of the key, in OpenSSL, from then on; it outlives :meth:`close`.
+
+        A server's context (``ssl.Purpose.CLIENT_AUTH``) leaves ``verify_mode`` at
+        ``ssl.CERT_NONE``, as ``create_default_context`` does: it asks clients for no certificate. A
+        server that requires mutual TLS sets ``verify_mode = ssl.CERT_REQUIRED`` and loads the CAs
+        it trusts for clients.
 
         :raises NativeProviderRequiredError: the key is a Windows or macOS store's
         :raises UnsupportedCertificateError: an OpenSSL provider this Python can't reach

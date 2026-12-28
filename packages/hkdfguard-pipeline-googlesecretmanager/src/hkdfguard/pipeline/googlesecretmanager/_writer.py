@@ -48,12 +48,15 @@ class GoogleSecretManagerSecretPipelineWriter(SecretPipelineWriter):
     key ring. Naming, encrypting, keeping and writing are
     :class:`~hkdfguard.pipeline.SecretPipelineWriter`'s::
 
-        with AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector:
+        with PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector:
             with GoogleSecretManagerSecretPipelineWriter.create("my-project", protector,
                                                                ["db-login#username", "db-login#password", "api-key"]) as writer:
                 writer.pull_secrets()
                 writer.write_protected_secret_files(r"C:\\HkdfGuardSecrets\\myapp")
-            # Then hand protector.get_key_as_base64() to the wrap tool, and register the key at version 3.
+            # Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+            # for signed delivery - with protector.write_dek(stdin), and deploy the host's key_files
+            # entry with it: version 3, the key file's path, and algorithm protector.algorithm.
+            # The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
 
     A secret name is a Secret Manager secret ID - 1-255 ASCII letters, digits, hyphens and
     underscores - optionally with a key after ``#``: ``"api-key"`` reads the latest version's whole
@@ -95,7 +98,7 @@ class GoogleSecretManagerSecretPipelineWriter(SecretPipelineWriter):
     """How long a read may take by default, retries included, in seconds: the client's own default."""
 
     def __init__(self, client: SecretManagerServiceClient, project_id: str, protector: PipelineDataProtector, secret_names: Sequence[str], *,
-                 timeout: float = DEFAULT_TIMEOUT) -> None:
+                 timeout: float = DEFAULT_TIMEOUT, allow_partial: bool = False) -> None:
         """A writer over a client the caller created, and closes. No call is made until the secrets are pulled.
 
         :param client: e.g. ``SecretManagerServiceClient()``. Its transport must be gRPC (the
@@ -105,6 +108,8 @@ class GoogleSecretManagerSecretPipelineWriter(SecretPipelineWriter):
         :param secret_names: the secrets to pull, each a secret ID with the key to read after ``#``
             if any. Copied: a later change to the sequence isn't seen.
         :param timeout: how long a read may take, retries included, in seconds
+        :param allow_partial: whether the secrets a pull found may be written when it found no value
+            for some of them; by default every write refuses an incomplete set
         :raises TypeError: ``client``, ``project_id``, ``protector`` or ``secret_names`` is ``None``
         :raises ValueError: ``project_id`` is empty, or holds anything but ASCII letters, digits,
             hyphens, dots and colons; the client's transport isn't gRPC; ``timeout`` isn't positive;
@@ -116,7 +121,7 @@ class GoogleSecretManagerSecretPipelineWriter(SecretPipelineWriter):
             raise TypeError("client must not be None.")
         self._project_id = _check_project_id(project_id)
         self._timeout = _check_timeout(timeout)
-        super().__init__(protector, secret_names, self.is_valid_secret_name)
+        super().__init__(protector, secret_names, self.is_valid_secret_name, allow_partial=allow_partial)
         transport = client.transport
         if not isinstance(transport, SecretManagerServiceGrpcTransport):
             raise ValueError("The client's transport must be gRPC (SecretManagerServiceGrpcTransport), so the writer can take the payload out "
@@ -127,7 +132,7 @@ class GoogleSecretManagerSecretPipelineWriter(SecretPipelineWriter):
 
     @classmethod
     def create(cls, project_id: str, protector: PipelineDataProtector, secret_names: Sequence[str], *, credentials: Credentials | None = None,
-               client_options: ClientOptions | dict[str, Any] | None = None, timeout: float = DEFAULT_TIMEOUT) -> Self:
+               client_options: ClientOptions | dict[str, Any] | None = None, timeout: float = DEFAULT_TIMEOUT, allow_partial: bool = False) -> Self:
         """A writer reading secrets through a new gRPC client, which :meth:`close` closes: by default
         to the global endpoint, signed in with Application Default Credentials (Workload Identity on GKE).
 
@@ -146,7 +151,7 @@ class GoogleSecretManagerSecretPipelineWriter(SecretPipelineWriter):
         _check_timeout(timeout)
         client = SecretManagerServiceClient(credentials=credentials, transport="grpc", client_options=client_options)
         try:
-            writer = cls(client, project_id, protector, secret_names, timeout=timeout)
+            writer = cls(client, project_id, protector, secret_names, timeout=timeout, allow_partial=allow_partial)
         except BaseException:
             client.transport.close()  # type: ignore[no-untyped-call]
             raise
@@ -285,7 +290,7 @@ def _check_response(response: AccessedSecretVersion, name: str) -> None:
     # only the secret ID can be compared), and a payload must match its checksum.
     reported = _SECRET_VERSION_NAME.fullmatch(response.name)
     if reported is None or reported.group(1) != name:
-        raise CryptographicError(f"Secret Manager answered a request for secret '{name}' with '{response.name}'.")
+        raise CryptographicError(f"Secret Manager answered a request for secret {name!r} with {str(response.name)[:256]!r}.")
     # Secret Manager sends a checksum with every payload: data without one can't be told from data
     # corrupted in transit. No data at all (an empty or absent payload) is a missing secret.
     if response.data and (response.data_crc32c is None or response.data_crc32c != crc32c(response.data)):

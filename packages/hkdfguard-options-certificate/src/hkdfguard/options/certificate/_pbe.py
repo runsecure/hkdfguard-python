@@ -88,10 +88,12 @@ PKCS12_MAC_ID: Final = 3
 
 
 class IterationBudget:
-    """The key-derivation iterations one file has spent."""
+    """The key-derivation iterations one file has spent, and the elements it may still be read as:
+    together, what reading one file can cost before anything in it is authenticated."""
 
     def __init__(self) -> None:
         self.spent = 0
+        self.elements = _der.ElementBudget()
 
     def spend(self, iterations: int, blocks: int = 1) -> None:
         """Charges one derivation of ``iterations`` iterations producing ``blocks`` hash blocks - each

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from typing import Final
+from urllib.parse import unquote
 
 from hkdfguard.options.certificate._dn import DistinguishedName
 from hkdfguard.options.certificate._errors import CertificateOptionsValidationError
@@ -21,6 +23,9 @@ from hkdfguard.options.certificate._options import (
 WINDOWS: Final = "windows"
 MACOS: Final = "macos"
 LINUX: Final = "linux"
+PROVIDERS: Final = frozenset({"tpm2", "pkcs11"})
+_PKCS11: Final = "pkcs11:"
+_PKCS11_ATTRIBUTES: Final = re.compile("[;?&]")
 
 
 def current_platform() -> str:
@@ -117,13 +122,17 @@ class CertificateOptionsValidator:
             failures.append(f"{source}.Subject must be a distinguished name, e.g. \"CN=api.example.com, O=Contoso\", not '{store.subject}'.")
 
     def _validate_linux(self, linux: LinuxOpenSslProviderOptions, require_private_key: bool, failures: list[str]) -> None:
+        # Only the two providers this package is built for: any other name would have ssl load
+        # whatever provider the system's OpenSSL finds under it. The name isn't repeated - it is
+        # configuration, and may hold anything.
         provider = linux.provider
-        if not provider or not all(c.isascii() and (c.isalnum() or c in "-_") for c in provider):
-            failures.append(f"Linux.Provider must be an OpenSSL provider's name - \"tpm2\" or \"pkcs11\" - not '{provider}'.")
+        known = provider in PROVIDERS
+        if not known:
+            failures.append('Linux.Provider must be "tpm2" or "pkcs11".')
         if require_private_key:
             if linux.key_uri is None or not linux.key_uri.strip():
                 failures.append('Linux.KeyUri is required: the key as the provider names it, e.g. "pkcs11:token=...;object=...".')
-            elif self._platform == LINUX and (problem := provider_key_problem(linux.key_uri)) is not None:
+            elif self._platform == LINUX and (problem := provider_key_problem(provider if known else None, linux.key_uri)) is not None:
                 failures.append(problem)
         _validate_path("Linux.CertificateFile", linux.certificate_file, failures)
 
@@ -139,26 +148,51 @@ class CertificateOptionsValidator:
             failures.append("File.PasswordSecretName can't be empty: name the secret holding the key's password, or leave it unset.")
         elif require_private_key and file.password_secret_name is None and not file.allow_unprotected_private_key:
             failures.append("File.PasswordSecretName is required: a private key file must be protected by a password, read from a protected "
-                            "secret. Set File.AllowUnprotectedPrivateKey to accept a plaintext key, for development only.")
+                            "secret. Set File.AllowUnprotectedPrivateKey to accept a plaintext key where the platform guards it - a "
+                            "secret mounted into a container - or for development.")
 
 
-def provider_key_problem(key_uri: str) -> str | None:
-    """Why a Linux ``KeyUri`` can't be given to Python's ``ssl`` module through a provider's decoder;
-    ``None`` for one that can: a ``pkcs11:`` URI, or an absolute path (optionally ``file:``-prefixed)."""
-    if key_uri.startswith("pkcs11:"):
-        # The message leaves the URI out: it holds the PIN.
-        if any(attribute.partition("=")[0].strip().lower() == "pin-value" for attribute in key_uri.partition("?")[2].split("&")):
-            return ("Linux.KeyUri holds the token's PIN (pin-value), which doesn't belong in configuration. Name a file only the service can "
-                    "read with pin-source=file:/path/to/pin instead, or set the PIN in the provider's own configuration.")
-        return None
-    if key_uri.startswith("handle:"):
-        return (f"Linux.KeyUri '{key_uri}' is a persistent TPM handle, which Python's ssl module can't open: it reads a key only from a "
+def is_pkcs11_uri(key_uri: str) -> bool:
+    """Whether ``key_uri`` is a ``pkcs11:`` URI: RFC 7512's scheme, which, like every URI scheme, ignores case."""
+    return key_uri[:len(_PKCS11)].lower() == _PKCS11
+
+
+def key_file_path(key_uri: str) -> str:
+    """The key file a tpm2 ``KeyUri`` names: the path, without an optional ``file:`` prefix."""
+    return key_uri[len("file:"):] if key_uri[:len("file:")].lower() == "file:" else key_uri
+
+
+def provider_key_problem(provider: str | None, key_uri: str) -> str | None:
+    """Why a Linux ``KeyUri`` can't be given to Python's ``ssl`` module through ``provider``'s decoder;
+    ``None`` for one that can: a ``pkcs11:`` URI for pkcs11, or an absolute path (optionally
+    ``file:``-prefixed) for tpm2. ``provider`` is ``None`` when it isn't one of :data:`PROVIDERS`,
+    so only what is wrong with the key itself is said.
+
+    No message repeats ``key_uri``: a ``pkcs11:`` URI may hold the token's PIN however it is spelled.
+    """
+    if is_pkcs11_uri(key_uri):
+        return _pkcs11_uri_problem(provider, key_uri)
+    if key_uri[:len("handle:")].lower() == "handle:":
+        return ("Linux.KeyUri is a persistent TPM handle, which Python's ssl module can't open: it reads a key only from a "
                 "file, through the provider's decoder. Give the path of the key's TSS2 PRIVATE KEY PEM file instead (tpm2-openssl writes "
                 "one with 'openssl genpkey -provider tpm2 ... -out key.pem').")
-    path = key_uri[len("file:"):] if key_uri.startswith("file:") else key_uri
-    if not os.path.isabs(path):
-        return (f"Linux.KeyUri must be a \"pkcs11:\" URI or the absolute path of a key file the provider decodes (a TSS2 PRIVATE KEY PEM, "
-                f"for tpm2), not '{key_uri}'.")
+    if not os.path.isabs(key_file_path(key_uri)):
+        return ('Linux.KeyUri must be a "pkcs11:" URI or the absolute path of a key file the provider decodes (a TSS2 PRIVATE KEY PEM, '
+                "for tpm2).")
+    if provider == "pkcs11":
+        return 'Linux.KeyUri must be a "pkcs11:" URI for the pkcs11 provider: a key file is opened by the tpm2 provider.'
+    return None
+
+
+def _pkcs11_uri_problem(provider: str | None, key_uri: str) -> str | None:
+    # RFC 7512: path attributes split on ';', query attributes on '&', and any name may be
+    # percent-encoded - so every attribute, path and query alike, is decoded before it's compared.
+    names = (unquote(attribute.partition("=")[0]).strip().lower() for attribute in _PKCS11_ATTRIBUTES.split(key_uri[len(_PKCS11):]))
+    if "pin-value" in names:
+        return ("Linux.KeyUri holds the token's PIN (pin-value), which doesn't belong in configuration. Name a file only the service can "
+                "read with pin-source=file:/path/to/pin instead, or set the PIN in the provider's own configuration.")
+    if provider == "tpm2":
+        return 'Linux.KeyUri is a "pkcs11:" URI, which the tpm2 provider doesn\'t open: set Linux.Provider to "pkcs11".'
     return None
 
 

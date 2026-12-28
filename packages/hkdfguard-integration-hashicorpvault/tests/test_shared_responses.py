@@ -1,4 +1,4 @@
-"""What the transit key wrapper, the secret cache and the client share to send a request and read
+"""What the secret cache, the pipeline writer and the client share to send a request and read
 Vault's answer: one attempt, its body read within the deadline, a refusal's errors, abandoning a
 cancelled call, the token provider waited for, the address and the options."""
 
@@ -8,6 +8,7 @@ import asyncio
 import dataclasses
 import http.server
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -21,12 +22,23 @@ from hkdfguard.integration.hashicorpvault import (
     VaultConnectionOptions,
     VaultTlsOptions,
     VaultTokenProvider,
+    _connection,
     check_connection_options,
 )
-from hkdfguard.integration.hashicorpvault._connection import is_loopback, parse_address
-from hkdfguard.integration.hashicorpvault._errors import MAX_ERROR_BODY_LENGTH, describe_status, read_errors, reason_phrase
-from hkdfguard.integration.hashicorpvault._http import Abandon, VaultConnector, exchange, read_body
+from hkdfguard.integration.hashicorpvault._connection import is_loopback, parse_address, redacted
+from hkdfguard.integration.hashicorpvault._errors import (
+    MAX_DESCRIBED_ERROR_LENGTH,
+    MAX_DESCRIBED_ERRORS,
+    MAX_ERROR_BODY_LENGTH,
+    describe_status,
+    is_not_found,
+    read_errors,
+    reason_phrase,
+    without_query,
+)
+from hkdfguard.integration.hashicorpvault._http import Abandon, DeadlineBody, VaultConnector, exchange, read_body
 from hkdfguard.integration.hashicorpvault._token_provider import get_token_within, get_token_within_async
+from vault_client_test_support import DripServer
 
 TIMEOUT = timedelta(seconds=5)
 
@@ -68,6 +80,42 @@ def test_describe_status_names_the_status_and_joins_the_errors() -> None:
     assert describe_status(404, []) == "404 Not Found"
     assert describe_status(404, None) == "404 Not Found"
     assert describe_status(472, ["dr secondary"]) == "472: dr secondary"
+
+
+def test_describe_status_escapes_control_characters_and_bounds_what_it_quotes() -> None:
+    # A server's text in a message gets logged: no forged lines, terminal escapes or reordered text.
+    assert describe_status(500, ["a\r\nINFO forged\x1b[31m\u202eb\u2028"]) == "500 Internal Server Error: a\\r\\nINFO forged\\x1b[31m\\u202eb\\u2028"
+    errors = ["x" * 5_000_000, *(f"e{i}" for i in range(20))]
+    message = describe_status(500, errors)
+    assert len(message) < MAX_DESCRIBED_ERRORS * (MAX_DESCRIBED_ERROR_LENGTH + 5) + 100
+    assert ("x" * MAX_DESCRIBED_ERROR_LENGTH + "...; e0") in message
+    assert message.endswith(f"e{MAX_DESCRIBED_ERRORS - 2}; and {len(errors) - MAX_DESCRIBED_ERRORS} more")
+
+
+@pytest.mark.parametrize(("body", "kv_version_2", "expected"), [
+    ('{"errors":[]}', False, True),
+    ('{"errors":[ ]}', False, True),
+    ('{"request_id":"r","errors":[],"data":null}', False, True),
+    ('{"data":{"data":null,"metadata":{"deletion_time":"2026-01-01T00:00:00Z"}}}', True, True),
+    # Only KV version 2 answers so.
+    ('{"data":{"data":null,"metadata":{}}}', False, False),
+    # A gateway's or proxy's 404, which says nothing of the secret.
+    ("{}", False, False),
+    ('{"message":"no Route matched with those values"}', True, False),
+    ('{"data":{"data":null}}', True, False),
+    ('{"data":"metadata"}', True, False),
+    ("<html>Not Found</html>", False, False),
+    ("", False, False),
+    # An error listed, under either name, or errors that aren't a list.
+    ('{"errors":["no handler for route"]}', False, False),
+    ('{"errors":[],"error":"x"}', False, False),
+    ('{"errors":[],"data":{"metadata":{}},"error":"x"}', True, False),
+    ('{"errors":null}', False, False),
+    ('{"errors":{}}', False, False),
+    ('{"errors":[]} trailing', False, False),
+])
+def test_a_404_is_missing_only_in_vaults_own_shape(body: str, kv_version_2: bool, expected: bool) -> None:
+    assert is_not_found(memoryview(body.encode()), kv_version_2=kv_version_2) is expected
 
 
 # --- exchange, DeadlineBody, read_body -------------------------------------------------------------
@@ -167,6 +215,78 @@ def test_a_body_that_takes_longer_than_the_timeout_times_out(server: VaultConnec
         read_body(body, bytearray(16))
 
 
+@pytest.mark.parametrize("drip_head", [False, True])
+def test_a_response_dripped_a_byte_at_a_time_times_out_at_the_deadline(drip_head: bool) -> None:
+    # Each read gets a byte well within the socket timeout; the attempt as a whole mustn't outlive its own.
+    drip = DripServer(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n", b"x" * 40, drip_head=drip_head)
+    try:
+        connector = VaultConnector(False, "127.0.0.1", drip.port, TIMEOUT)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match=r"took longer than 0:00:00\.500000"), \
+                exchange(connector, "GET", "/v1/a", None, timedelta(milliseconds=500)) as (_, body):
+            read_body(body, bytearray(64))
+        assert time.monotonic() - started < 1.2
+    finally:
+        drip.close()
+
+
+class _LateResponse:
+    # A response whose read succeeds, but only after the deadline.
+    length = None
+
+    def isclosed(self) -> bool:
+        return False
+
+    def readinto(self, buffer: memoryview) -> int:
+        time.sleep(0.2)
+        buffer[0] = 1
+        return 1
+
+
+def test_a_read_that_succeeds_after_the_deadline_times_out_all_the_same() -> None:
+    with socket.socket() as sock:
+        body = DeadlineBody(_LateResponse(), sock, time.monotonic() + 0.1, lambda: TimeoutError("late"),  # type: ignore[arg-type]  # a response's shape
+                            lost_message="lost")
+        with pytest.raises(TimeoutError, match="late"):
+            body.readinto(memoryview(bytearray(4)))
+
+
+def test_the_deadline_shuts_down_the_socket_in_flight_and_only_within_its_block() -> None:
+    left, right = socket.socketpair()
+    try:
+        watch = Abandon()
+        watch.track(left)
+        started = time.monotonic()
+        with watch.expire_at(time.monotonic() + 0.2):
+            left.settimeout(5)
+            if sys.platform == "win32":
+                # Its handle closed as well: only that wakes a blocked read on Windows.
+                with pytest.raises(OSError) as raised:
+                    left.recv(1)
+                assert not isinstance(raised.value, TimeoutError)
+            else:
+                assert left.recv(1) == b""
+        assert 0.15 < time.monotonic() - started < 2
+        assert not watch.abandoned
+    finally:
+        left.close()
+        right.close()
+
+    # A block that ended before its deadline leaves the next socket alone.
+    left, right = socket.socketpair()
+    try:
+        with watch.expire_at(time.monotonic() + 0.05):
+            pass
+        time.sleep(0.15)
+        watch.track(left)
+        right.sendall(b"x")
+        left.settimeout(5)
+        assert left.recv(1) == b"x"
+    finally:
+        left.close()
+        right.close()
+
+
 def test_an_abandoned_read_fails_with_the_abandons_error(server: VaultConnector) -> None:
     _Handler.respond = _answer(200, b"late", delay=2)
     abandon = Abandon("cancelled here")
@@ -174,9 +294,9 @@ def test_an_abandoned_read_fails_with_the_abandons_error(server: VaultConnector)
     started = time.monotonic()
     with exchange(server, "GET", "/v1/a", None, TIMEOUT, abandon=abandon) as (_, body), pytest.raises(ConnectionAbortedError, match="cancelled here"):
         read_body(body, bytearray(16))
-    # Shut down, the socket doesn't wait for Vault - except on Windows, where that doesn't wake a
-    # blocked read, which runs on to Vault's answer.
-    assert time.monotonic() - started < 3
+    # Shut down (and on Windows its handle closed, as only that wakes a blocked read there), the socket doesn't
+    # wait for Vault's answer, two seconds away.
+    assert time.monotonic() - started < 1.5
 
 
 def test_an_abandoned_call_sends_no_request() -> None:
@@ -294,10 +414,73 @@ def test_parse_address_refuses_what_it_cant_connect_to(address: str, message: st
         parse_address(address)
 
 
-@pytest.mark.parametrize(("host", "expected"), [("localhost", True), ("LOCALHOST", True), ("127.0.0.1", True), ("127.255.0.9", True), ("::1", True),
-                                                ("10.0.0.1", False), ("127.0.0.1.example.com", False), ("::ffff:10.0.0.1", False), ("vault", False)])
-def test_is_loopback_parses_only_literals(host: str, expected: bool) -> None:
-    assert is_loopback(host) is expected
+@pytest.mark.parametrize(("host", "expected"), [("127.0.0.1", True), ("127.255.0.9", True), ("::1", True), ("10.0.0.1", False),
+                                                ("127.0.0.1.example.com", False), ("::ffff:10.0.0.1", False), ("vault", False), ("loopback", False)])
+def test_is_loopback_parses_literals_and_resolves_no_other_name(host: str, expected: bool) -> None:
+    def resolve(name: str) -> list[str]:
+        raise AssertionError(f"{name} was resolved")
+
+    assert is_loopback(host, resolve) is expected
+
+
+def _fails(name: str) -> list[str]:
+    raise OSError(f"{name} not found")
+
+
+@pytest.mark.parametrize(("resolve", "expected"), [
+    (lambda _: ["127.0.0.1", "::1"], True),
+    (lambda _: ["127.0.0.1"], True),
+    (lambda _: ["::1%lo0"], True),
+    (lambda _: ["10.0.0.1"], False),
+    (lambda _: ["127.0.0.1", "10.0.0.1"], False),
+    (lambda _: [], False),
+    (_fails, False),
+])
+def test_localhost_is_loopback_only_when_it_resolves_only_to_loopback(resolve: Callable[[str], list[str]], expected: bool) -> None:
+    # A hosts file entry, or DNS where the name isn't in it, could send localhost anywhere.
+    assert is_loopback("localhost", resolve) is expected
+    assert is_loopback("LOCALHOST", resolve) is expected
+
+
+def test_http_to_a_localhost_that_resolves_elsewhere_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_connection, "_resolve", lambda _: ["10.0.0.1"])
+    with pytest.raises(ValueError, match="must be https"):
+        parse_address("http://localhost:8200")
+    assert parse_address("http://127.0.0.1:8200") == (False, "127.0.0.1", 8200, "")
+    monkeypatch.setattr(_connection, "_resolve", lambda _: ["127.0.0.1"])
+    assert parse_address("http://localhost:8200") == (False, "localhost", 8200, "")
+
+
+@pytest.mark.parametrize(("address", "shown"), [
+    ("https://admin:s3cret@vault.example.com:8200/p?token=s3cret#s3cret", "'https://vault.example.com:8200/p'"),
+    ("http://admin:s3cret@10.0.0.1", "'http://10.0.0.1'"),
+    ("https://admin:s3cret@[::1]:8200", "'https://[::1]:8200'"),
+    ("admin:s3cret@vault.example.com", "(not shown beyond its scheme, 'admin')"),
+    ("https://admin:s3cret@vault.example.com:notaport", "(not shown: it can't be read as scheme://host)"),
+    ("s3cret", "(not shown: it can't be read as scheme://host)"),
+    # The user info cut short by '?', '#' or '/': "admin:1234" reads as the host and port.
+    ("https://admin:1234?x@vault.example.com", "(not shown: it may hold credentials)"),
+    ("https://admin:1234#x@vault.example.com", "(not shown: it may hold credentials)"),
+    ("https://admin:12/34@vault.example.com", "(not shown: it may hold credentials)"),
+])
+def test_an_address_refused_is_named_without_its_credentials_query_or_fragment(address: str, shown: str) -> None:
+    assert redacted(address) == shown
+    with pytest.raises(ValueError) as raised:
+        parse_address(address)
+    assert shown in str(raised.value)
+    assert "s3cret" not in str(raised.value) and "1234" not in str(raised.value) and ":12" not in str(raised.value)
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("https://vault.example.com/v1/a", "https://vault.example.com/v1/a"),
+    ("https://vault.example.com/v1/a?list=true&token=s3cret", "https://vault.example.com/v1/a"),
+    ("https://vault.example.com/v1/a#s3cret", "https://vault.example.com/v1/a"),
+    ("https://admin:s3cret@vault.example.com:8200/v1/a", "https://vault.example.com:8200/v1/a"),
+    ("https://admin:s3cret@vault.example.com", "https://vault.example.com"),
+    ("/v1/a?token=s3cret", "/v1/a"),
+])
+def test_without_query_drops_user_info_query_and_fragment(url: str, expected: str) -> None:
+    assert without_query(url) == expected
 
 
 # --- VaultConnectionOptions ------------------------------------------------------------------------

@@ -19,7 +19,9 @@ _SDDL_REVISION_1: Final = 1
 
 @functools.cache
 def kernel32() -> Any:
-    return ctypes.WinDLL("kernel32.dll", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    # Only System32's: the default search starts in python.exe's folder, where a planted kernel32.dll
+    # would answer every check made through it (L1). It's a KnownDLL, so this only makes that explicit.
+    return ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)  # type: ignore[attr-defined,unused-ignore]
 
 
 @functools.cache

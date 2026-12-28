@@ -5,9 +5,10 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from configurationresolver_test_support import FakeRemoteSecretCache, PlainSource, SettingsProvider, decrypt_text, decrypt_text_async, new_ring
-from hkdfguard.abstractions import ProtectedCacheBase
-from hkdfguard.dataencryptionkey import KeyRing
+from configurationresolver_test_support import FakeRemoteSecretCache, PlainSource, SettingsProvider, decrypt_text, decrypt_text_async, new_cache, new_ring
+from hkdfguard.abstractions import AeadAlgorithm, ProtectedCacheBase
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
+from hkdfguard.dataencryptionkey import DataEncryptionKey, KeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
 from hkdfguard.integration.configurationresolver import (
     ConfigurationItemTokenBase,
@@ -62,9 +63,10 @@ def test_resolved_value_is_cached_encrypted_not_as_the_sources_values(ring: KeyR
 
     max_length = collection.find_max_decrypted_length("conn")
 
-    # An AEAD bound: longer than the 32-byte resolved value it encloses.
+    # The bound comes from the encrypted value's length: at least the 32-byte resolved value it
+    # encloses, and never more than base64 padding (2 bytes) past it.
     assert max_length is not None
-    assert max_length > len(CONN)
+    assert len(CONN) <= max_length <= len(CONN) + 2
 
 
 def test_value_without_items_is_answered_by_its_source_which_is_remembered(ring: KeyRing) -> None:
@@ -157,6 +159,33 @@ def test_max_resolved_length_and_token_default_and_reject_invalid_values(ring: K
         ResolvingProtectedCacheCollection(ring, max_resolved_length=0)
 
 
+def test_escaped_item_in_a_template_source_reads_as_literal_text_with_no_other_items(ring: KeyRing) -> None:
+    # pipeline-names-and-template-escapes-v1 §6: an escape alone still goes through the resolver.
+    source = PlainSource(escaped="pa$${ss}word", mixed="pa$${ss}word${host}", host="db", ss="unused")
+    collection = ResolvingProtectedCacheCollection(ring).add(source, templates=True)
+
+    assert decrypt_text(collection, "escaped") == "pa${ss}word"
+    assert asyncio.run(decrypt_text_async(ResolvingProtectedCacheCollection(ring).add(source, templates=True), "escaped")) == "pa${ss}word"
+    assert decrypt_text(collection, "mixed") == "pa${ss}worddb"
+    assert source.decrypt_count("ss") == 0
+
+
+def test_escaped_item_in_a_plain_source_reads_verbatim(ring: KeyRing) -> None:
+    source = PlainSource(escaped="pa$${ss}word")
+    collection = ResolvingProtectedCacheCollection(ring).add(source)
+
+    assert decrypt_text(collection, "escaped") == "pa$${ss}word"
+
+
+def test_token_without_an_escape_answers_a_value_without_items_as_it_is(ring: KeyRing) -> None:
+    # With no escape sequence, "$$" and "$${" are ordinary text.
+    source = PlainSource(text="pa$${word", other="pa$${{host}}", host="db")
+    collection = ResolvingProtectedCacheCollection(ring, token=ConfigurationItemTokenBase("{{", "}}")).add(source, templates=True)
+
+    assert decrypt_text(collection, "text") == "pa$${word"
+    assert decrypt_text(collection, "other") == "pa$$db"
+
+
 def test_custom_token_marks_items(ring: KeyRing) -> None:
     source = PlainSource(conn="Host={{host}};Literal=${host}", host="db")
     collection = ResolvingProtectedCacheCollection(ring, token=ConfigurationItemTokenBase("{{", "}}")).add(source, templates=True)
@@ -221,6 +250,48 @@ def test_invalidate_forgets_which_source_holds_a_plain_value(ring: KeyRing) -> N
 
     assert collection.invalidate("password")
     assert decrypt_text(collection, "password") == "first"
+
+
+def test_invalidate_forgets_every_case_spelling_of_a_resolved_value(ring: KeyRing) -> None:
+    cache = new_cache(ring, conn="Host=${host};Password=${password}", host="db.internal", password="s3cret")
+    collection = ResolvingProtectedCacheCollection(ring).add(cache, templates=True)
+    for spelling in ("conn", "Conn", "CONN"):
+        assert decrypt_text(collection, spelling) == CONN
+
+    cache.add_or_update("password", "rotated")
+    assert collection.invalidate("cOnN")
+
+    for spelling in ("conn", "Conn", "CONN"):
+        assert decrypt_text(collection, spelling) == "Host=db.internal;Password=rotated"
+
+
+def test_invalidate_forgets_every_case_spelling_of_a_plain_value(ring: KeyRing) -> None:
+    first = new_cache(ring)
+    second = new_cache(ring, password="second")
+    collection = ResolvingProtectedCacheCollection(ring).add(first).add(second)
+    assert decrypt_text(collection, "password") == "second"
+    assert decrypt_text(collection, "Password") == "second"
+
+    first.add("password", "first")
+    assert collection.invalidate("PASSWORD")
+
+    assert decrypt_text(collection, "password") == "first"
+    assert decrypt_text(collection, "Password") == "first"
+
+
+def test_invalidate_leaves_names_that_arent_a_case_spelling_of_it(ring: KeyRing) -> None:
+    source = PlainSource(conn="${host}!", Conn="${host}?", conns="${host}.", host="h")
+    collection = ResolvingProtectedCacheCollection(ring).add(source, templates=True)
+    for name in ("conn", "Conn", "conns"):
+        decrypt_text(collection, name)
+    source["host"] = "h2"
+
+    assert collection.invalidate("CONN")
+
+    assert decrypt_text(collection, "conn") == "h2!"
+    assert decrypt_text(collection, "Conn") == "h2?"
+    assert decrypt_text(collection, "conns") == "h."
+    assert not collection.invalidate("conn!")
 
 
 def test_clear_forgets_everything(ring: KeyRing) -> None:
@@ -385,3 +456,46 @@ def test_members_reject_none_arguments(ring: KeyRing) -> None:
         collection.decrypt(None, bytearray(1))  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         collection.find_max_decrypted_length(None)  # type: ignore[arg-type]
+
+
+# --- Key retirement (M3) ----------------------------------------------------------------------
+
+
+def test_a_resolved_value_under_a_retired_key_is_resolved_again(ring: KeyRing) -> None:
+    collection, source = create(ring)
+    assert decrypt_text(collection, "conn") == CONN
+
+    ring.add(2, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
+    with ring._lock:  # retire version 1, as the ring does once a superseded ephemeral key's retention runs out
+        del ring._keys[1]
+    source["password"] = "rotated"
+
+    assert decrypt_text(collection, "conn") == "Host=db.internal;Password=rotated"
+    assert source.decrypt_count("conn") == 2
+    assert decrypt_text(collection, "conn") == "Host=db.internal;Password=rotated"
+    assert source.decrypt_count("conn") == 2
+
+
+def test_async_resolve_never_asks_a_source_ahead_of_a_keys_holder_synchronously(ring: KeyRing) -> None:
+    # A remote source ahead that holds none of the template's keys: a blocking ask would fetch from it
+    # on the event loop, since a remote cache doesn't remember a name it hasn't got.
+    remote = FakeRemoteSecretCache(ring, unrelated="x")
+    local = PlainSource(conn="Host=${host};Password=${password}", host="db.internal", password="s3cret")
+    collection = ResolvingProtectedCacheCollection(ring).add(remote).add(local, templates=True)
+
+    assert asyncio.run(decrypt_text_async(collection, "conn")) == CONN
+
+    assert remote.fetches == []
+    assert sorted(remote.async_fetches) == ["conn", "host", "password"]
+
+
+def test_a_resolve_reads_each_key_from_the_source_found_holding_it_once(ring: KeyRing) -> None:
+    first = PlainSource(host="db.internal")
+    second = PlainSource(conn="Host=${host};Password=${password};Again=${password}", password="s3cret")
+    collection = ResolvingProtectedCacheCollection(ring).add(first).add(second, templates=True)
+
+    assert decrypt_text(collection, "conn") == "Host=db.internal;Password=s3cret;Again=s3cret"
+
+    # password is looked for once in the first source, while finding its holder, and not again.
+    assert first.length_lookup_count("password") == 1
+    assert first.decrypt_count("password") == 0

@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import base64
 import io
-import os
 from collections.abc import Buffer, Callable, Iterator
 
 import pytest
-from hkdfguard.abstractions import JsonReader, JsonToken, KeyRing, KeyWrapper, MalformedJsonError, WritableBuffer
+from hkdfguard.abstractions import AeadAlgorithm, JsonReader, JsonToken, KeyRing, MalformedJsonError, WritableBuffer
 from hkdfguard.cache import (
     ErrorResponseBody,
     InvalidSecretDataError,
@@ -16,35 +15,17 @@ from hkdfguard.cache import (
     SecretValueReceiver,
     SecretValueSink,
 )
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmCryptoProvider
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
 
 # --- Helpers ----------------------------------------------------------------------------------
 
 
-class FixedKeyWrapper(KeyWrapper):
-    def __init__(self, key: bytes) -> None:
-        self.key = key
-
-    def wrap(self, plaintext: Buffer, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: Buffer, result: WritableBuffer) -> int:
-        memoryview(result).cast("B")[:32] = self.key
-        return 32
-
-    def generate_and_wrap(self, result: WritableBuffer) -> int:
-        raise NotImplementedError
-
-    def read_key_file(self, path: str | os.PathLike[str]) -> bytearray:
-        raise NotImplementedError
-
-
 @pytest.fixture
 def ring() -> Iterator[DefaultKeyRing]:
     with DefaultKeyRing(DefaultFormatProvider()) as ring:
-        ring.add(1, DataEncryptionKey(AesGcmCryptoProvider.create(FixedKeyWrapper(os.urandom(32)), b"wrapped", 60)))
+        ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
         yield ring
 
 
@@ -292,6 +273,36 @@ def test_a_body_that_cant_be_trusted_is_refused_and_nothing_is_cached(ring: Defa
 
     cache.on_fetch = None
     assert cache.decrypt("item", bytearray(16)) == 0
+
+
+@pytest.mark.parametrize(("body", "text", "base64_property", "path", "refused"), [
+    ('{"secretString":"s3cret"}', "SecretString", "SecretBinary", (), "secretString"),
+    ('{"SECRETBINARY":"czNjcmV0"}', "SecretString", "SecretBinary", (), "SECRETBINARY"),
+    ('{"secret\\u0053tring":"s3cret"}', "SecretString", "SecretBinary", (), "secretString"),
+    # Every character escaped: 6 bytes each, the longest a name can be written.
+    ('{"\\u0073\\u0065\\u0063\\u0072\\u0065\\u0074\\u0053\\u0074\\u0072\\u0069\\u006e\\u0067":"s3cret"}', "SecretString", "SecretBinary", (), "secretString"),
+    ('{"\\u0064\\u0061\\u0074\\u0061":{"value":"s3cret"}}', "value", None, ("Data",), "data"),
+    # A character that casefolds to an ASCII letter: the long s, refused as casefold compares it.
+    ('{"\u017fecretString":"s3cret"}', "SecretString", "SecretBinary", (), "\u017fecretString"),
+    ('{"Data":{"data":{"value":"s3cret"}}}', "value", None, ("data", "data"), "Data"),
+    ('{"data":{"DATA":{"value":"s3cret"}}}', "value", None, ("data", "data"), "DATA"),
+])
+def test_a_secret_property_in_another_case_is_refused(ring: DefaultKeyRing, body: str, text: str, base64_property: str | None,
+                                                      path: tuple[str, ...], refused: str) -> None:
+    # Matched exactly it would be passed over, and an SDK matching names ignoring case would read the
+    # secret from it into a str.
+    cache = SinkCache(ring)
+    cache.on_fetch = lambda name, sink: SecretJsonBody.capture(io.BytesIO(utf8(body)), sink, text, base64_property, object_path=path)
+
+    with pytest.raises(InvalidSecretDataError, match=f"property '{refused}', which differs from") as error:
+        cache.decrypt("item", bytearray(16))
+    assert "s3cret" not in str(error.value)
+
+
+def test_other_properties_in_any_case_are_still_skipped(ring: DefaultKeyRing) -> None:
+    redacted, value = captured(ring, '{"Name":"x","NAME":"y","SecretStrings":"z","SecretString":"s3cret"}', "SecretString", "SecretBinary")
+    assert value == b"s3cret"
+    assert redacted == '{"Name":"x","NAME":"y","SecretStrings":"z","SecretString":""}'
 
 
 @pytest.mark.parametrize(("body", "position"), [('{"value":"s3cr\\qt"}', 15), ('{"value":"s3cr\x01t"}', 14)])
@@ -556,3 +567,23 @@ def test_an_error_body_read_failure_propagates_and_none_is_refused() -> None:
         ErrorResponseBody.read_strings(None, "errors")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         ErrorResponseBody.read_strings(b"", None)  # type: ignore[arg-type]
+
+
+def test_a_json_reader_reads_only_the_length_it_is_given() -> None:
+    reader = JsonReader(bytearray(b'{"a":1}   trailing garbage'), 7)
+    tokens = []
+    while reader.read():
+        tokens.append(reader.token())
+    assert tokens == [JsonToken.START_OBJECT, JsonToken.PROPERTY_NAME, JsonToken.NUMBER, JsonToken.END_OBJECT]
+
+
+@pytest.mark.parametrize("length", [-1, 8, 2**31])
+def test_a_json_reader_refuses_a_length_outside_its_buffer(length: int) -> None:
+    with pytest.raises(ValueError, match="outside the 7-byte buffer"):
+        JsonReader(b'{"a":1}', length)
+
+
+@pytest.mark.parametrize("length", [1.0, "7", True])
+def test_a_json_reader_refuses_a_length_that_isnt_an_int(length: object) -> None:
+    with pytest.raises(TypeError, match="length must be an int"):
+        JsonReader(b'{"a":1}', length)  # type: ignore[arg-type]

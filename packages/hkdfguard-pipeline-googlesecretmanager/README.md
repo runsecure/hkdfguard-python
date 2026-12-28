@@ -7,20 +7,24 @@ Python port of hkdfguard-dotnet and hkdfguard-java: values encrypted by any of t
 the others. Every distribution installs one subpackage of the shared `hkdfguard` namespace package.
 
 ```
-pip install hkdfguard-pipeline-googlesecretmanager hkdfguard-cryptoprovider-aesgcm256 hkdfguard-dataencryptionkey
+pip install hkdfguard-pipeline-googlesecretmanager hkdfguard-cryptoprovider-managed hkdfguard-dataencryptionkey
 ```
 
 ```python
-from hkdfguard.cryptoprovider.aesgcm256 import AesGcmPipelineDataProtector
+from hkdfguard.abstractions import AeadAlgorithm
+from hkdfguard.cryptoprovider.managed import PipelineDataProtector
 from hkdfguard.dataencryptionkey import DefaultFormatProvider
 from hkdfguard.pipeline.googlesecretmanager import GoogleSecretManagerSecretPipelineWriter
 
 # A client of the writer's own, signed in with Application Default Credentials (Workload Identity on GKE).
-with (AesGcmPipelineDataProtector(DefaultFormatProvider(), 3) as protector,
+with (PipelineDataProtector(DefaultFormatProvider(), 3, AeadAlgorithm.AES_256_GCM) as protector,
       GoogleSecretManagerSecretPipelineWriter.create("my-project", protector, ["db-login#username", "db-login#password", "api-key"]) as writer):
     writer.pull_secrets()                                    # or: await writer.pull_secrets_async()
     writer.write_protected_secret_files("/etc/myapp/secrets")  # db-login__username, db-login__password, api-key
-    # Then hand protector.get_key_as_base64() to the wrap tool, and register the key at version 3.
+    # Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+    # for signed delivery - with protector.write_dek(stdin), and deploy the host's key_files
+    # entry with it: version 3, the key file's path, and algorithm protector.algorithm.
+    # The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
 ```
 
 No key ring is involved, and the writer is independent of `hkdfguard-cache-googlesecretmanager`.
@@ -33,7 +37,7 @@ package only reads.
   Manager Secret Accessor role), never a list permission. IDs are 1-255 ASCII letters, digits,
   hyphens and underscores; any other is refused with `ValueError` when the writer is made.
 - **Answers.** A secret that doesn't exist or has no versions (`NOT_FOUND`), or whose payload is
-  empty, is reported missing. A payload that isn't UTF-8 text is refused with
+  empty, is reported missing (`KeyNotFoundError`), and then nothing is written unless the writer was made with `allow_partial=True`. A payload that isn't UTF-8 text is refused with
   `InvalidSecretDataError`: the protector encrypts text. A payload whose CRC32C doesn't match the
   checksum Google returns, or a response naming a different secret, is refused with
   `CryptographicError`. Any other failure raises the client's `GoogleAPICallError` (or
@@ -45,6 +49,8 @@ package only reads.
   `AccessSecretVersion` by default (`RESOURCE_EXHAUSTED` and `UNAVAILABLE`, with exponential
   backoff), all within `timeout` (60 seconds). `pull_secrets_async` reads through a future on the
   same channel, blocking neither the event loop nor a thread; cancelling it cancels the call.
+  `client_options` can point the client at any `api_endpoint`, which then receives the credentials
+  and is trusted for every secret: take it only from configuration you control.
 
 **The payload never becomes `bytes`.** As `hkdfguard-cache-googlesecretmanager` does, the writer
 makes `AccessSecretVersion` on the client's channel with a response deserializer of its own, which
