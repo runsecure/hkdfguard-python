@@ -134,7 +134,8 @@ class VaultClientOptions:
 
     @staticmethod
     def from_environment(token_protector: DataProtector | None = None, environ: Mapping[str, str] | None = None,  # noqa: PLR0912, PLR0915 - one per variable
-                         *, tls_file_trust: KeyFileTrust | None = None, key_ring: KeyRing | None = None) -> VaultClientOptions:
+                         *, tls_file_trust: KeyFileTrust | None = None, key_ring: KeyRing | None = None,
+                         allow_insecure_from_environment: bool = False) -> VaultClientOptions:
         """Options from the environment variables vault-client-go reads, over the defaults:
 
         - VAULT_ADDR, VAULT_AGENT_ADDR - :attr:`address` (VAULT_AGENT_ADDR wins if both are set)
@@ -144,7 +145,9 @@ class VaultClientOptions:
         - VAULT_TOKEN - :attr:`token`, protected with ``token_protector``; ignored without one
         - VAULT_NAMESPACE - :attr:`namespace`
         - VAULT_SKIP_VERIFY, VAULT_CACERT, VAULT_CACERT_BYTES, VAULT_CAPATH, VAULT_CLIENT_CERT,
-          VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - :attr:`tls`
+          VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - :attr:`tls`. VAULT_SKIP_VERIFY turning
+          verification off is refused unless ``allow_insecure_from_environment`` is true: unlike
+          vault-client-go, a variable alone never turns off the check that the server is Vault
         - VAULT_RETRY_WAIT_MIN, VAULT_RETRY_WAIT_MAX, VAULT_MAX_RETRIES - :attr:`retry`
 
         :param token_protector: the protector the client will be given, to protect VAULT_TOKEN with;
@@ -156,7 +159,10 @@ class VaultClientOptions:
         :param key_ring: the ring ``token_protector`` is on, to keep VAULT_TOKEN encrypted under its
             current key as it rotates (:meth:`StaticVaultToken.keep_current`); ``None`` to protect it
             once, which with a ring that retires keys lasts only as long as the current key
-        :raises ValueError: a variable is set to a value that isn't one
+        :param allow_insecure_from_environment: ``True`` to let VAULT_SKIP_VERIFY turn TLS certificate
+            verification off - for development only
+        :raises ValueError: a variable is set to a value that isn't one, or VAULT_SKIP_VERIFY is true
+            without ``allow_insecure_from_environment``
         :raises TypeError: ``tls_file_trust`` isn't a KeyFileTrust, or ``key_ring`` is given without
             ``token_protector``
         """
@@ -200,6 +206,10 @@ class VaultClientOptions:
         skip_verify = value("VAULT_SKIP_VERIFY")
         if skip_verify is not None:
             tls["insecure_skip_verify"] = _parse("VAULT_SKIP_VERIFY", skip_verify, parse_go_bool)
+            if tls["insecure_skip_verify"] and allow_insecure_from_environment is not True:
+                raise ValueError("VAULT_SKIP_VERIFY turns off the check that the server is Vault, and is taken from the environment only with "
+                                 "from_environment's allow_insecure_from_environment argument - for development only. Unset it, or set it to "
+                                 "false.")
         for variable, option in (("VAULT_CACERT", "server_certificate_file"), ("VAULT_CAPATH", "server_certificate_directory"),
                                  ("VAULT_CLIENT_CERT", "client_certificate_file"), ("VAULT_CLIENT_KEY", "client_certificate_key_file")):
             path = value(variable)

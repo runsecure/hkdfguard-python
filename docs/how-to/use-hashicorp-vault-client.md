@@ -75,6 +75,9 @@ from hkdfguard.securefile import KeyFileTrust
 options = VaultClientOptions.from_environment(token_protector, tls_file_trust=KeyFileTrust(unix_group_ids=[deploy_gid]))
 ```
 
+`from_environment` refuses `VAULT_SKIP_VERIFY=true` with a `ValueError`, so a variable alone never
+turns certificate checks off. For development only, pass `allow_insecure_from_environment=True`.
+
 A store's password is given encrypted, by a protector on your key ring created for
 `VaultTlsOptions.PASSWORD_PURPOSE` (`VaultTlsOptions.protect_password`). It's decrypted only while
 the store is read. To supply your own `ssl.SSLContext` instead, set `ssl_context`. You can't combine

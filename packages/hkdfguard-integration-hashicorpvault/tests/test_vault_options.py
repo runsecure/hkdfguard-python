@@ -111,7 +111,7 @@ _EVERYTHING = {
 
 
 def test_from_environment_reads_every_variable(protector: DataProtector) -> None:
-    options = VaultClientOptions.from_environment(protector, _EVERYTHING)
+    options = VaultClientOptions.from_environment(protector, _EVERYTHING, allow_insecure_from_environment=True)
     assert options.address == "https://agent.example.com:8100"
     assert options.request_timeout == timedelta(seconds=90)
     assert options.rate_limiter is not None and (options.rate_limiter.requests_per_second, options.rate_limiter.burst) == (2.5, 4)
@@ -123,6 +123,15 @@ def test_from_environment_reads_every_variable(protector: DataProtector) -> None
                                           client_certificate_file=Path("/etc/client.pem"), client_certificate_key_file=Path("/etc/client-key.pem"),
                                           server_name="vault.internal")
     assert options.retry == VaultRetryOptions(retry_wait_min=timedelta(milliseconds=250), retry_wait_max=timedelta(seconds=2), retry_max=5)
+
+
+def test_from_environment_turns_verification_off_only_when_the_caller_allows_it() -> None:
+    with pytest.raises(ValueError, match=r"VAULT_SKIP_VERIFY.*allow_insecure_from_environment"):
+        VaultClientOptions.from_environment(None, {"VAULT_SKIP_VERIFY": "true"})
+    allowed = VaultClientOptions.from_environment(None, {"VAULT_SKIP_VERIFY": "true"}, allow_insecure_from_environment=True)
+    assert allowed.tls is not None and allowed.tls.insecure_skip_verify is True
+    kept = VaultClientOptions.from_environment(None, {"VAULT_SKIP_VERIFY": "false"})
+    assert kept.tls is not None and kept.tls.insecure_skip_verify is False
 
 
 def test_from_environment_with_nothing_set_is_the_defaults() -> None:
