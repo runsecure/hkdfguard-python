@@ -3,25 +3,41 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import PureWindowsPath
 
+from hkdfguard.securefile import _win32
 from hkdfguard.securefile._trust import KeyFileTrust
 from hkdfguard.securefile._unix import UnixFileStatus, UnixFileType, UnixKeyFileChecks, read_link, status_or_none
+from hkdfguard.securefile._win32 import SecurityDescriptorInfo
+from hkdfguard.securefile._windows import AccountName, WindowsKeyFileChecks
 
 _STICKY = 0o1000
 _WHAT = "The folder"
 
+# OWNER RIGHTS: whoever owns the folder, which is one of the trusted. os.mkdir(path, 0o700) grants it.
+_OWNER_RIGHTS = "S-1-3-4"
+_LONG_PATH = 248
+
 
 def verify_private_folder(folder: str) -> str:
-    """Raises unless ``folder``, which must exist, is one only this process's user and root can
-    change, so whatever is written into it stays as written: owned by the effective user or root,
+    """Raises unless ``folder``, which must exist, is one only this process's user and the
+    administrators can change, so whatever is written into it stays as written.
+
+    On Linux and macOS: owned by the effective user or root,
     writable by neither its group nor others, with no access control list entry letting anyone else
     change it, and not a symbolic link. Every folder above it is held to the same rule, but for a
     root-owned sticky one such as /tmp, where nobody else can rename or remove what the user owns; and
     a symbolic link on the way is followed only if root or the user owns it. The filesystem's kind isn't
     checked, as :class:`TrustedFile` checks it: what is written is ciphertext, which a reader checks
-    again. Linux and macOS only.
+    again.
+
+    On Windows: the folder and every folder above it are owned by the user, SYSTEM, Administrators or
+    TrustedInstaller; the folder grants no one else the right to change it or what is in it; no folder
+    above it grants anyone else the right to delete or rename what is in it, or to take control of it;
+    and none, the drive root aside, is a symbolic link, junction or other reparse point.
 
     :param folder: an absolute path
     :returns: the path it resolves to, which holds no symbolic link
@@ -29,7 +45,57 @@ def verify_private_folder(folder: str) -> str:
     :raises PermissionError: the folder, or one above it, could be changed by someone else, or it is a link
     :raises OSError: a component could not be examined
     """
+    if sys.platform == "win32":
+        path = os.path.abspath(folder)
+        verify_windows(path, _win32.current_user_sid(), lambda item: _win32.security_descriptor_of(_extended_length(item)),
+                       lambda item: _win32.file_attributes(_extended_length(item)), _win32.account_name)
+        return path
     return verify(os.path.normpath(folder), os.geteuid(), status_or_none, read_link)
+
+
+def verify_windows(folder: str, user: str, get_security: Callable[[str], SecurityDescriptorInfo], get_attributes: Callable[[str], int],
+                   account_name: AccountName) -> None:
+    """:func:`verify_private_folder`'s Windows rules over the security descriptors and attributes given.
+
+    Checked from the drive root down, so once a folder has passed, no one else can swap what is below it
+    for another, during the check or the writes that follow it, which are by path. Above the folder,
+    creating new entries is allowed: it can't affect a folder that already exists. On the drive root
+    Delete is ignored, since a root can't be deleted or renamed and a data drive's grants it to
+    Authenticated Users.
+
+    :param user: the SID of the user writing
+    """
+    checks = WindowsKeyFileChecks
+    trusted = (*checks.ALWAYS_TRUSTED, user, _OWNER_RIGHTS)
+    path = PureWindowsPath(folder)
+    items = [str(item) for item in (*reversed(path.parents), path)]
+    for index, item in enumerate(items):
+        # Permissions first: they are read through a link, so a link put there afterwards is seen.
+        security = get_security(item)
+        if index > 0 and get_attributes(item) & _win32.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise _refused(folder, f"'{item}' is a symbolic link, junction or other reparse point; write to the real folder")
+        if index == len(items) - 1:
+            # Write attributes too: enough to turn an empty folder into a junction.
+            guarded = checks.GUARDED_RIGHTS | checks.WRITE_ATTRIBUTES
+        else:
+            guarded = checks.GUARDED_PARENT_RIGHTS if index > 0 else checks.GUARDED_ROOT_RIGHTS
+        why = checks.why_untrusted(security, item, guarded, trusted, account_name=account_name,
+                                   owners="this user, SYSTEM, Administrators or TrustedInstaller")
+        if why is not None:
+            raise _refused(folder, why)
+
+
+def _refused(folder: str, why: str) -> PermissionError:
+    return PermissionError(f"'{folder}' isn't a folder only this user and administrators can change: {why}. Nothing was written. Remove that "
+                           "access, with inherited permissions if it comes from them, or write to a folder under this user's profile.")
+
+
+def _extended_length(path: str) -> str:
+    """A long Windows path (absolute and normalized) in its extended-length form, which the calls need past
+    MAX_PATH; a shorter one, or one already in it, as it is."""
+    if len(path) < _LONG_PATH or path.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
 
 
 def verify(folder: str, effective_user_id: int, get_status: Callable[[str], UnixFileStatus | None],

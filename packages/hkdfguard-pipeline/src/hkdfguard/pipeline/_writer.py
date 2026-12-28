@@ -225,7 +225,9 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
 
         Only encrypted values are written, but FilePerSecretCache refuses a folder or file anyone but
         administrators and the principals it trusts can modify: write them where the deployment can
-        set that, or set it once they're written.
+        set that. The folder must already be one only this user and administrators can change, all
+        the way up: on Windows, one made directly under a drive's root usually lets every signed-in
+        user modify it, and is refused.
 
         :param folder_path: the folder to write to, absolute or relative to the working directory
         :param replace_existing: whether a file already there by a secret's name is replaced (the
@@ -236,7 +238,7 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
             writer doesn't allow partial sets
         :raises FileExistsError: ``replace_existing`` is false and a file is already there; the
             message names every one found
-        :raises PermissionError: the folder is a link or junction, or (POSIX) another user could change it
+        :raises PermissionError: the folder is a link or junction, or another user could change it
         :raises OSError: the folder or a file couldn't be written
         """
         if folder_path is None:
@@ -277,7 +279,7 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
         :raises ValueError: ``file_path`` is empty
         :raises RuntimeError: no pull has completed, or the last one left secrets missing and the
             writer doesn't allow partial sets
-        :raises PermissionError: the folder is a link or junction, or (POSIX) another user could change it
+        :raises PermissionError: the folder is a link or junction, or another user could change it
         :raises OSError: the folder or the file couldn't be written
         """
         if file_path is None:
@@ -572,14 +574,15 @@ class _Folder:
     Windows has no such calls, so its path is used, in extended-length form.
 
     Refused: a folder that is a symbolic link or junction - one planted there would send the writes
-    elsewhere - and, on Linux and macOS, one anyone but the current user and root could change, or swap
-    for another (:func:`hkdfguard.securefile.verify_private_folder`): owned by someone else, writable by
-    its group or others, or under a folder that is, a root-owned sticky one such as /tmp aside. A
+    elsewhere - and one anyone but the current user and administrators could change, or swap for
+    another (:func:`hkdfguard.securefile.verify_private_folder`): on Linux and macOS owned by someone
+    else, writable by its group or others, or under a folder that is, a root-owned sticky one such as
+    /tmp aside; on Windows by its owner and access control list, and those of the folders above it. A
     folder that doesn't exist is created ``rwxr-xr-x`` (less the umask)."""
 
     def __init__(self, path: str) -> None:
         """:param path: the folder, absolute
-        :raises PermissionError: it is a link, or (POSIX) someone else could change it
+        :raises PermissionError: it is a link, or someone else could change it
         :raises NotADirectoryError: it isn't a folder
         :raises OSError: it couldn't be created or opened
         """
@@ -592,6 +595,7 @@ class _Folder:
                 raise PermissionError(f"'{path}' is a link or junction: the secrets are written only into a folder itself.")
             if not stat.S_ISDIR(info.st_mode):
                 raise NotADirectoryError(f"'{path}' isn't a folder.")
+            verify_private_folder(path)
             return
         try:
             self._fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)

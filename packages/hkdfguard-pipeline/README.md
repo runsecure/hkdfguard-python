@@ -60,8 +60,10 @@ caches:
   beside it and flushed to disk, and only then is each renamed over its own, so a failed or
   interrupted run never leaves a half-written file, and one that fails before the renames (a full
   disk, say) leaves the folder as it was. Files are created `rw-r--r--` less the umask, and a new
-  folder `rwxr-xr-x`. A folder that is a symbolic link (or, on Windows, a junction), or on Linux and
-  macOS belongs to neither the user writing nor root, is refused with `PermissionError`. For a folder more than one run or writer writes into, pass
+  folder `rwxr-xr-x`. A folder that is a symbolic link (or, on Windows, a junction), or one
+  that someone other than the user writing and administrators could change, or swap for another, is
+  refused with `PermissionError`. On Windows that includes most folders made directly under a drive's
+  root, which let every signed-in user modify them. For a folder more than one run or writer writes into, pass
   `write_protected_secret_files(folder, replace_existing=False)`: then nothing is written if any of
   the files is already there, in any case, and a file that appears while it writes isn't replaced
   either; it raises `FileExistsError` naming them. The tar archive from

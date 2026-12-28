@@ -349,8 +349,9 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **`write_protected_secret_files` stages every file first.** Every file is written to a temporary
   name and flushed to disk before any is renamed into place, so a run that fails part-way, such as
   on a full disk, leaves the folder's last release as it was. The folder is refused with
-  `PermissionError` if it is a symbolic link or junction, or on Linux and macOS belongs to neither
-  the user writing nor root. A new folder is created `rwxr-xr-x` whatever the umask, and the files
+  `PermissionError` if it is a symbolic link or junction, or if anyone but the user writing and
+  administrators could change it or swap it for another. **On Windows that includes most folders made
+  directly under a drive's root**, which let every signed-in user modify them. A new folder is created `rwxr-xr-x` whatever the umask, and the files
   are written and renamed relative to the folder opened, so a link swapped in meanwhile can't
   redirect them.
 - **Short writes to a stream are finished.** A raw pipe (`Popen(..., bufsize=0).stdin`) can take

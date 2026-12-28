@@ -43,6 +43,8 @@ _SECURITY_IDENTIFICATION: Final = 0x00010000
 _FINAL_PATH_FLAGS: Final = 0  # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
 
 _SE_FILE_OBJECT: Final = 1
+_CURRENT_THREAD_EFFECTIVE_TOKEN: Final = c_void_p(-6)  # GetCurrentThreadEffectiveToken(): a pseudo-handle, never closed
+_TOKEN_USER: Final = 1
 _OWNER_SECURITY_INFORMATION: Final = 0x1
 _DACL_SECURITY_INFORMATION: Final = 0x4
 _SDDL_REVISION_1: Final = 1
@@ -121,6 +123,8 @@ def _advapi32() -> Any:
     advapi32.ConvertSidToStringSidW.restype = c_int
     advapi32.ConvertStringSidToSidW.argtypes = [c_wchar_p, POINTER(c_void_p)]
     advapi32.ConvertStringSidToSidW.restype = c_int
+    advapi32.GetTokenInformation.argtypes = [c_void_p, c_int, c_void_p, c_uint32, POINTER(c_uint32)]
+    advapi32.GetTokenInformation.restype = c_int
     advapi32.LookupAccountSidW.argtypes = [c_wchar_p, c_void_p, c_wchar_p, POINTER(c_uint32), c_wchar_p, POINTER(c_uint32), POINTER(c_uint32)]
     advapi32.LookupAccountSidW.restype = c_int
     return advapi32
@@ -416,6 +420,18 @@ def canonical_sid(sid: str) -> str | None:
         return _sid_to_string(binary.value)
     finally:
         _local_free(binary.value)
+
+
+def current_user_sid() -> str:
+    """The SID string of the user this thread acts as.
+
+    :raises OSError: it could not be read
+    """
+    # TOKEN_USER: a pointer to the SID @0, its attributes, then the SID itself (at most 68 bytes).
+    buffer = (c_void_p * 32)()
+    if not _advapi32().GetTokenInformation(_CURRENT_THREAD_EFFECTIVE_TOKEN, _TOKEN_USER, buffer, ctypes.sizeof(buffer), byref(c_uint32())):
+        raise OSError(f"Could not read this process's user (error {_last_error()}).")
+    return _sid_to_string(buffer[0] or 0)
 
 
 def account_name(sid: str) -> str | None:
