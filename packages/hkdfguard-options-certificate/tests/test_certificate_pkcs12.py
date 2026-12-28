@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 
@@ -28,6 +29,15 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.serialization import BestAvailableEncryption, PrivateFormat, pkcs12
 from hkdfguard.options.certificate import InvalidCertificateFileError, UnsupportedCertificateError, WrongPasswordError, _der, _files, _pbe, _pkcs12
+from hkdfguard_test_support import trusted_directory
+
+
+@pytest.fixture
+def tmp_path() -> Iterator[Path]:
+    """pytest's tmp_path, overridden: a folder TrustedFile accepts under current_user_trust. On Windows
+    pytest's own has an OWNER RIGHTS entry, which is refused before the file is read."""
+    with trusted_directory() as directory:
+        yield directory
 
 
 def password(text: str = PASSWORD) -> bytearray:
