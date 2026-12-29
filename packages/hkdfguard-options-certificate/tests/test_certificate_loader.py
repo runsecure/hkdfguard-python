@@ -182,6 +182,17 @@ def test_a_store_without_a_key_required_gives_the_newest_valid_one_and_trusts_it
     assert context.get_ca_certs(binary_form=True) == [keyless.der]
 
 
+@pytest.mark.parametrize("purpose", [ssl.Purpose.CLIENT_AUTH, ssl.Purpose.SERVER_AUTH])
+def test_no_tls_context_logs_its_keys_where_the_environment_says(purpose: ssl.Purpose, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    keys = tmp_path / "keys.log"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keys))
+    assert ssl.create_default_context().keylog_filename == str(keys)  # what it would have been
+    with loader(FakePasswords()).load(pfx_options(pfx(tmp_path, rsa_key(), self_signed(rsa_key())))) as with_key:
+        assert with_key.create_ssl_context(purpose).keylog_filename is None
+    without = loader(store=FakeStore(entry(-1, 30, with_key=False))).load(windows(require_private_key=False))
+    assert without.create_ssl_context(purpose).keylog_filename is None
+
+
 def test_a_stores_subject_is_compared_whole_ignoring_case() -> None:
     store = FakeStore(entry(-1, 30, subject="CN=api.example.com, O=Contoso"))
     assert loader(store=store).load(windows("cn=API.example.com; o=CONTOSO")).has_private_key

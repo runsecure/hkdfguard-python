@@ -108,7 +108,8 @@ needs `padding.PKCS1v15()` or `padding.PSS(...)`, an ECDSA key none and returns 
 decrypts what an attacker sends and lets them tell a padding failure from success is a Bleichenbacher
 oracle on the key, even one a store never lets out. A server's `create_ssl_context(ssl.Purpose.CLIENT_AUTH)`
 leaves `verify_mode` at `ssl.CERT_NONE`, as `ssl.create_default_context` does: for mutual TLS, set
-`ssl.CERT_REQUIRED` and load the client CAs yourself. `close()` (or `with`)
+`ssl.CERT_REQUIRED` and load the client CAs yourself. Unlike `ssl.create_default_context`'s, its contexts
+ignore `SSLKEYLOGFILE`; to debug, set a context's `keylog_filename` yourself. `close()` (or `with`)
 waits for operations in flight, releases store handles and wipes what it holds; every later use raises
 `ObjectClosedError`. A TLS context keeps its own copy of a file key in OpenSSL and outlives `close()`.
 

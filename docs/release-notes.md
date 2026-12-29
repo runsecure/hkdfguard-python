@@ -537,6 +537,8 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **Vault.** New options `require_https` and `allow_reserved_mount_segments`; CA variables are used only
   with `from_environment(allow_ca_from_environment=True)`; an `ssl_context` with `keylog_filename` is refused; a
   request for a wrapped response is retried only when Vault can't have acted on it.
+- **Certificates.** A context from `LoadedCertificate.create_ssl_context` no longer writes its session keys
+  to the file `SSLKEYLOGFILE` names. Set its `keylog_filename` to debug.
 - **Azure and AWS.** The Azure clients ignore the environment's proxy and CA settings unless
   `client_options` has `use_env_settings=True`. An AWS client with a plain http endpoint off this
   machine, or with `verify=False`, is refused.

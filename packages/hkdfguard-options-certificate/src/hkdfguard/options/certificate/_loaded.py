@@ -26,6 +26,14 @@ from hkdfguard.options.certificate._errors import NativeProviderRequiredError, N
 type HashChoice = hashes.HashAlgorithm | Prehashed
 
 
+def _without_key_log(context: ssl.SSLContext) -> ssl.SSLContext:
+    """``context`` without the ``keylog_filename`` that ``ssl.create_default_context`` sets from
+    SSLKEYLOGFILE, so nothing in the environment chooses who can decrypt its sessions."""
+    if context.keylog_filename is not None:
+        context.keylog_filename = None  # type: ignore[assignment]
+    return context
+
+
 class _KeySource(ABC):
     """Where a certificate's private key is, and how each use of it reaches it."""
 
@@ -299,6 +307,9 @@ class LoadedCertificate:
         * without it (``RequirePrivateKey`` false), trusting this certificate and its chain alone, in
           place of the system's roots - for a client that pins its server's CA, say.
 
+        Unlike ``create_default_context``'s, it never writes its session keys to the file SSLKEYLOGFILE
+        names: whoever reads that can decrypt every session. To debug, set its ``keylog_filename``.
+
         The context holds its own copy of the key, in OpenSSL, from then on; it outlives :meth:`close`.
 
         A server's context (``ssl.Purpose.CLIENT_AUTH``) leaves ``verify_mode`` at
@@ -315,9 +326,9 @@ class LoadedCertificate:
             with self._condition:
                 if self._closed:
                     raise ObjectClosedError("The certificate has been closed.")
-            return ssl.create_default_context(purpose, cadata=pem.decode("ascii"))
+            return _without_key_log(ssl.create_default_context(purpose, cadata=pem.decode("ascii")))
         with self._use() as key:
-            context = ssl.create_default_context(purpose)
+            context = _without_key_log(ssl.create_default_context(purpose))
             with _private_files.private_directory() as directory:
                 chain_file = directory.write("chain.pem", pem)
                 key.load_tls(context, directory, chain_file)
