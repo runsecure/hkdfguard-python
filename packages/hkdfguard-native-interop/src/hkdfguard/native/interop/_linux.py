@@ -150,7 +150,7 @@ class LinuxNativeLibraryLoader:
             chosen = cls.choose_path(candidates, probe)
             path = trusted(chosen)
             cls.require_minimum_version(path, chosen, _linux_version.package_architecture(CpuArchitecture.current()),
-                                        ElfDependencies.read_version_note, read_package_status, rpm_owner_version)
+                                        ElfDependencies.read_version_note, read_package_status, rpm_version=rpm_owner_version)
 
             initial_environment = cls.require_initial_environment(read_initial_environment())
             environment = cls.read_environment(os.environ.get, initial_environment)
@@ -177,7 +177,7 @@ class LinuxNativeLibraryLoader:
 
     @classmethod
     def require_minimum_version(cls, path: str, chosen: str, architecture: str, read_version_note: Callable[[str], str | None],
-                                read_status: Callable[[], bytes], rpm_version: Callable[[Sequence[str]], str | None]) -> None:
+                                read_status: Callable[[], bytes], *, rpm_version: Callable[[Sequence[str]], str | None]) -> None:
         """Refuses the library unless it is
         :data:`~hkdfguard.native.interop._linux_version.MINIMUM_LIBRARY_VERSION` or later: by the version
         it states itself, or, for a release too old to, by its package's.

@@ -540,7 +540,7 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **Certificates.** A context from `LoadedCertificate.create_ssl_context` no longer writes its session keys
   to the file `SSLKEYLOGFILE` names. Set its `keylog_filename` to debug.
 - **Azure and AWS.** The Azure clients ignore the environment's proxy and CA settings unless
-  `client_options` has `use_env_settings=True`. An AWS client with a plain http endpoint off this
+  `client_options` has `use_env_settings=True`, and always ignore `SSLKEYLOGFILE`. An AWS client with a plain http endpoint off this
   machine, or with `verify=False`, is refused.
 - **Release tags are signed**, and the README's verification command names the workflow and tag.
 

@@ -29,6 +29,8 @@ with GoogleSecretManagerSecretCache.create("my-project", ring) as secrets:  # AD
 ```
 
 `create` also takes `credentials=` and `client_options=` (a regional endpoint, say) for that client.
+google-auth fetches its access tokens over connections whose TLS session keys are written to the file
+`SSLKEYLOGFILE` names, with which captured traffic can be decrypted: never set it in production.
 
 ## What it reads
 

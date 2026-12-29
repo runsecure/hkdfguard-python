@@ -59,7 +59,7 @@ def no_note(_: str) -> None:
 
 
 def require(status: bytes, *, rpm: str | None = None) -> None:
-    LinuxNativeLibraryLoader.require_minimum_version(LIBRARY, LIBRARY, "amd64", no_note, lambda: status, lambda _: rpm)
+    LinuxNativeLibraryLoader.require_minimum_version(LIBRARY, LIBRARY, "amd64", no_note, lambda: status, rpm_version=lambda _: rpm)
 
 
 def test_the_minimum_is_0_9_4() -> None:
@@ -107,11 +107,11 @@ def test_the_version_the_library_states_decides_whatever_a_package_records() -> 
         raise FileNotFoundError(path)
 
     check = LinuxNativeLibraryLoader.require_minimum_version
-    check(LIBRARY, LIBRARY, "amd64", lambda _: "0.9.5", unread, unread)  # type: ignore[arg-type]
+    check(LIBRARY, LIBRARY, "amd64", lambda _: "0.9.5", unread, rpm_version=unread)  # type: ignore[arg-type]
     with pytest.raises(PermissionError, match="older than the minimum"):
-        check(LIBRARY, LIBRARY, "amd64", lambda _: "0.9.3", unread, unread)  # type: ignore[arg-type]
+        check(LIBRARY, LIBRARY, "amd64", lambda _: "0.9.3", unread, rpm_version=unread)  # type: ignore[arg-type]
     with pytest.raises(PermissionError, match="Could not read the version"):
-        check(LIBRARY, LIBRARY, "amd64", missing, unread, unread)  # type: ignore[arg-type]
+        check(LIBRARY, LIBRARY, "amd64", missing, unread, rpm_version=unread)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("selection", ["install", "hold", "deinstall", "purge", "unknown"])
@@ -197,10 +197,10 @@ def test_rpm_is_asked_only_where_dpkg_has_no_record() -> None:
         return "0.9.4"
 
     check = LinuxNativeLibraryLoader.require_minimum_version
-    check(LIBRARY, LIBRARY, "amd64", no_note, lambda: dpkg_status(stanza("install ok installed", "amd64", "0.9.4-1")), rpm)
+    check(LIBRARY, LIBRARY, "amd64", no_note, lambda: dpkg_status(stanza("install ok installed", "amd64", "0.9.4-1")), rpm_version=rpm)
     assert asked == []
-    check("/usr/lib64/libhkdfguard.so.1", "/lib64/libhkdfguard.so.1", "amd64", no_note, lambda: b"", rpm)
-    check(LIBRARY, LIBRARY, "amd64", no_note, lambda: b"", rpm)
+    check("/usr/lib64/libhkdfguard.so.1", "/lib64/libhkdfguard.so.1", "amd64", no_note, lambda: b"", rpm_version=rpm)
+    check(LIBRARY, LIBRARY, "amd64", no_note, lambda: b"", rpm_version=rpm)
     assert asked == [["/usr/lib64/libhkdfguard.so.1", "/lib64/libhkdfguard.so.1"], [LIBRARY]]
 
 

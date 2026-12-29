@@ -13,6 +13,7 @@ from hkdfguard.abstractions import CryptographicError, PipelineDataProtector
 from hkdfguard.cache import ResponseBody, SecretJsonBody
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
+from hkdfguard.pipeline.azurekeyvault._transport import KeyVaultTransport
 
 _POLICY: Final = SecretCapturePolicy()
 _VALUE_PROPERTY: Final = "value"
@@ -127,8 +128,9 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
             ``verify_challenge_resource`` and ``connection_verify``.
             The environment's proxy and certificate settings
             (``HTTPS_PROXY``, ``ALL_PROXY``, ``REQUESTS_CA_BUNDLE``, ``CURL_CA_BUNDLE``) are ignored:
-            name a proxy with ``proxies``, or pass ``use_env_settings=True`` to use them all. Neither
-            reaches a ``transport`` given here, or the credential, which has an HTTP client of its
+            name a proxy with ``proxies``, or pass ``use_env_settings=True`` to use them all.
+            ``SSLKEYLOGFILE`` is ignored even then. None of this
+            reaches a ``transport`` or ``session`` given here, or the credential, which has an HTTP client of its
             own: configure those yourself.
         :param allow_partial: whether the secrets a pull found may be written when it found no value
             for some of them; by default every write refuses an incomplete set
@@ -156,6 +158,9 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         # every secret through another host and choose the certificates that vouch for it. azure-core
         # reads this only for a transport it creates; a transport given is as its owner made it.
         options.setdefault("use_env_settings", False)
+        # azure-core would make one of the same options, but log its TLS keys where SSLKEYLOGFILE says.
+        if options.get("transport") is None and options.get("session") is None:
+            options["transport"] = KeyVaultTransport(**options)
 
         per_retry = options.pop("per_retry_policies", None)
         policies: list[Any] = [] if per_retry is None else list(per_retry) if isinstance(per_retry, Iterable) else [per_retry]

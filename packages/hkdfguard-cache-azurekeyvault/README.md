@@ -57,7 +57,7 @@ bearer token, and `connection_verify`, which turns off or replaces certificate v
 `vault_url` must be the vault's https address alone (`https://my-vault.vault.azure.net/`): no path,
 query, fragment or credentials. The environment's proxy and certificate settings (`HTTPS_PROXY`,
 `REQUESTS_CA_BUNDLE` and the like) are ignored: name a proxy with `proxies`, or pass
-`use_env_settings=True`. A `transport` of yours, and the credential's own HTTP client, are yours to configure.
+`use_env_settings=True`. `SSLKEYLOGFILE` is ignored either way. A `transport` or `session` of yours, and the credential's own HTTP client, are yours to configure.
 
 An error response is read for `SecretClient`'s error, which quotes up to 2 KiB of it and gets
 logged. At most 64 KiB is read, and only Key Vault's own error (a single top-level `error` object) is
