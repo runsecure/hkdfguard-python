@@ -29,6 +29,7 @@ from hkdfguard.integration.hashicorpvault import (
 )
 from hkdfguard.integration.hashicorpvault import _json as vault_json
 from hkdfguard.integration.hashicorpvault import _tls as vault_tls
+from hkdfguard.integration.hashicorpvault._client import _Target
 from hkdfguard.integration.hashicorpvault._connection import is_loopback_address
 from hkdfguard.integration.hashicorpvault._errors import MAX_ERROR_BODY_LENGTH
 from hkdfguard.integration.hashicorpvault._http import VaultConnector, exchange
@@ -54,6 +55,15 @@ def test_no_connection_logs_its_session_keys(monkeypatch: pytest.MonkeyPatch, tm
     finally:
         vault.close()
     assert not keys.exists() or b"TRAFFIC_SECRET" not in keys.read_bytes()
+
+
+def test_a_connection_with_no_tls_options_logs_no_session_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_client: MakeClient) -> None:
+    monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "keys.log"))
+    direct = VaultConnector(True, "vault.example.com", None, timedelta(seconds=3)).ssl_context
+    # An http address's client has no context of its own, so one is made for an https redirect.
+    redirected = make_client()._connector_for(_Target(True, "vault.example.com", None, "/v1/a")).ssl_context
+    for context in (direct, redirected):
+        assert context is not None and context.keylog_filename is None
 
 
 def test_a_context_given_that_logs_its_session_keys_is_refused(tmp_path: Path, protector: DataProtector) -> None:

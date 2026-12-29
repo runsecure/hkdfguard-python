@@ -1264,3 +1264,17 @@ def test_this_process_passes_the_check_before_loading_for_its_own_libc() -> None
     Loader.verify_before_loading(libc_in_listing(), _linux.read_initial_environment(), ElfDependencies.read_interpreter, trusted_file,
                                  _linux.list_dependencies)
 
+
+
+@linux_only
+def test_loading_refuses_a_library_that_states_an_older_version_before_mapping_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    def mapped(*_: object, **__: object) -> object:
+        raise AssertionError("the library was mapped")
+
+    monkeypatch.setattr(Loader, "_library", None)
+    monkeypatch.setattr(Loader, "choose_path", staticmethod(lambda *_: LIBRARY))
+    monkeypatch.setattr(Loader, "resolve_trusted", staticmethod(lambda path, *_, **__: path))
+    monkeypatch.setattr(ElfDependencies, "read_version_note", staticmethod(lambda _: "0.9.3"))
+    monkeypatch.setattr(ctypes, "CDLL", mapped)
+    with pytest.raises(PermissionError, match="older than the minimum"):
+        Loader.load()

@@ -362,6 +362,31 @@ def test_the_dyld_variables_are_refused_before_the_signature_check_loads_a_frame
         MacOsNativeLibraryLoader.load()
 
 
+@pytest.mark.parametrize("allowed", [False, True])
+def test_loading_looks_for_a_per_user_install_only_once_it_is_allowed(allowed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hkdfguard.native.interop import _macos
+
+    seen: list[bool] = []
+
+    def choose(_probe: object, _home: object, user_install_allowed: bool) -> object:
+        seen.append(user_install_allowed)
+        raise NativeLibraryNotFoundError("stop here")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("15.0", ("", "", ""), "arm64"))
+    monkeypatch.setattr(CpuArchitecture, "current", staticmethod(lambda: CpuArchitecture.ARM64))
+    monkeypatch.setattr(_macos, "_account_home", lambda: HOME)
+    monkeypatch.setattr(MacOsNativeLibraryLoader, "refuse_dyld_variables", staticmethod(lambda _: None))
+    monkeypatch.setattr(MacOsNativeLibraryLoader, "_library", None)
+    monkeypatch.setattr(MacOsNativeLibraryLoader, "_user_install_allowed", False)
+    monkeypatch.setattr(MacOsNativeLibraryLoader, "choose_path", staticmethod(choose))
+    if allowed:
+        allow_mac_user_install()
+    with pytest.raises(NativeLibraryNotFoundError, match="stop here"):
+        MacOsNativeLibraryLoader.load()
+    assert seen == [allowed]
+
+
 # --- Dependencies ----------------------------------------------------------------------------------
 
 LIB_SYSTEM = "/usr/lib/libSystem.B.dylib"
