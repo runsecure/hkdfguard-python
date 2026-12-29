@@ -524,18 +524,33 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 ### Stricter checks
 
 - **Per-user macOS installs need `allow_mac_user_install()`**, called before the library loads.
-- **Linux checks the native library's version.** The package owning it must be 0.9.4 or later.
+- **Linux checks the native library's version**, as [Host requirements](#host-requirements) says.
 - **A key ring is refused in a forked process.** `KeyRing.get_current()` and in-memory encryption raise
   `RuntimeError` in a child of `os.fork`: both processes would count one key's encryptions apart.
   Build the ring in the child, or use the `spawn` start method.
 - **Malformed text is refused.** A `str` with an unpaired surrogate raises `ValueError` instead of being
-  encrypted as U+FFFD, and so does a configuration value that isn't UTF-8.
+  encrypted as U+FFFD, and so does a configuration value that isn't UTF-8. `Utf8.encode` now does this
+  itself, so `Utf8.encode_strict` is gone: call `encode`.
 - **Key versions must be integers**, for the pipeline's protector too.
 - **Folders are checked before one is created below them.** A pipeline writer checks the deepest existing
   folder first. Private keys briefly written to the temporary folder need one only this user can
   change, or one with the sticky bit: set `TMPDIR` where `/tmp` is a world-writable mount without it.
-- **Vault.** New options `require_https` and `allow_reserved_mount_segments`; CA variables are used only
-  with `from_environment(allow_ca_from_environment=True)`; an `ssl_context` with `keylog_filename` is refused; at
+  `verify_private_parent` (`hkdfguard-securefile`) makes the check for any caller.
+- **Trusted files are refused on cluster filesystems too**: Lustre, GPFS, BeeGFS, OCFS2, GFS2, OrangeFS,
+  PanFS, StorNext, ACFS and Ibrix, whose owners and modes another machine can set. Move the file to a
+  local disk.
+- **Vault: a path that could reach Vault's own API is refused.** A mount path with a `sys`, `auth` or
+  `identity` segment raises `ValueError`, and so does such a secret path for KV version 1. If an engine
+  really is mounted there, set the new `allow_reserved_mount_segments`; the mount path's first segment is
+  refused even so. A cache lookup of such a name raises too, rather than reporting the secret missing, so
+  a collection doesn't go on to its next source.
+- **Vault: the environment no longer chooses the CA.** `from_environment` raises `ValueError` while
+  `VAULT_CACERT`, `VAULT_CACERT_BYTES` or `VAULT_CAPATH` is set. `SSL_CERT_FILE` and `SSL_CERT_DIR` are
+  ignored for Vault, with a warning, so a host that finds its CA only through them now fails to connect.
+  Give the certificates in `VaultTlsOptions`, or pass `allow_ca_from_environment=True`, which allows all
+  five and logs each one used. Without `from_environment`, `VaultTlsOptions.allow_environment_trust_store`
+  allows the `SSL_CERT_*` pair.
+- **Vault, also.** The new option `require_https`; an `ssl_context` with `keylog_filename` is refused; at
   most 64 KiB of an error response is read, so parsing one can't outlast `request_timeout`; a
   request for a wrapped response is retried only when Vault can't have acted on it.
 - **Certificates.** A context from `LoadedCertificate.create_ssl_context` no longer writes its session keys
