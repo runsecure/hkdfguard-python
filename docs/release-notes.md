@@ -40,9 +40,10 @@ a pipeline in one language can deliver a DEK to a host running the other.
 | `hkdfguard-keywrapping-v1` | **`hkdfguard-native-interop`** (`hkdfguard.native.interop`) | Loads the native library, with its load protections, and binds its C API: `HkdfGuardNative`, `NativeCapabilities`, `NativeStatus` |
 | (new) | **`hkdfguard-native`** (`hkdfguard.native`) | `NativeCryptoProviderFactory` (key files and native ephemeral keys) and `NativeSecretSource` |
 | `hkdfguard-cryptoprovider-aesgcm256` | **`hkdfguard-cryptoprovider-managed`** (`hkdfguard.cryptoprovider.managed`) | In-memory keys: `InMemoryCryptoProvider` and `ManagedCryptoProviderFactory` for managed ephemeral keys, and the pipeline's `PipelineDataProtector` |
+| (new) | **`hkdfguard-cryptoprovider-pipelineagent`** (`hkdfguard.cryptoprovider.pipelineagent`) | `PipelineAgent`: on Linux, a pipeline's secrets encrypted and its DEK sealed by the native `hkdfguard-pipeline` tool (0.9.5 or later), so the DEK never enters Python |
 | `hkdfguard-keywrapping-awskms`, `-azurekeyvault`, `-googlekms`, `-hashicorpvault` | removed | A DEK reaches a host only through `hkdfguard wrap` |
 
-The `hkdfguard` metapackage now installs twenty-two distributions. The removed and renamed
+The `hkdfguard` metapackage now installs twenty-three distributions. The removed and renamed
 distributions stay on PyPI at 0.9.2 and get no further releases; uninstall them when upgrading.
 
 Every dependency on a sibling distribution is now pinned to the release exactly

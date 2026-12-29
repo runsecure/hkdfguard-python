@@ -264,18 +264,12 @@ class DataProtector(ABC):
         """An upper bound on the number of bytes :meth:`decrypt` will write."""
 
 
-class PipelineDataProtector(_Closable):
-    """A short-lived protector for a pipeline that must encrypt secrets before a durable KEK exists.
-    Every encrypt/decrypt names the secret it protects - its full configuration key, e.g.
-    ``"ConnectionStrings:Admin"`` - which is bound in as AAD via :class:`ProtectedConfigurationPurpose`,
-    so once this key is wrapped and registered at :attr:`key_version`, reading that configuration key
-    reveals the value, and a value copied under any other key fails authentication. It owns a single
-    in-memory key for its whole lifetime and exposes it at the end so it can be wrapped."""
-
-    @property
-    @abstractmethod
-    def key_version(self) -> int:
-        """The version stamped on every value - the version this key will be registered under."""
+class PipelineValueEncryptor(ABC):
+    """What a :class:`SecretPipelineWriter` encrypts secrets with: a :class:`PipelineDataProtector`,
+    whose DEK is in this process, or ``hkdfguard-cryptoprovider-pipelineagent``'s ``PipelineAgent``,
+    whose DEK never is. Each value is bound to the secret it is encrypted for by
+    :class:`ProtectedConfigurationPurpose`, and stamped with the key version its key will be registered
+    under."""
 
     @abstractmethod
     def encrypt(self, plaintext: str | Buffer, secret_identifier: str) -> str:
@@ -288,12 +282,26 @@ class PipelineDataProtector(_Closable):
             once done (the copy encrypted from inside this call is zeroed). A ``str`` can't be
             zeroed, nor can the temporary ``bytes`` CPython makes while encoding it.
         :param secret_identifier: the configuration key the value will be stored under (full
-            path, e.g. ``"ConnectionStrings:Admin"``); :meth:`decrypt` must name the same secret
+            path, e.g. ``"ConnectionStrings:Admin"``); whoever decrypts it must name the same secret
         :returns: the formatted, encrypted value
         :raises TypeError: ``plaintext`` is neither a ``str`` nor a buffer
         :raises ValueError: ``secret_identifier`` is empty or not valid UTF-16, a ``str``
             ``plaintext`` holds an unpaired surrogate, or a buffer isn't well-formed UTF-8
         """
+
+
+class PipelineDataProtector(PipelineValueEncryptor, _Closable):
+    """A short-lived protector for a pipeline that must encrypt secrets before a durable KEK exists.
+    Every encrypt/decrypt names the secret it protects - its full configuration key, e.g.
+    ``"ConnectionStrings:Admin"`` - which is bound in as AAD via :class:`ProtectedConfigurationPurpose`,
+    so once this key is wrapped and registered at :attr:`key_version`, reading that configuration key
+    reveals the value, and a value copied under any other key fails authentication. It owns a single
+    in-memory key for its whole lifetime and exposes it at the end so it can be wrapped."""
+
+    @property
+    @abstractmethod
+    def key_version(self) -> int:
+        """The version stamped on every value - the version this key will be registered under."""
 
     @abstractmethod
     def decrypt(self, encrypted: str, secret_identifier: str, result: WritableBuffer) -> int:
@@ -346,9 +354,9 @@ class PipelineDataProtector(_Closable):
 class SecretPipelineWriter(_Closable):
     """The end of a provisioning pipeline that delivers secrets from a secret store as one encrypted
     file per secret - the folder layout ``FilePerSecretCache`` reads at runtime - before a durable KEK
-    exists. An implementation is given the secrets to pull and a :class:`PipelineDataProtector` when
-    it is created; :meth:`pull_secrets` reads each secret and encrypts it at once, bound to its file
-    name, keeping only the encrypted value; :meth:`write_protected_secret_files` then writes one
+    exists. An implementation is given the secrets to pull and a :class:`PipelineValueEncryptor` - a
+    :class:`PipelineDataProtector`, say - when it is created; :meth:`pull_secrets` reads each secret
+    and encrypts it at once, bound to its file name, keeping only the encrypted value; :meth:`write_protected_secret_files` then writes one
     file per secret, or :meth:`write_json_secrets` one JSON file of them all - each also to a
     process's standard input, as a tar archive of the files or as the JSON. No key ring is involved:
     the protector's DEK is the only key, and it is delivered to the host - ``hkdfguard wrap``, or

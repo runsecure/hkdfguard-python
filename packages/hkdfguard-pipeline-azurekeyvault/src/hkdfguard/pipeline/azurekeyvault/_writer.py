@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from azure.core.credentials import TokenCredential
 from azure.core.exceptions import HttpResponseError
 from azure.keyvault.secrets import SecretClient
-from hkdfguard.abstractions import CryptographicError, PipelineDataProtector
+from hkdfguard.abstractions import CryptographicError, PipelineValueEncryptor
 from hkdfguard.cache import ResponseBody, SecretJsonBody
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
@@ -108,13 +108,13 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
     MAX_SECRET_NAME_LENGTH: ClassVar[int] = 127
     """The longest name Key Vault accepts for a secret."""
 
-    def __init__(self, vault_url: str, credential: TokenCredential, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+    def __init__(self, vault_url: str, credential: TokenCredential, protector: PipelineValueEncryptor, secret_names: Sequence[str], *,
                  client_options: Mapping[str, Any] | None = None, allow_partial: bool = False) -> None:
         """A writer over the vault at ``vault_url``. No call is made until the secrets are pulled.
 
         :param vault_url: the vault to read secrets from: ``https://{vault}.vault.azure.net/``
         :param credential: authenticates every call to Key Vault, e.g. a managed or workload identity
-        :param protector: encrypts every value read. Owned by the caller: the writer never closes it.
+        :param protector: encrypts every value read: a ``PipelineDataProtector`` or a ``PipelineAgent``. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a secret name with the key to read after
             ``#`` if any. Copied: a later change to the sequence isn't seen.
         :param client_options: (keyword only) keyword arguments for the writer's ``SecretClient`` -

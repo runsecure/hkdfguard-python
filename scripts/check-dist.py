@@ -3,7 +3,7 @@
     uv build --all-packages --out-dir dist
     python scripts/check-dist.py dist [--tag v1.0.0]
 
-Refuses to pass unless, for hkdfguard and the twenty-two hkdfguard-* distributions:
+Refuses to pass unless, for hkdfguard and the twenty-three hkdfguard-* distributions:
 
 * each has exactly one wheel and one sdist, and nothing else is in the directory;
 * every one has the same version, and with ``--tag`` that version is the tag without its ``v``;
@@ -46,6 +46,7 @@ EXPECTED = {
     "hkdfguard-cache-hashicorpvault",
     "hkdfguard-cache-jsonsecretsfile",
     "hkdfguard-cryptoprovider-managed",
+    "hkdfguard-cryptoprovider-pipelineagent",
     "hkdfguard-dataencryptionkey",
     "hkdfguard-diagnostics",
     "hkdfguard-integration-configurationresolver",
@@ -169,7 +170,7 @@ def check_wheel(path: Path, version: str, installed: dict[str, list[str]], probl
     dependencies = check_requirements(path.name, metadata.get_all("Requires-Dist") or [], version, problems)
 
     if name == "hkdfguard" and dependencies != EXPECTED - {"hkdfguard"}:
-        problems.append(f"{path.name}: metapackage dependencies must be exactly the twenty-two components.")
+        problems.append(f"{path.name}: metapackage dependencies must be exactly the twenty-three components.")
 
     for member in names:
         if ".dist-info/" in member:

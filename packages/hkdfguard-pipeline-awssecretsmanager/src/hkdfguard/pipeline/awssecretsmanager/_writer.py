@@ -7,7 +7,7 @@ from typing import Any, Final, Protocol
 
 import botocore.session
 from botocore.exceptions import ClientError
-from hkdfguard.abstractions import CryptographicError, PipelineDataProtector
+from hkdfguard.abstractions import CryptographicError, PipelineValueEncryptor
 from hkdfguard.cache import ResponseBody, SecretJsonBody
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.awssecretsmanager import _capture
@@ -84,9 +84,9 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
     MAX_SECRET_NAME_LENGTH: Final = 512
     """The longest name Secrets Manager accepts for a secret."""
 
-    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], client: SecretsManagerClient | None = None, *,
+    def __init__(self, protector: PipelineValueEncryptor, secret_names: Sequence[str], client: SecretsManagerClient | None = None, *,
                  allow_partial: bool = False) -> None:
-        """:param protector: encrypts every value read. Owned by the caller: the writer never closes it.
+        """:param protector: encrypts every value read: a ``PipelineDataProtector`` or a ``PipelineAgent``. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a secret name with the key to read after
             ``#`` if any. Copied: a later change to the sequence isn't seen.
         :param client: the Secrets Manager client every call is made through - configured with its

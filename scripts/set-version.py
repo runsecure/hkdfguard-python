@@ -4,7 +4,7 @@
 
 Each file's ``[project]`` version becomes the one given, and every dependency on a sibling
 distribution (a ``hkdfguard-*`` name in ``[project] dependencies``) is pinned to it exactly
-(``hkdfguard-cache==1.0.0``). The twenty-three distributions are released together and tested
+(``hkdfguard-cache==1.0.0``). The twenty-four distributions are released together and tested
 together, so one is never installed beside a sibling of another release: upgrading the metapackage,
 or any one component, upgrades every sibling it needs. ``scripts/check-dist.py`` refuses a build
 whose pins differ from its version.

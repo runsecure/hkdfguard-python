@@ -25,6 +25,9 @@ delivery), and the host registers the key file in its `key_files` at the protect
 on the host: no API accepts one, so every run makes a new one, and it must never go to a secret
 store, a pipeline variable, an artifact, a cache or a log.
 
+On Linux, `hkdfguard-cryptoprovider-pipelineagent`'s `PipelineAgent` can go where the protector does: the
+native `hkdfguard-pipeline` tool then holds the DEK and seals it to the hosts, and it never enters Python.
+
 `SecretPipelineWriter` is the shared base of the store writers - `hkdfguard-pipeline-awssecretsmanager`,
 `-azurekeyvault`, `-googlesecretmanager` and `-hashicorpvault` - which never depend on the runtime
 caches:
@@ -96,7 +99,7 @@ Another store needs only a subclass, whose `_read_secret` reads one secret and h
 ```python
 from collections.abc import MutableMapping, Sequence
 
-from hkdfguard.abstractions import ArrayUtility, PipelineDataProtector
+from hkdfguard.abstractions import ArrayUtility, PipelineValueEncryptor
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 
 
@@ -110,7 +113,7 @@ class InMemoryStore:
 
 
 class InMemorySecretPipelineWriter(SecretPipelineWriter):
-    def __init__(self, store: InMemoryStore, protector: PipelineDataProtector, secret_names: Sequence[str]) -> None:
+    def __init__(self, store: InMemoryStore, protector: PipelineValueEncryptor, secret_names: Sequence[str]) -> None:
         super().__init__(protector, secret_names, lambda name: name.isascii() and name.replace("-", "").isalnum())
         self._store = store
 

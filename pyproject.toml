@@ -1,4 +1,4 @@
-# The workspace root is also a metapackage for installing all twenty-two distributions.
+# The workspace root is also a metapackage for installing all twenty-three distributions.
 [project]
 name = "hkdfguard"
 version = "0.9.4"
@@ -10,6 +10,7 @@ dependencies = [
     "hkdfguard-diagnostics==0.9.4",
     "hkdfguard-abstractions==0.9.4",
     "hkdfguard-cryptoprovider-managed==0.9.4",
+    "hkdfguard-cryptoprovider-pipelineagent==0.9.4",
     "hkdfguard-native-interop==0.9.4",
     "hkdfguard-native==0.9.4",
     "hkdfguard-securefile==0.9.4",
@@ -66,6 +67,7 @@ members = ["packages/*"]
 hkdfguard-diagnostics = { workspace = true }
 hkdfguard-abstractions = { workspace = true }
 hkdfguard-cryptoprovider-managed = { workspace = true }
+hkdfguard-cryptoprovider-pipelineagent = { workspace = true }
 hkdfguard-native-interop = { workspace = true }
 hkdfguard-native = { workspace = true }
 hkdfguard-securefile = { workspace = true }
@@ -128,6 +130,7 @@ mypy_path = [
     "packages/hkdfguard-diagnostics/src",
     "packages/hkdfguard-abstractions/src",
     "packages/hkdfguard-cryptoprovider-managed/src",
+    "packages/hkdfguard-cryptoprovider-pipelineagent/src",
     "packages/hkdfguard-native/src",
     # After hkdfguard-native/src: hkdfguard.native is a regular package that extends its path to this.
     "packages/hkdfguard-native-interop/src",

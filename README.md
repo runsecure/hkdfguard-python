@@ -24,7 +24,7 @@ what a host needs, is in the [release notes](docs/release-notes.md).
 Install individual distributions to use only the components you need; their required dependencies
 are installed automatically. For example, `pip install hkdfguard-cache-awssecretsmanager` installs
 the AWS Secrets Manager cache and its dependencies. Alternatively, `pip install hkdfguard` installs all
-twenty-two distributions, including every cloud integration. The `hkdfguard` metapackage contains no code.
+twenty-three distributions, including every cloud integration. The `hkdfguard` metapackage contains no code.
 
 Each component distribution installs one subpackage of the `hkdfguard` namespace package.
 
@@ -33,6 +33,7 @@ Each component distribution installs one subpackage of the `hkdfguard` namespace
 | `hkdfguard-diagnostics`               | `hkdfguard.diagnostics`                 | HkdfGuard.Diagnostics                | `HkdfGuardTelemetry`, `CacheMetrics`, span/attribute/event/metric names, `HkdfGuardLog` |
 | `hkdfguard-abstractions`              | `hkdfguard.abstractions`                | HkdfGuard.Abstractions               | `CryptoProvider`, `CryptoProviderFactory`, `AeadAlgorithm`, `EphemeralKeyStorage`, `AeadValue`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `BinaryDestination`/`AsyncBinaryDestination`, the process stdin a pipeline writes to; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose`, the exception types; `JsonReader`, the strict JSON reader secrets are parsed with |
 | `hkdfguard-cryptoprovider-managed`  | `hkdfguard.cryptoprovider.managed`    | HkdfGuard.CryptoProvider.Managed   | `InMemoryCryptoProvider`, `ManagedCryptoProviderFactory` (managed ephemeral keys, AES-256-GCM or ChaCha20-Poly1305), `PipelineDataProtector` (the pipeline's, AES-256-GCM or ChaCha20-Poly1305) |
+| `hkdfguard-cryptoprovider-pipelineagent` | `hkdfguard.cryptoprovider.pipelineagent` | (Python and Go only) | `PipelineAgent`: a pipeline's secrets encrypted by the native `hkdfguard-pipeline` agent, so the DEK never enters Python. Linux only |
 | `hkdfguard-native-interop`            | `hkdfguard.native.interop`              | HkdfGuard.Native.Interop             | `HkdfGuardNative` (the native library's functions and constants) and `NativeCapabilities`, the verified loaders of the native library, `NativeStatus` and `describe_status`, `NativeProcessHardening`, `NativeSessionMemory` (Windows: room for the library's locked session memory) |
 | `hkdfguard-native`                    | `hkdfguard.native`                      | HkdfGuard.Native                     | `NativeCryptoProviderFactory`, `NativeCryptoProvider`: key files and native ephemeral keys held in the native library's protected memory; `NativeSecretSource`: certificate passwords protected by `hkdfguard protect` (Linux) |
 | `hkdfguard-securefile`                | `hkdfguard.securefile`                  | HkdfGuard.SecureFile                 | `TrustedFile`, `KeyFileTrust`, `FileTooLargeError`: the native library's file location checks, in Python, for secrets files, certificates and any other file of a bounded size |
@@ -625,6 +626,11 @@ leaves the process only through `write_dek`, `write_dek_async` or `get_key_as_ba
 `hkdfguard` CLI - never to a secret store, a pipeline variable, an artifact, a cache or a log. These
 hand over the DEK itself, never the ChaCha20-Poly1305 subkey `K_chacha`, which the host derives.
 
+On a Linux runner the DEK can stay out of Python altogether. `hkdfguard-cryptoprovider-pipelineagent`'s
+`PipelineAgent` goes where the protector does, and has the native `hkdfguard-pipeline` tool generate the
+DEK in locked memory, encrypt each value and seal the DEK to the hosts. See
+[Keep the DEK out of the pipeline's process](docs/how-to/deliver-a-dek.md#keep-the-dek-out-of-the-pipelines-process-linux).
+
 ```python
 import subprocess
 
@@ -747,7 +753,7 @@ uv build --all-packages --build-constraints build-constraints.txt --require-hash
 `.github/workflows/ci.yml` tests every push and pull request on Linux, Windows and macOS with Python
 3.12 to 3.14, lints, and builds and checks the packages. `.github/workflows/release.yml` creates a
 GitHub Release with Sigstore-signed build provenance, then publishes the metapackage and all
-twenty-two component distributions to PyPI using trusted publishing, without a stored PyPI token.
+twenty-three component distributions to PyPI using trusted publishing, without a stored PyPI token.
 
 To release: run `python scripts/set-version.py <version>` (then `uv lock`), which sets the version in
 the root and every `packages/*/pyproject.toml` and pins every dependency on a sibling distribution to
@@ -782,17 +788,32 @@ In the GitHub repository settings, create the environment `github-release`. Add 
 a pushed tag still waits for a person before the release is created.
 
 Create a GitHub environment named `pypi` and configure its protection rules as needed. For each of the
-twenty-three projects (including `hkdfguard`), configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
+twenty-four projects (including `hkdfguard`), configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
 (or a pending publisher for a new project) with owner `runsecure`, repository `hkdfguard-python`,
 workflow `release.yml`, and environment `pypi`. Every project must authorize this publisher.
-0.9.4 adds three projects that need a pending publisher before its first release:
-`hkdfguard-native-interop`, `hkdfguard-native` and `hkdfguard-cryptoprovider-managed`. The projects
+0.9.4 adds four projects that need a pending publisher before its first release:
+`hkdfguard-native-interop`, `hkdfguard-native`, `hkdfguard-cryptoprovider-managed` and
+`hkdfguard-cryptoprovider-pipelineagent`. The projects
 0.9.4 removed (`hkdfguard-keywrapping-v1`, the four `hkdfguard-keywrapping-*` KMS wrappers and
 `hkdfguard-cryptoprovider-aesgcm256`) stay at 0.9.2 and get no further releases.
 
 PyPI uploads are not atomic: if publishing fails, the GitHub Release and some PyPI files may already
 exist. Inspect the PyPI projects and workflow logs before recovering; existing files cannot be
 overwritten, and rerunning the whole workflow may fail because the GitHub Release already exists.
+
+## Pipeline agent tests
+
+`hkdfguard-cryptoprovider-pipelineagent` is tested end to end against the real `hkdfguard-pipeline`, on
+Linux. The tests need no installed library or provisioned service, only a checkout of
+`hkdfguard-native-linux` and Rust to build it with:
+
+```bash
+scripts/check-pipeline-agent.sh ../hkdfguard-native-linux
+```
+
+`uv run pytest` alone reports them as skipped. CI runs the script against a commit of
+`hkdfguard-native-linux` pinned in `ci.yml`. Nothing moves that commit automatically: when
+`hkdfguard-pipeline` changes, update it there, so that CI tests the agent against the new tool.
 
 ## Native integration tests
 

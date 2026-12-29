@@ -7,7 +7,7 @@ import http.client
 from collections.abc import MutableMapping, Sequence
 from typing import ClassVar
 
-from hkdfguard.abstractions import ArrayUtility, ObjectClosedError, PipelineDataProtector
+from hkdfguard.abstractions import ArrayUtility, ObjectClosedError, PipelineValueEncryptor
 from hkdfguard.cache import RemoteSecretCache, SecretJsonBody
 from hkdfguard.integration.hashicorpvault import (
     MAX_TOKEN_LENGTH,
@@ -85,14 +85,14 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
     MAX_SECRET_NAME_LENGTH: ClassVar[int] = 512
     """The longest secret path read."""
 
-    def __init__(self, address: str, token_source: VaultTokenSource, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+    def __init__(self, address: str, token_source: VaultTokenSource, protector: PipelineValueEncryptor, secret_names: Sequence[str], *,
                  options: HashiCorpVaultPipelineOptions | None = None, allow_partial: bool = False) -> None:
         """:param address: Vault's address, e.g. ``https://vault.example.com:8200`` - the same value
             as VAULT_ADDR. Must be https, except on a loopback address (a local Vault Agent or dev
             server). A path, if any, is kept as a prefix (Vault behind a reverse proxy).
         :param token_source: supplies the token every read is made with. Owned by the caller: the
             writer never closes it.
-        :param protector: encrypts every value read. Owned by the caller: the writer never closes it.
+        :param protector: encrypts every value read: a ``PipelineDataProtector`` or a ``PipelineAgent``. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a path with the key to read after ``#`` if
             any. Copied: a later change to the sequence isn't seen.
         :param options: the KV engine read and how to reach it; ``None`` for KV version 2 at

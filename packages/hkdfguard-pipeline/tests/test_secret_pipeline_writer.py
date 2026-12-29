@@ -595,6 +595,7 @@ class TestReceiver:
 
         assert redacted == b'{"SecretString":""}'
         assert sorted(values) == ["app", "app__port", "app__user"]
+        assert isinstance(writer._protector, ManagedPipelineDataProtector)
         assert reveal(writer._protector, values["app"], "app") == '{"user":"app","port":5432}'
         assert reveal(writer._protector, values["app__port"], "app__port") == "5432"
 

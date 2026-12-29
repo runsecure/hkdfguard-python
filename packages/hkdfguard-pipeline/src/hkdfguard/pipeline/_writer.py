@@ -23,7 +23,7 @@ from hkdfguard.abstractions import (
     AsyncBinaryDestination,
     BinaryDestination,
     KeyNotFoundError,
-    PipelineDataProtector,
+    PipelineValueEncryptor,
     Utf8,
     WritableBuffer,
 )
@@ -109,9 +109,9 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
     FILE_NAME_SEPARATOR: ClassVar[str] = _FILE_NAME_SEPARATOR
     """Replaces each ``/`` and ``#`` of a secret name in its file name."""
 
-    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], is_valid_secret_name: Callable[[str], bool],
+    def __init__(self, protector: PipelineValueEncryptor, secret_names: Sequence[str], is_valid_secret_name: Callable[[str], bool],
                  default_key: str | None = None, *, allow_partial: bool = False) -> None:
-        """:param protector: encrypts every value read. Owned by the caller: the writer never closes it.
+        """:param protector: encrypts every value read: a ``PipelineDataProtector`` or a ``PipelineAgent``. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a name with the key to read after ``#`` if
             any. Copied: a later change to the sequence isn't seen.
         :param is_valid_secret_name: whether the store can hold a secret by a name, before any ``#``
