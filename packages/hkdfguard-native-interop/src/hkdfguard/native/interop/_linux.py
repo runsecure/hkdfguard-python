@@ -63,11 +63,11 @@ class LinuxNativeLibraryLoader:
        impostor had has already run; the checks before it exist so that it never gets that far in
        practice.
 
-    6. **Which release.** The file carries no version of its own, so its package's is read from the
-       package manager's record: dpkg's status file, or, where dpkg has none, rpm, asked which
-       package owns the file (``/usr/bin/rpm``, run only if it passes the path checks, with an
-       environment of its own). An older release than 0.9.4 is refused, and so is a library neither
-       records as installed. Checked before anything is loaded.
+    6. **Which release.** The library must be 0.9.4 or later, by the version it states in its own ELF
+       note, or, for a release before 0.9.5, which has none, by its installed package's: dpkg's status
+       file, or, where dpkg has none, rpm, asked which package owns the file (``/usr/bin/rpm``, run
+       only if it passes the path checks, with an environment of its own). A library with neither is
+       refused. Checked before anything is loaded.
 
     The file is not content-pinned: a release's authenticity is verified with Sigstore/cosign when
     the package is installed, so path integrity is what this loader enforces.
@@ -150,7 +150,7 @@ class LinuxNativeLibraryLoader:
             chosen = cls.choose_path(candidates, probe)
             path = trusted(chosen)
             cls.require_minimum_version(path, chosen, _linux_version.package_architecture(CpuArchitecture.current()),
-                                        read_package_status, rpm_owner_version)
+                                        ElfDependencies.read_version_note, read_package_status, rpm_owner_version)
 
             initial_environment = cls.require_initial_environment(read_initial_environment())
             environment = cls.read_environment(os.environ.get, initial_environment)
@@ -176,19 +176,30 @@ class LinuxNativeLibraryLoader:
             return library
 
     @classmethod
-    def require_minimum_version(cls, path: str, chosen: str, architecture: str, read_status: Callable[[], bytes],
-                                rpm_version: Callable[[Sequence[str]], str | None]) -> None:
-        """Refuses the library unless the package manager records it as installed at
-        :data:`~hkdfguard.native.interop._linux_version.MINIMUM_LIBRARY_VERSION` or later.
+    def require_minimum_version(cls, path: str, chosen: str, architecture: str, read_version_note: Callable[[str], str | None],
+                                read_status: Callable[[], bytes], rpm_version: Callable[[Sequence[str]], str | None]) -> None:
+        """Refuses the library unless it is
+        :data:`~hkdfguard.native.interop._linux_version.MINIMUM_LIBRARY_VERSION` or later: by the version
+        it states itself, or, for a release too old to, by its package's.
 
         :param path: the library's resolved path
         :param chosen: the path it was found at, which rpm may know it by instead
         :param architecture: dpkg's name for this process's architecture
+        :param read_version_note: the version the library at a path states, or ``None`` if it states none
         :param read_status: dpkg's status file, empty on a host without one
         :param rpm_version: the version of the library's package that owns one of the paths given, asked only
             when dpkg has no record of it
         :raises PermissionError: the version is older, unreadable, or not recorded
         """
+        try:
+            stated = read_version_note(path)
+        except PermissionError:
+            raise
+        except OSError as error:
+            raise PermissionError(f"Could not read the version '{path}' states: {error}") from error
+        if stated is not None:
+            _linux_version.require_stated_version(path, stated)
+            return
         version = _linux_version.installed_package_version(read_status(), _linux_version.PACKAGE_NAME, architecture)
         if version is None:
             version = rpm_version([path] if chosen == path else [path, chosen])
@@ -842,5 +853,5 @@ class LinuxNativeLibrary(BoundNativeLibrary):
     PLATFORM = "linux"
 
     def _load(self) -> LoadedLibrary:
-        # The file carries no version of its own: the loader checked its package's (_linux_version).
+        # The loader checked the version, the file's own or its package's (_linux_version).
         return loaded_library(LinuxNativeLibraryLoader.load(), None)

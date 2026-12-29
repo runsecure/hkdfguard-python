@@ -1,6 +1,6 @@
 """Reads the DT_NEEDED entries of an ELF shared object - the libraries it asks the dynamic linker to
-load - its DT_RPATH and DT_RUNPATH, and the PT_INTERP path of an ELF executable - the dynamic linker it
-runs under."""
+load - its DT_RPATH and DT_RUNPATH, the PT_INTERP path of an ELF executable - the dynamic linker it
+runs under - and the version the native library states in a note."""
 
 from __future__ import annotations
 
@@ -25,9 +25,10 @@ class _Dynamic(NamedTuple):
 
 class ElfDependencies:
     """Reads the DT_NEEDED entries - the shared libraries an ELF object asks the dynamic linker to
-    load - its DT_RPATH and DT_RUNPATH, and the PT_INTERP path - the dynamic linker an executable names - from a 64-bit
+    load - its DT_RPATH and DT_RUNPATH, the PT_INTERP path - the dynamic linker an executable names - and
+    the version the native library states in a note, from a 64-bit
     little-endian ELF file (x86-64 and arm64 Linux). Only the ELF header, the program headers, the
-    interpreter path, the dynamic segment and its string table are read, each bounded. Anything
+    interpreter path, the notes, the dynamic segment and its string table are read, each bounded. Anything
     malformed is refused with ``PermissionError``: the caller is deciding whether to trust what the
     file pulled into the process."""
 
@@ -40,6 +41,12 @@ class ElfDependencies:
     PT_LOAD: Final = 1
     PT_DYNAMIC: Final = 2
     PT_INTERP: Final = 3
+    PT_NOTE: Final = 4
+
+    NOTE_HEADER_SIZE: Final = 12
+    # The owner and type of the note holding the native library's version.
+    VERSION_NOTE_NAME: Final = b"HKDFGuard\0"
+    VERSION_NOTE_TYPE: Final = 1
 
     MAX_INTERPRETER_BYTES: Final = 4096
     """Bounds PT_INTERP, a path: PATH_MAX."""
@@ -81,6 +88,17 @@ class ElfDependencies:
         """
         return cls._read_file(path, cls.read_interpreter_from)
 
+    @classmethod
+    def read_version_note(cls, path: str) -> str | None:
+        """The version the native library at ``path`` states in its own note, or ``None`` for a file
+        without one, as every release before 0.9.5 is.
+
+        :raises PermissionError: the file is not a well-formed 64-bit little-endian ELF object, or states
+            two versions
+        :raises OSError: the file could not be read
+        """
+        return cls._read_file(path, cls.read_version_note_from)
+
     @staticmethod
     def _read_file[T](path: str, parse: Callable[[str, Callable[[int, int], bytes | None]], T]) -> T:
         with open(path, "rb") as file:
@@ -116,6 +134,44 @@ class ElfDependencies:
                 raise cls._malformed(path, "its interpreter path is not a NUL-terminated string")
             return os.fsdecode(raw[:end])
         return None
+
+    @classmethod
+    def read_version_note_from(cls, path: str, read: Callable[[int, int], bytes | None]) -> str | None:
+        """The version note among the PT_NOTE segments: owner "HKDFGuard", type 1, the version as text
+        (hkdfguard-native-linux, src/version_note.rs). ``None`` if there is none. Malformed notes, or two
+        version notes, are refused.
+
+        :param path: the file's name, for messages
+        :param read: reads exactly ``count`` bytes at ``offset``, or returns ``None`` if the file is shorter
+        """
+        program_headers, program_header_size, program_header_count = cls._read_program_headers(path, read)
+        versions: list[bytes] = []
+        for index in range(program_header_count):
+            entry = index * program_header_size
+            if struct.unpack_from("<I", program_headers, entry)[0] != cls.PT_NOTE:
+                continue
+            offset = cls._to_offset(path, struct.unpack_from("<Q", program_headers, entry + 8)[0])
+            size = cls._to_size(path, struct.unpack_from("<Q", program_headers, entry + 32)[0], "note segment")
+            # A note's name and contents are each padded to the segment's alignment, 4 or 8.
+            alignment = 8 if struct.unpack_from("<Q", program_headers, entry + 48)[0] == 8 else 4
+            notes = cls._read(path, read, offset, size, "note segment")
+            at = 0
+            while at < size:
+                if size - at < cls.NOTE_HEADER_SIZE:
+                    raise cls._malformed(path, "a note is cut short")
+                name_size, contents_size, note_type = struct.unpack_from("<III", notes, at)
+                name_at = at + cls.NOTE_HEADER_SIZE
+                contents_at = at + (cls.NOTE_HEADER_SIZE + name_size + alignment - 1) // alignment * alignment
+                end = contents_at + contents_size
+                if end > size:
+                    raise cls._malformed(path, "a note runs past its segment")
+                if note_type == cls.VERSION_NOTE_TYPE and notes[name_at:name_at + name_size] == cls.VERSION_NOTE_NAME:
+                    versions.append(notes[contents_at:end])
+                at = (end + alignment - 1) // alignment * alignment
+        if len(versions) > 1:
+            raise cls._malformed(path, "it states its version twice")
+        # Latin-1: any bytes decode, and none but ASCII's own become a version's characters.
+        return versions[0].decode("latin-1") if versions else None
 
     @classmethod
     def read_needed_from(cls, path: str, read: Callable[[int, int], bytes | None]) -> list[str]:

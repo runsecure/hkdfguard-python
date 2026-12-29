@@ -306,8 +306,12 @@ name. Before loading, it requires all of the following:
   service's environment: whatever `LD_PRELOAD` or `LD_AUDIT` loads runs when the process starts,
   before the check, and can hide from it. Protect the service's environment (its unit file,
   container spec or launch configuration) as carefully as its binaries.
-- The package that owns the file, by `dpkg`'s status or else `rpm`, must be version 0.9.4 or later. A
-  file no package owns is refused.
+- The library must be version 0.9.4 or later. From 0.9.5 on it states its version in an ELF note, which
+  the loader reads from the file, however it was installed: by a package, from the container overlay
+  image or from the tarball. 0.9.4 has no note, so its installed package's version is used:
+  `libhkdfguard1` in `dpkg`'s status file, or else the package that owns the file, as `rpm` reports it. A
+  library with neither is refused, and so is one without a note whose package is recorded as 0.9.5 or
+  later, since it can't be that package's file.
 - Every folder on the Python executable's `DT_RPATH`, which the linker searches for the library's
   dependencies when the executable has no `DT_RUNPATH`, must pass the same path checks, with
   `$ORIGIN` taken as the executable's folder. python-build-standalone's Python, which uv installs,
