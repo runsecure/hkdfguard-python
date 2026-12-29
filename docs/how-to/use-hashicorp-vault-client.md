@@ -104,7 +104,8 @@ first segment they are refused too, since `admin/sys` is a namespace's API, unle
 `VaultRequestOptions(allow_reserved_mount_segments=True)` says an engine really is mounted there.
 
 Errors keep secrets out of what gets logged. A response that isn't Vault's error list (a proxy's
-page, say) is never quoted in the exception's message; it is in `raw_response_bytes`. An
+page, say) is never quoted in the exception's message; it is in `raw_response_bytes`. At most 64 KiB of an
+error response is read, and a longer one counts as not Vault's error list. An
 exception's `request_url` and `redirect_location` hold no user info, query or fragment, an address
 that is refused is quoted without them, and an environment variable that can't be read is named
 but never quoted, since `VAULT_ADDR` can hold credentials.

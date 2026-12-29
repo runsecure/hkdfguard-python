@@ -72,7 +72,8 @@ class VaultResponseError(VaultRequestError):
 
     @property
     def errors(self) -> list[str]:
-        """The errors Vault listed in its response; empty if it listed none."""
+        """The errors Vault listed in its response; empty if it listed none, or in more than
+        :data:`MAX_ERROR_BODY_LENGTH` bytes."""
         return list(self._errors)
 
     @property

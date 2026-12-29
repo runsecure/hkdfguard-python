@@ -535,7 +535,8 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   folder first. Private keys briefly written to the temporary folder need one only this user can
   change, or one with the sticky bit: set `TMPDIR` where `/tmp` is a world-writable mount without it.
 - **Vault.** New options `require_https` and `allow_reserved_mount_segments`; CA variables are used only
-  with `from_environment(allow_ca_from_environment=True)`; an `ssl_context` with `keylog_filename` is refused; a
+  with `from_environment(allow_ca_from_environment=True)`; an `ssl_context` with `keylog_filename` is refused; at
+  most 64 KiB of an error response is read, so parsing one can't outlast `request_timeout`; a
   request for a wrapped response is retried only when Vault can't have acted on it.
 - **Certificates.** A context from `LoadedCertificate.create_ssl_context` no longer writes its session keys
   to the file `SSLKEYLOGFILE` names. Set its `keylog_filename` to debug.

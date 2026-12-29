@@ -35,7 +35,7 @@ from vault_client_test_support import DROP, TOKEN, Answer, DripServer, FakeVault
 def test_a_refusals_errors_are_bounded_and_escaped_in_its_message_and_kept_whole(vault: FakeVault, make_client: MakeClient) -> None:
     import json
 
-    errors = ["forged\r\nERROR line\x1b[2J", "x" * 5_000_000, *(f"e{i}" for i in range(20))]
+    errors = ["forged\r\nERROR line\x1b[2J", "x" * 50_000, *(f"e{i}" for i in range(20))]
     vault.respond = lambda _: Answer(400, json.dumps({"errors": errors}))
     with pytest.raises(VaultResponseError) as raised:
         make_client().read("a")

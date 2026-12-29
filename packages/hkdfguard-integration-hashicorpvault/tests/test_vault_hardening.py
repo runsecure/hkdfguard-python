@@ -30,6 +30,7 @@ from hkdfguard.integration.hashicorpvault import (
 from hkdfguard.integration.hashicorpvault import _json as vault_json
 from hkdfguard.integration.hashicorpvault import _tls as vault_tls
 from hkdfguard.integration.hashicorpvault._connection import is_loopback_address
+from hkdfguard.integration.hashicorpvault._errors import MAX_ERROR_BODY_LENGTH
 from hkdfguard.integration.hashicorpvault._http import VaultConnector, exchange
 from hkdfguard.integration.hashicorpvault._tls import client_context
 from vault_client_test_support import DROP, Answer, FakeVault, MakeClient, Tls
@@ -250,6 +251,41 @@ def test_parsing_an_answer_counts_against_the_timeout(vault: FakeVault, make_cli
     with pytest.raises(TimeoutError, match="Vault didn't answer"):
         client.read("secret/data/a")
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("body", [
+    '{"errors":[' + "0," * 4_000_000 + "0]}",
+    '{"x":[' + "0," * 4_000_000 + '0],"errors":["listed too late"]}',
+    '{"errors":["' + "\\n" * 5_000_000 + '"]}',
+    " " * 15_000_000,
+], ids=["values", "skipped", "escapes", "whitespace"])
+def test_a_long_refusal_is_cut_not_parsed_past_the_timeout(vault: FakeVault, make_client: MakeClient, body: str) -> None:
+    vault.then(403, body)
+    client = make_client(request_timeout=timedelta(seconds=1))
+    started = time.monotonic()
+    with pytest.raises(VaultResponseError, match="403 Forbidden") as raised:
+        client.read("secret/data/a")
+    assert time.monotonic() - started < 1
+    assert raised.value.errors == []
+    assert raised.value.raw_response_bytes == body[:MAX_ERROR_BODY_LENGTH].encode()
+
+
+def test_a_refusals_errors_are_read_up_to_the_limit(vault: FakeVault, make_client: MakeClient) -> None:
+    longest = "x" * (MAX_ERROR_BODY_LENGTH - len('{"errors":[""]}'))
+    vault.then(403, f'{{"errors":["{longest}"]}}').then(403, f'{{"errors":["{longest}x"]}}')
+    client = make_client()
+    for errors in ([longest], []):
+        with pytest.raises(VaultResponseError) as raised:
+            client.read("secret/data/a")
+        assert raised.value.errors == errors
+
+
+def test_a_refusal_longer_than_any_response_may_be_still_says_what_it_refused(vault: FakeVault, make_client: MakeClient,
+                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(VaultClient, "MAX_RESPONSE_LENGTH", 64)
+    vault.then(403, '{"errors":["permission denied"]}' + " " * 100)
+    with pytest.raises(VaultResponseError, match="403 Forbidden: permission denied"):
+        make_client().read("a")
 
 
 @pytest.mark.parametrize("method", ["read", "list", "delete", "write"])

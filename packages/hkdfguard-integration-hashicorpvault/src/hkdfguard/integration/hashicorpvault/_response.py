@@ -306,8 +306,10 @@ def read_response[T](body: memoryview, token_protector: DataProtector, reader: C
 
 def response_error(status: int, body: memoryview, method: str, url: str) -> VaultResponseError:
     """The error a refusal is reported as: the errors ``body`` lists (:func:`read_errors`); failing
-    those, the body itself."""
-    errors = read_errors(body)
+    those, the body itself. Neither goes past its first :data:`MAX_ERROR_BODY_LENGTH` bytes: give it
+    one more than that, if there are more, to have the message say so."""
+    with body[:MAX_ERROR_BODY_LENGTH] as read:
+        errors = read_errors(read)
     if errors:
         return VaultResponseError(describe_status(status, errors, ", "), status, errors, None, method, url)
     # Only as much of a body that isn't Vault's errors as any refusal could need: a proxy's page, say.
@@ -318,7 +320,7 @@ def response_error(status: int, body: memoryview, method: str, url: str) -> Vaul
     elif len(raw) == len(body):
         message = f"{describe_status(status, None)}: the response isn't Vault's error list ({len(raw)} bytes, in raw_response_bytes)"
     else:
-        message = (f"{describe_status(status, None)}: the response isn't Vault's error list ({len(body)} bytes, the first {len(raw)} "
+        message = (f"{describe_status(status, None)}: the response isn't Vault's error list (more than {len(raw)} bytes, the first {len(raw)} "
                    "in raw_response_bytes)")
     return VaultResponseError(message, status, [], raw, method, url)
 

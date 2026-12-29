@@ -24,7 +24,15 @@ from hkdfguard.abstractions import ArrayUtility, DataProtector
 from hkdfguard.diagnostics import REDACTED_NAME, HkdfGuardTelemetry
 from hkdfguard.integration.hashicorpvault._connection import check_secret_path_after_mount, check_secrets_mount_path, is_loopback, parse_address
 from hkdfguard.integration.hashicorpvault._duration import format_go_duration
-from hkdfguard.integration.hashicorpvault._errors import VaultJsonError, VaultRedirectError, VaultRequestError, reason_phrase, without_query
+from hkdfguard.integration.hashicorpvault._errors import (
+    MAX_ERROR_BODY_LENGTH,
+    VaultJsonError,
+    VaultRedirectError,
+    VaultRequestError,
+    VaultResponseError,
+    reason_phrase,
+    without_query,
+)
 from hkdfguard.integration.hashicorpvault._generated import VaultApis
 from hkdfguard.integration.hashicorpvault._http import (
     NAMESPACE_HEADER,
@@ -34,6 +42,7 @@ from hkdfguard.integration.hashicorpvault._http import (
     VaultConnector,
     decrypt_token,
     put_token,
+    read_body,
     set_remaining,
 )
 from hkdfguard.integration.hashicorpvault._json import JsonValue, JsonWriter, SecureBuffer
@@ -208,7 +217,7 @@ class VaultClient(VaultApis):
     """The largest response body read, in bytes - Vault's own default limit on a request
     (max_request_size) - so a server or proxy answering without end can't exhaust memory. A larger
     response fails with :class:`VaultJsonError`, having read no more than one byte past it;
-    :meth:`read_raw` streams a body without this limit."""
+    :meth:`read_raw` streams a body without this limit. Of a refusal, at most 64 KiB is read."""
 
     def __init__(self, token_protector: DataProtector, options: VaultClientOptions | None = None, logger: logging.Logger | None = None) -> None:
         """:param token_protector: protects and decrypts tokens: a protector on the key ring,
@@ -626,24 +635,36 @@ class VaultClient(VaultApis):
         try:
             lost = f"The connection was lost during Vault's response to {sent.request.method} {without_query(sent.request.url)}."
             body_stream = DeadlineBody(sent.response, sent.sock, deadline, _DeadlineExceededError, lost_message=lost, abandon=abandon)
+            # sys/health answers 429, 472, 473, 501 and 503 with the health status itself.
+            # Only 2xx is success: a 3xx that isn't a redirect to follow or refuse (303, 304,
+            # 308 - a proxy's, Vault sends none) would otherwise read as a write that was made.
+            status = sent.response.status
+            if not 200 <= status <= 299 and path != _HEALTH_PATH:
+                raise self._refusal(sent, body_stream)
             length = sent.response.length
             if length is not None and length > self.MAX_RESPONSE_LENGTH:
                 raise VaultJsonError(f"Vault's response is {length} bytes, more than the {self.MAX_RESPONSE_LENGTH} this client reads.")
             with SecureBuffer(length or 0) as content:
                 content.read_from(body_stream.readinto, self.MAX_RESPONSE_LENGTH)
-                # sys/health answers 429, 472, 473, 501 and 503 with the health status itself.
-                # Only 2xx is success: a 3xx that isn't a redirect to follow or refuse (303, 304,
-                # 308 - a proxy's, Vault sends none) would otherwise read as a write that was made.
-                status = sent.response.status
                 with content.view() as view:
-                    if not 200 <= status <= 299 and path != _HEALTH_PATH:
-                        raise response_error(status, view, sent.request.method, sent.request.url)
                     self._redact_tokens(view, sent, modifiers, deadline, abandon)
                     return read_response(view, self._token_protector, reader, lambda: _check_deadline(deadline, abandon))
         finally:
             abandon.track(None)
             sent.response.close()
             sent.connection.close()
+
+    @staticmethod
+    def _refusal(sent: _Sent, body: DeadlineBody) -> VaultResponseError:
+        # No more of a refusal is read than its errors could need: Vault's are a few hundred bytes, and
+        # parsing a long one could outlast the deadline.
+        buffer = bytearray(MAX_ERROR_BODY_LENGTH + 1)
+        try:
+            length = read_body(body, buffer)
+            with memoryview(buffer) as whole, whole[:length] as view:
+                return response_error(sent.response.status, view, sent.request.method, sent.request.url)
+        finally:
+            ArrayUtility.zero_memory(buffer)
 
     def _redact_tokens(self, body: memoryview, sent: _Sent, modifiers: _Modifiers, deadline: float, abandon: Abandon) -> None:
         # Overwrites with '*', in place and before the body is parsed, every data.id string in a token
