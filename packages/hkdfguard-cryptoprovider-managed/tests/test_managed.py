@@ -959,6 +959,36 @@ def test_pipeline_close_zeroes_the_dek_the_session_key_and_the_base64_and_refuse
         protector.get_key_as_base64()
 
 
+def test_budget_refuses_a_forked_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    budget = EncryptionBudget()
+    pid = os.getpid()
+    monkeypatch.setattr(os, "getpid", lambda: pid + 1)
+    with pytest.raises(RuntimeError, match=f"made in process {pid}, and this is {pid + 1}, a fork of it"):
+        budget.consume()
+    monkeypatch.undo()
+    assert budget.count == 0
+    budget.consume()
+
+
+@pytest.mark.parametrize(("version", "error"), [(2**31, ValueError), (-(2**31) - 1, ValueError), ("1", TypeError), (1.0, TypeError), (None, TypeError),
+                                                (True, TypeError)])
+def test_pipeline_refuses_a_key_version_no_host_could_read_and_zeroes_the_dek(version: object, error: type[Exception]) -> None:
+    with pytest.raises(error, match="key_version must be"):
+        PipelineDataProtector(TestFormatProvider(), version)  # type: ignore[arg-type]
+    dek = bytearray(os.urandom(32))
+    with pytest.raises(error, match="key_version must be"):
+        PipelineDataProtector._with_dek(TestFormatProvider(), version, dek)  # type: ignore[arg-type]
+    assert dek == bytearray(32)
+
+
+def test_pipeline_refuses_text_with_an_unpaired_surrogate_without_quoting_it() -> None:
+    with pipeline() as protector:
+        with pytest.raises(ValueError, match="unpaired surrogate") as raised:
+            protector.encrypt("pass\ud800word", ID)
+        assert "pass" not in str(raised.value)
+        assert protector.encryption_count == 0
+
+
 def test_pipeline_requires_a_format_provider() -> None:
     with pytest.raises(TypeError):
         PipelineDataProtector(None, VERSION)  # type: ignore[arg-type]

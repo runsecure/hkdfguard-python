@@ -9,6 +9,14 @@ location named must be where only root could have put it: checked from ``/``, as
 :meth:`TrustedFile.require_root_controlled <hkdfguard.securefile.TrustedFile.require_root_controlled>`
 checks it. A location that doesn't exist yet passes when only root could create it.
 
+**What this can't do.** ``ssl`` loads OpenSSL, and OpenSSL reads its configuration, before any code
+here can run: a hostile ``OPENSSL_CONF`` or ``LD_PRELOAD`` present when the process started has already
+run what it names. Refusing then stops a key being used in such a process; it doesn't undo it.
+Nothing here is checked for a certificate that uses no provider. The environment a service starts with
+is for its service manager to control. Three are checked: the one the process started with, the one it had when this module was
+imported - a value set and removed again before a provider is asked for was still there to be read -
+and the current one.
+
 The policy takes the variables' values and the check as arguments, so it is tested on every platform."""
 
 from __future__ import annotations
@@ -163,9 +171,12 @@ def _read_proc_environ() -> bytes | None:
 # Read at import too: a process that makes itself non-dumpable later can no longer open it.
 _IMPORT_TIME_ENVIRONMENT: Final = _read_proc_environ() if sys.platform.startswith("linux") else None
 
+# What Python had set by then: os.environ's changes reach getenv, but not /proc/self/environ.
+_IMPORT_TIME_VALUES: Final = {name: value for name in VARIABLES if (value := os.environ.get(name)) is not None}
+
 
 def verify_process_environment() -> None:
-    """Checks this process's environment, as it started and as it is now.
+    """Checks this process's environment, as it started, as it was at import and as it is now.
 
     :raises PermissionError: a location isn't root's alone, or (on Linux) the environment the
         process started with can't be read
@@ -177,4 +188,7 @@ def verify_process_environment() -> None:
             raise PermissionError("/proc/self/environ can't be read - the process is not dumpable, or /proc isn't mounted - so the "
                                   "environment OpenSSL and the dynamic linker read at startup can't be checked; refusing to load an "
                                   "OpenSSL provider. Load the certificate before making the process non-dumpable.")
-    verify(read_environment(os.environ.get, initial), _resolve)
+    values = read_environment(os.environ.get, initial)
+    for name, found in read_environment(_IMPORT_TIME_VALUES.get, None).items():
+        values[name] += (value for value in found if value not in values[name])
+    verify(values, _resolve)

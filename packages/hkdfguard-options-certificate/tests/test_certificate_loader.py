@@ -9,6 +9,7 @@ import re
 import shutil
 import ssl
 import sys
+import tempfile
 import threading
 from collections.abc import Iterator
 from datetime import timedelta
@@ -669,3 +670,20 @@ def test_the_private_directory_is_the_accounts_alone_and_is_removed() -> None:
             assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert not os.path.exists(directory.path)
     assert leftover_directories() == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_a_temporary_folder_others_could_change_is_refused_before_anything_is_written(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from hkdfguard.options.certificate._private_files import private_directory
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    monkeypatch.setattr(tempfile, "tempdir", str(shared))
+    with pytest.raises(PermissionError, match=r"^The temporary folder can't be used: .*writable by every user.*Set TMPDIR"), private_directory():
+        pass
+    assert list(shared.iterdir()) == []
+
+    shared.chmod(0o700)
+    with private_directory() as directory:
+        assert Path(directory.path).parent == shared

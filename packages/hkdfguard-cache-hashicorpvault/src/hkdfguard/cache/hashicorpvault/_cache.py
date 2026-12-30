@@ -18,6 +18,7 @@ from hkdfguard.integration.hashicorpvault import (
     VaultTokenProvider,
     api_base,
     check_connection_options,
+    check_secret_path_after_mount,
     is_valid_path,
 )
 from hkdfguard.integration.hashicorpvault._errors import MAX_ERROR_BODY_LENGTH, describe_status, is_not_found, read_errors
@@ -40,7 +41,10 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
     object or array value isn't cached. Paths are matched exactly, as Vault matches them, and so are
     keys. A path that isn't one - segments of ASCII letters, digits, ``-``, ``_`` and ``.``, no
     segment ``.`` or ``..``, at most :attr:`MAX_SECRET_NAME_LENGTH` characters, such as the
-    configuration path ``ConnectionStrings:Admin`` - is reported missing without a call.
+    configuration path ``ConnectionStrings:Admin`` - is reported missing without a call. With KV
+    version 1, whose secrets' paths go straight after the mount path, one with a segment ``sys``,
+    ``auth`` or ``identity`` raises ``ValueError``: it could call Vault's own API
+    (:attr:`~HashiCorpVaultSecretCacheOptions.allow_reserved_mount_segments`).
 
     A secret that doesn't exist (404 with an empty error list, as Vault answers), whose latest version is
     deleted or destroyed, or that has no such key, or whose value there is empty or isn't cached, is
@@ -115,7 +119,8 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
         :raises TypeError: ``address``, ``token_provider``, ``token_protector`` or ``key_ring`` is
             ``None``, or an option is of the wrong type
         :raises ValueError: ``address`` isn't https (or http on loopback), or holds credentials, a
-            query or a fragment; or the mount path, default key or namespace isn't one; or the
+            query or a fragment; or the mount path, default key or namespace isn't one, or the mount
+            path is Vault's own API; or the
             timeout isn't positive, the retry count isn't 3-10 or the retry delay isn't zero to 10
             seconds
         """
@@ -128,8 +133,8 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
         super().__init__(key_ring, SecretNameMatching.EXACT, logger, miss_lifetime=miss_lifetime, clock=clock)
         if options is None:
             options = HashiCorpVaultSecretCacheOptions()
-        https, host, port, v1_path = api_base(address)
         _check(options)
+        https, host, port, v1_path = api_base(address, require_https=options.require_https)
 
         self._token_provider = token_provider
         self._token_protector = token_protector
@@ -149,6 +154,8 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
             self._read_base = f"{v1_path}{options.mount_path}/"
             self._data_path = ("data",)
             self._envelope_path = ("data",)
+        # KV version 2 puts "data" between the mount path and the secret's.
+        self._allow_reserved = options.kv_version is VaultKvVersion.V2 or options.allow_reserved_mount_segments
         self._connector = VaultConnector(https, host, port, options.timeout, options.ssl_context, options.tls, logger=self._logger)
         self._closed = False
 
@@ -181,11 +188,13 @@ class HashiCorpVaultSecretCache(RemoteSecretCache):
 
     def _fetch(self, name: str, value: SecretValueSink) -> None:
         self._ensure_open()
+        check_secret_path_after_mount(name, allow_reserved_nested_segments=self._allow_reserved)
         # Asked for once per fetch; a provider's failure is its own to retry, so isn't retried here.
         self._read_with_retries(name, get_token_within(self._token_provider, self._timeout), value, _abandon())
 
     async def _fetch_async(self, name: str, value: SecretValueSink) -> None:
         self._ensure_open()
+        check_secret_path_after_mount(name, allow_reserved_nested_segments=self._allow_reserved)
         protected_token = await get_token_within_async(self._token_provider, self._timeout)
         abandon = _abandon()
         try:

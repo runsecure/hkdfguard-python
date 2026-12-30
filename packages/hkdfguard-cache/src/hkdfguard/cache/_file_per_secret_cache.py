@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import timedelta
 from typing import Final
 
 from hkdfguard.abstractions import (
@@ -60,8 +63,10 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     not starting with ``.`` (see :meth:`is_valid_name`), so it can never reach outside the folder. Any
     other name, a missing file, a missing folder and an empty file are all reported missing - decrypt
     returns 0 - so the cache can sit in a :class:`ProtectedCacheCollection
-    <hkdfguard.cache.ProtectedCacheCollection>` beside sources with other naming rules. A missing
-    secret isn't remembered: its file is looked for again on the next lookup. Names match ignoring
+    <hkdfguard.cache.ProtectedCacheCollection>` beside sources with other naming rules. The folder's
+    listing is kept for :attr:`LISTING_LIFETIME`, so repeated lookups of names it doesn't hold don't list
+    it each time. A file added since is found at once by the name it is spelled with, and within that
+    time by any other spelling. Names match ignoring
     ASCII case on every platform, as the binding does: ``DB-PASSWORD`` finds the file
     ``db-password``, on Linux too, and every spelling shares one cached value. A file longer than
     :attr:`MAX_FILE_LENGTH` bytes is refused with a
@@ -90,6 +95,9 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
 
     MAX_FILE_LENGTH: Final = 64 * 1024
     """The longest file, in bytes, that is read: room for a formatted secret of about 48 KB."""
+
+    LISTING_LIFETIME: Final = timedelta(seconds=5)
+    """How long the folder's listing is used before it is listed again."""
 
     def __init__(self, folder_path: str | os.PathLike[str], trust: KeyFileTrust, key_ring: KeyRing, format_provider: EncryptedFormatProvider,
                  logger: logging.Logger | None = None) -> None:
@@ -131,6 +139,11 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         # name is spelled.
         self._values: dict[str, KeyTrackingValue] = {}
         self._lock = threading.Lock()
+        # The folder's entries by their name in lower case, and when they were listed.
+        self._listing: dict[str, list[str]] | None = None
+        self._listed_at = 0.0
+        self._listing_lock = threading.Lock()
+        self._clock = time.monotonic  # tests move it
 
     @property
     def folder_path(self) -> str:
@@ -266,15 +279,28 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         # exactly can hold, authenticate as each other, so neither is read. Only names are listed
         # here; whether the file is trusted is for the read to decide.
         folded = _ascii_lower(name)
-        try:
-            entries = os.listdir(self._folder_path)
-        except FileNotFoundError:
-            return None
-        matches = sorted(entry for entry in entries if _ascii_lower(entry) == folded)
+        matches = self._list().get(folded, [])
+        if len(matches) > 1 or (name not in matches and os.path.lexists(os.path.join(self._folder_path, name))):
+            # Added since the folder was listed; or two files, of which one may have been removed since.
+            matches = self._list(refresh=True).get(folded, [])
         if len(matches) > 1:
             raise PermissionError(f"The secrets folder holds {len(matches)} files named {name!r} ignoring case ({', '.join(map(repr, matches))}): "
                                   "names differing only in case authenticate as each other, so none of them is read. Remove all but one.")
         return matches[0] if matches else None
+
+    def _list(self, *, refresh: bool = False) -> dict[str, list[str]]:
+        # The folder's entries, each spelling of a name under that name in lower case; listed again once
+        # LISTING_LIFETIME has passed. Listed under the lock, so misses arriving together list it once.
+        with self._listing_lock:
+            now = self._clock()
+            if refresh or self._listing is None or now - self._listed_at >= self.LISTING_LIFETIME.total_seconds():
+                listing: dict[str, list[str]] = {}
+                with contextlib.suppress(FileNotFoundError):  # no folder holds no files
+                    for entry in sorted(os.listdir(self._folder_path)):
+                        listing.setdefault(_ascii_lower(entry), []).append(entry)
+                self._listing = listing
+                self._listed_at = now
+            return self._listing
 
     def _authenticate(self, name: str, value: KeyTrackingValue) -> None:
         # Decrypts value once into a buffer that is zeroed at once, so only a value that authenticates

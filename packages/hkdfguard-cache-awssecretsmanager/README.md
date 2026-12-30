@@ -61,7 +61,8 @@ recorder if something enables it.
 The client is the application's: create it with `boto3.client("secretsmanager")` or
 `botocore.session.get_session().create_client("secretsmanager")` (either is a botocore client), keep
 it for as long as anything uses the cache, and close it. The cache never closes it, and changes
-nothing on it but registering that handler, once however many caches share the client. A client
+nothing on it but registering that handler, once however many caches share the client. A client with a
+plain http endpoint anywhere but this machine, or made with `verify=False`, is refused with `ValueError`. A client
 whose responses never reach the endpoint - a `botocore.stub.Stubber`, say - is refused with
 `RuntimeError` rather than read, since its value would already be a `str`.
 

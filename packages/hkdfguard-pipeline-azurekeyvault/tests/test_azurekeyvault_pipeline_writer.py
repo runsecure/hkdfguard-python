@@ -17,7 +17,7 @@ import pytest
 import requests
 import urllib3
 from azure.core.credentials import AccessToken
-from azure.core.exceptions import HttpResponseError
+from azure.core.exceptions import HttpResponseError, ServiceRequestError
 from azure.core.pipeline import PipelineRequest, PipelineResponse
 from azure.core.pipeline.policies import SansIOHTTPPolicy
 from azure.core.pipeline.transport import RequestsTransport
@@ -29,7 +29,7 @@ from hkdfguard.cache import InvalidSecretDataError
 from hkdfguard.pipeline.azurekeyvault import AzureKeyVaultSecretPipelineWriter
 from hkdfguard.pipeline.azurekeyvault._capture import CAPTURE_OPTION, MAX_ERROR_BODY_LENGTH
 from pipeline_test_support import SecretPipelineWriterContract
-from requests.adapters import BaseAdapter
+from requests.adapters import BaseAdapter, HTTPAdapter
 
 VAULT = "https://hkdfguard-test.vault.azure.net"
 TOKEN = "stub-token"
@@ -298,6 +298,26 @@ class TestAzureKeyVaultSecretPipelineWriter(SecretPipelineWriterContract):
         assert not writer.is_valid_secret_name("a" * (writer.MAX_SECRET_NAME_LENGTH + 1))
         assert not writer.is_valid_secret_name("")
         assert not writer.is_valid_secret_name(None)
+
+    def test_the_environments_proxy_and_certificates_are_used_only_when_asked_for(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Whoever sets the environment could otherwise put their own host between the pipeline and the vault.
+        for variable in ("HTTPS_PROXY", "https_proxy"):
+            monkeypatch.setenv(variable, "http://proxy.example:3128")
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", __file__)
+        for variable in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(variable, raising=False)
+        sent: list[tuple[str | None, object]] = []
+
+        def send(adapter: HTTPAdapter, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+            sent.append((kwargs["proxies"].get("https"), kwargs["verify"]))
+            raise requests.ConnectionError("not sent")
+
+        monkeypatch.setattr(HTTPAdapter, "send", send)
+        for options in ({}, {"use_env_settings": True}, {"proxies": {"https": "http://chosen.example:3128"}}):
+            with (AzureKeyVaultSecretPipelineWriter(VAULT, Credential(), self.protector, ["Item"], client_options={"retry_total": 0, **options}) as writer,
+                  pytest.raises(ServiceRequestError)):
+                writer.pull_secrets()
+        assert sent == [(None, True), ("http://proxy.example:3128", __file__), ("http://chosen.example:3128", True)]
 
     def test_the_constructor_checks_the_vault_credential_and_options(self) -> None:
         with pytest.raises(TypeError):

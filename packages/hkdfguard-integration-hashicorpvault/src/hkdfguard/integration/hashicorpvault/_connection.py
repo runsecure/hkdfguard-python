@@ -10,7 +10,7 @@ from collections.abc import Buffer, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import ClassVar, Final
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from hkdfguard.integration.hashicorpvault._tls import VaultTlsOptions, check_tls_options
 
@@ -75,8 +75,9 @@ class VaultConnectionOptions:
     ssl_context: ssl.SSLContext | None = None
     """The TLS settings of every https request, e.g. a context trusting a private CA
     (``ssl.create_default_context(cafile=...)``) or presenting a client certificate. ``None`` (the
-    default) for ``ssl.create_default_context()``: the system's trust store, with certificate and host
-    name verification. Unused for an http address. Not with :attr:`tls`. Used as given, not copied:
+    default) for the system's trust store, with certificate and host name verification. Refused if it
+    logs its keys (``keylog_filename``, which ``ssl.create_default_context`` sets from
+    SSLKEYLOGFILE). Unused for an http address. Not with :attr:`tls`. Used as given, not copied:
     each request connects with it, so a later change to it applies to the next request."""
 
     tls: VaultTlsOptions | None = None
@@ -86,6 +87,18 @@ class VaultConnectionOptions:
     integration's constructor. ``None`` (the default) for :attr:`ssl_context`'s default. Not with
     :attr:`ssl_context`."""
 
+    require_https: bool = False
+    """Refuses an http address even on loopback, where a local Vault Agent or dev server may otherwise
+    be reached without TLS. Set it where Vault is always reached over https, so a changed address
+    can't send tokens to whatever listens on this machine."""
+
+    allow_reserved_mount_segments: bool = False
+    """Allows ``sys``, ``auth`` and ``identity`` after the first segment of :attr:`mount_path`, as in
+    ``"team/sys"``, for an engine really mounted there. Off, since Vault Enterprise and HCP Vault
+    take a namespace as a path prefix: ``"admin/sys"`` is namespace admin's sys API. A first
+    segment of ``sys``, ``auth`` or ``identity`` is still refused regardless (:func:`check_secrets_mount_path`). With KV version 1 it also lets a
+    secret's path hold one (:func:`check_secret_path_after_mount`)."""
+
 
 def check_connection_options(options: VaultConnectionOptions) -> None:
     """Refuses connection options no integration accepts.
@@ -93,6 +106,7 @@ def check_connection_options(options: VaultConnectionOptions) -> None:
     :raises TypeError: ``options`` isn't :class:`VaultConnectionOptions`, or holds a value of the
         wrong type
     :raises ValueError: a mount path or namespace that isn't a Vault path (:func:`is_valid_path`), a
+        mount path that is Vault's own API (:func:`check_secrets_mount_path`), a
         timeout that isn't positive, a retry count or delay out of range, or both ``ssl_context`` and
         ``tls``
     """
@@ -102,9 +116,12 @@ def check_connection_options(options: VaultConnectionOptions) -> None:
         raise TypeError("timeout and retry_delay must be timedeltas.")
     if not isinstance(options.retry_count, int) or isinstance(options.retry_count, bool):
         raise TypeError("retry_count must be an int.")
+    if not isinstance(options.require_https, bool) or not isinstance(options.allow_reserved_mount_segments, bool):
+        raise TypeError("require_https and allow_reserved_mount_segments must be bools.")
     check_tls_options(options.ssl_context, options.tls)
     if not is_valid_path(options.mount_path):
         raise ValueError(f"The mount path '{options.mount_path}' isn't a Vault path.")
+    check_secrets_mount_path(options.mount_path, allow_reserved_nested_segments=options.allow_reserved_mount_segments)
     if options.namespace is not None and not is_valid_path(options.namespace):
         raise ValueError(f"The namespace '{options.namespace}' isn't a Vault path.")
     if options.timeout <= timedelta(0):
@@ -115,25 +132,76 @@ def check_connection_options(options: VaultConnectionOptions) -> None:
         raise ValueError(f"The retry delay must be zero to {MAX_RETRY_DELAY}; it is {options.retry_delay}.")
 
 
-def api_base(address: str) -> tuple[bool, str, int | None, str]:
+RESERVED_MOUNT_SEGMENTS: Final = frozenset({"sys", "auth", "identity"})
+"""What Vault itself serves directly under /v1/, and under each namespace's path: never where a
+secrets engine is mounted."""
+
+
+def check_secrets_mount_path(mount_path: str, *, allow_reserved_nested_segments: bool = False) -> None:
+    """Refuses a secrets engine's mount path that holds ``sys``, ``auth`` or ``identity`` as one of its
+    ``/``-separated segments, ignoring ASCII case. Those are Vault's own APIs, at the top level and
+    under every namespace: a KV read with the mount path ``admin/sys`` calls namespace admin's sys
+    API. A mount path often comes from configuration; this keeps what it can reach to secrets
+    engines. It doesn't stop one engine's method being sent to another engine.
+
+    :param allow_reserved_nested_segments: allow them after the first segment, which is refused regardless
+    :raises ValueError: the mount path holds one where it may not
+    """
+    first = True
+    # Vault decodes the path before it routes it.
+    for segment in filter(None, unquote(mount_path).split("/")):
+        if _is_reserved(segment) and (first or not allow_reserved_nested_segments):
+            where, remedy = ("", ".") if first else (" under a namespace", "; set allow_reserved_mount_segments if an engine really is mounted there.")
+            raise ValueError(f"The mount path {mount_path[:256]!r} has the segment '{segment}', which is Vault's own API{where} and never where a "
+                             f"secrets engine is mounted{remedy}")
+        first = False
+
+
+def is_allowed_secret_path_after_mount(path: str, *, allow_reserved_nested_segments: bool = False) -> bool:
+    """Whether ``path``, a secret's path that goes straight after its engine's mount path, as a KV version 1
+    path does, may be sent: not if one of its segments is ``sys``, ``auth`` or ``identity``. When the
+    mount path is really a namespace, mount path ``admin`` and path ``sys/policies/acl/x`` call
+    namespace admin's sys API, whatever :func:`check_secrets_mount_path` made of ``admin``."""
+    return allow_reserved_nested_segments or not any(map(_is_reserved, unquote(path).split("/")))
+
+
+def check_secret_path_after_mount(path: str, *, allow_reserved_nested_segments: bool = False) -> None:
+    """Refuses a path :func:`is_allowed_secret_path_after_mount` doesn't allow.
+
+    :raises ValueError: a segment of it is ``sys``, ``auth`` or ``identity``, and that isn't allowed
+    """
+    if not is_allowed_secret_path_after_mount(path, allow_reserved_nested_segments=allow_reserved_nested_segments):
+        raise ValueError("The secret's path has a segment that is Vault's own API (sys, auth or identity), which it calls if what comes before it is "
+                         "a namespace; set allow_reserved_mount_segments if the mount path really is a secrets engine.")
+
+
+def _is_reserved(segment: str) -> bool:
+    return segment.isascii() and segment.lower() in RESERVED_MOUNT_SEGMENTS
+
+
+def api_base(address: str, *, require_https: bool = False) -> tuple[bool, str, int | None, str]:
     """Whether Vault's address is https, its host and port, and the path of /v1/ under it.
 
+    :param require_https: see :func:`parse_address`
     :raises TypeError: ``address`` isn't a ``str``
     :raises ValueError: see :func:`parse_address`
     """
-    https, host, port, prefix = parse_address(address)
+    https, host, port, prefix = parse_address(address, require_https=require_https)
     return https, host, port, prefix + "/v1/"
 
 
-def parse_address(address: str, *, allow_unencrypted_http: bool | None = None) -> tuple[bool, str, int | None, str]:
+def parse_address(address: str, *, allow_unencrypted_http: bool | None = None,
+                  require_https: bool = False) -> tuple[bool, str, int | None, str]:
     """Whether Vault's address is https, its host and port, and its path with no trailing '/' - the
     prefix of every request's path (Vault behind a reverse proxy).
 
     :param allow_unencrypted_http: ``True`` allows http anywhere, not only on loopback; ``None`` for
         a caller with no such option, which the refusal then doesn't mention
+    :param require_https: ``True`` refuses http even on loopback
     :raises TypeError: ``address`` isn't a ``str``
     :raises ValueError: ``address`` is a unix socket or isn't absolute, would send tokens in the
-        clear (http anywhere but loopback, unless allowed), or holds credentials, a query or a fragment
+        clear (http anywhere but loopback, unless allowed), is http with ``require_https``, or holds
+        credentials, a query or a fragment
     """
     if not isinstance(address, str):
         raise TypeError("address must be a str.")
@@ -150,6 +218,8 @@ def parse_address(address: str, *, allow_unencrypted_http: bool | None = None) -
     if not scheme or not parts.netloc or not host:
         raise ValueError(f"Vault's address {redacted(address)} isn't absolute, e.g. https://vault.example.com:8200.")
 
+    if scheme != "https" and require_https:
+        raise ValueError(f"Vault's address {redacted(address)} must be https: require_https is set.")
     if scheme != "https" and not (scheme == "http" and (allow_unencrypted_http or is_loopback(host))):
         option = "" if allow_unencrypted_http is None else ", or with allow_unencrypted_http"
         raise ValueError(f"Vault's address {redacted(address)} must be https; http is allowed only on a loopback address (a local Vault Agent or "
@@ -212,8 +282,8 @@ def is_loopback(host: str, resolve: Callable[[str], list[str]] | None = None) ->
     """Whether ``host`` is on this machine, so plain http may carry a token to it: an IP literal on
     the loopback network (127.0.0.0/8, ::1), or ``localhost`` when it resolves only to loopback
     addresses. The name alone isn't enough: a hosts file entry, or DNS where the name isn't in it,
-    could send it anywhere. No other name is resolved. The connection resolves the name again, so
-    an IP address is the surer choice.
+    could send it anywhere. No other name is resolved. The connection resolves the name again, and
+    checks the address it reached (:class:`VaultConnector`).
 
     :param resolve: the addresses a name resolves to; :func:`socket.getaddrinfo`'s, but for tests
     """
@@ -229,6 +299,16 @@ def is_loopback(host: str, resolve: Callable[[str], list[str]] | None = None) ->
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def is_loopback_address(address: str) -> bool:
+    """Whether ``address``, an IP address as a socket gives it, is on the loopback network."""
+    try:
+        parsed = ipaddress.ip_address(address.partition("%")[0])
+    except ValueError:
+        return False
+    mapped = parsed.ipv4_mapped if isinstance(parsed, ipaddress.IPv6Address) else None
+    return (mapped or parsed).is_loopback
 
 
 def _resolve(host: str) -> list[str]:

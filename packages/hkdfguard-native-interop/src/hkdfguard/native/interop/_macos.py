@@ -65,8 +65,11 @@ class MacOsNativeLibraryLoader:
     """Loads the macOS native library from one of its two install locations and nowhere else.
 
     1. **Location.** The system install, :attr:`SYSTEM_DIRECTORY`, whenever it exists; the per-user
-       install, ``~/.hkdfguard/v1``, only when there is no system install - and never as a fallback
-       when the system install fails a check or merely can't be examined. The home folder comes from
+       install, ``~/.hkdfguard/v1``, only when there is no system install and the process has called
+       :func:`~hkdfguard.native.interop.allow_mac_user_install` - and never as a fallback when the
+       system install fails a check or merely can't be examined. Anything running as the user can
+       replace a file in their home folder between the checks and the load, or put a genuine but
+       older release there, so a process has to ask for it. The home folder comes from
        the account database (``getpwuid``), never ``$HOME``, so whoever sets the process's environment
        can't choose where the library is loaded from.
     2. **Path integrity.** No component from the file up to / may be a symbolic link, or writable by
@@ -133,6 +136,22 @@ class MacOsNativeLibraryLoader:
 
     _lock: ClassVar = threading.Lock()
     _library: ClassVar[Any] = None
+    _user_install_allowed: ClassVar[bool] = False
+
+    @classmethod
+    def allow_user_install(cls) -> None:
+        """Lets :meth:`load` use the per-user install when there is no system-wide one: see
+        :func:`~hkdfguard.native.interop.allow_mac_user_install`.
+
+        :raises RuntimeError: the library is already loaded, and this wasn't called before
+        """
+        with cls._lock:
+            if cls._user_install_allowed:
+                return
+            if cls._library is not None:
+                raise RuntimeError("The HkdfGuard native library is already loaded: call allow_mac_user_install() before the library is first "
+                                   "used (the first key opened, or NativeProcessHardening).")
+            cls._user_install_allowed = True
 
     @classmethod
     def system_path(cls) -> str:
@@ -156,7 +175,7 @@ class MacOsNativeLibraryLoader:
             cls.require_supported_platform(CpuArchitecture.current(), platform.mac_ver()[0])
             # First: the signature check below loads CoreFoundation and Security.
             cls.refuse_dyld_variables(os.environ)
-            choice = cls.choose_path(probe, cls.home_from_account(_account_home()))
+            choice = cls.choose_path(probe, cls.home_from_account(_account_home()), cls._user_install_allowed)
             owners = [0] if choice.is_system else [0, os.geteuid()]  # type: ignore[attr-defined,unused-ignore]
             verified = cls.verify_location(choice.path, UnixFileStatus.of, owners)
             cls.verify_signature(choice.path, _check_code_signature)
@@ -371,11 +390,12 @@ class MacOsNativeLibraryLoader:
                                          f"this is macOS {os_version}.")
 
     @classmethod
-    def choose_path(cls, probe: Callable[[str], int], home_directory: str) -> PathChoice:
-        """The system install if it exists, otherwise the user install. ``probe`` returns lstat's
+    def choose_path(cls, probe: Callable[[str], int], home_directory: str, allow_user_install: bool) -> PathChoice:
+        """The system install if it exists, otherwise - only with ``allow_user_install`` - the user
+        install if that does. ``probe`` returns lstat's
         errno for a path (0 if it exists), so "can't look" is never mistaken for "not there".
 
-        :raises NativeLibraryNotFoundError: neither exists
+        :raises NativeLibraryNotFoundError: neither exists, or only the user install does and it isn't allowed
         :raises PermissionError: an install location could not be examined
         """
         if cls._is_present(cls.system_path(), probe, "system-wide"):
@@ -383,11 +403,24 @@ class MacOsNativeLibraryLoader:
 
         user = cls.user_path(home_directory)
         # Only an absolute home: a relative one would resolve against the working directory.
-        if home_directory.startswith("/") and cls._is_present(user, probe, "per-user"):
+        has_home = home_directory.startswith("/")
+        if not allow_user_install:
+            # Looked at only to say why it isn't used; whatever the probe reports, it is never loaded.
+            if has_home and probe(user) == 0:
+                raise NativeLibraryNotFoundError(
+                    f"The HkdfGuard native library is not installed system-wide, at '{cls.system_path()}'. There is a per-user copy at '{user}', "
+                    "but it is not loaded: anything running as this user could replace it between its verification and its loading. Install the "
+                    "native package system-wide. (On a developer's own machine only, call hkdfguard.native.interop.allow_mac_user_install() "
+                    "before the library is first used.)")
+            raise NativeLibraryNotFoundError(f"The HkdfGuard native library is not installed. Install it system-wide, at '{cls.system_path()}'; "
+                                             "it is never loaded from anywhere else.")
+
+        if has_home and cls._is_present(user, probe, "per-user"):
             return PathChoice(user, False)
 
         raise NativeLibraryNotFoundError(f"The HkdfGuard native library is not installed. Install it at '{cls.system_path()}' "
-                                         f"(system-wide) or '{user}' (this user); it is never loaded from anywhere else.")
+                                         f"(system-wide) or '{user}' (this user; allowed by allow_mac_user_install); it is never loaded from "
+                                         "anywhere else.")
 
     @staticmethod
     def _is_present(path: str, probe: Callable[[str], int], kind: str) -> bool:

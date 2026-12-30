@@ -11,6 +11,7 @@ from botocore.exceptions import ClientError
 from hkdfguard.abstractions import CryptographicError, KeyRing
 from hkdfguard.cache import RemoteSecretCache, SecretNameMatching, SecretValueSink
 from hkdfguard.cache.awssecretsmanager import _capture
+from hkdfguard.cache.awssecretsmanager._client_rules import check_client
 
 _NAME_PUNCTUATION: Final = frozenset("/_+=.@-")
 _NOT_FOUND: Final = "ResourceNotFoundException"
@@ -96,12 +97,15 @@ class AwsSecretsManagerSecretCache(RemoteSecretCache):
             :class:`~hkdfguard.cache.RemoteSecretCache`, as for ``clock``
         :raises TypeError: ``client`` or ``key_ring`` is ``None``, or ``client`` has no botocore
             event system (``meta.events``) to register the capture on
+        :raises ValueError: ``client``'s endpoint is plain http to anywhere but this machine, or
+            ``client`` was made with ``verify=False``
         """
         if client is None:
             raise TypeError("client must not be None.")
         events = getattr(getattr(client, "meta", None), "events", None)
         if events is None or not callable(getattr(events, "register_first", None)):
             raise TypeError("client must be a botocore client: it has no meta.events to take the secret out of each response on.")
+        check_client(client)
         super().__init__(key_ring, SecretNameMatching.EXACT, logger, miss_lifetime=miss_lifetime, clock=clock)
         self._client = client
         # Ahead of every handler already registered, so none of them sees the body before it is redacted.

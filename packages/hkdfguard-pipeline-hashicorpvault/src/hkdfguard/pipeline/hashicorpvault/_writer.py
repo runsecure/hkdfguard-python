@@ -15,6 +15,7 @@ from hkdfguard.integration.hashicorpvault import (
     VaultTokenSource,
     api_base,
     check_connection_options,
+    check_secret_path_after_mount,
     copy_token_within,
     is_valid_path,
     is_valid_token,
@@ -105,7 +106,8 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
             (with a key), one whose file name isn't one FilePerSecretCache can read, or two with the
             same file name, in any case; ``address`` isn't https (or http on loopback), or holds
             credentials, a query or a fragment; or the mount path, default key or namespace isn't
-            one, the timeout isn't positive, the retry count isn't 3-10, the retry delay isn't zero
+            one, the mount path (or, with KV version 1, a secret's path) could be Vault's own API,
+            the timeout isn't positive, the retry count isn't 3-10, the retry delay isn't zero
             to 10 seconds, or the TLS options can't be read
         """
         if address is None:
@@ -119,8 +121,8 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
         if not isinstance(options, HashiCorpVaultPipelineOptions):
             raise TypeError("options must be HashiCorpVaultPipelineOptions.")
         super().__init__(protector, secret_names, self.is_valid_secret_name, options.default_key, allow_partial=allow_partial)
-        https, host, port, v1_path = api_base(address)
         _check(options)
+        https, host, port, v1_path = api_base(address, require_https=options.require_https)
 
         self._token_source = token_source
         self._timeout = options.timeout
@@ -135,6 +137,9 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
             self._read_base = f"{v1_path}{options.mount_path}/"
             self._data_path = ("data",)
             self._envelope_path = ("data",)
+            # Straight after the mount path, where Vault's own API would be if that were a namespace.
+            for path in self._requests:
+                check_secret_path_after_mount(path, allow_reserved_nested_segments=options.allow_reserved_mount_segments)
         # Follows no redirects: one would carry X-Vault-Token wherever it points.
         self._connector = VaultConnector(https, host, port, options.timeout, options.ssl_context, options.tls)
         self._closed = False

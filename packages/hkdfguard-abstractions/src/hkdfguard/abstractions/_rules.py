@@ -27,7 +27,10 @@ class KeyVersions:
 
     @staticmethod
     def require_valid(version: int, param_name: str = "version") -> None:
-        """:raises ValueError: ``version`` is outside the signed 32-bit range"""
+        """:raises TypeError: ``version`` isn't an int
+        :raises ValueError: it is outside the signed 32-bit range"""
+        if not isinstance(version, int) or isinstance(version, bool):
+            raise TypeError(f"{param_name} must be an int; it is a {type(version).__name__}.")
         if not KeyVersions.is_valid(version):
             raise ValueError(f"{param_name} must be between {KeyVersions.MIN_VALUE} and {KeyVersions.MAX_VALUE}; it is {version}.")
 
@@ -110,7 +113,7 @@ class ProtectedConfigurationPurpose:
         :raises ValueError: ``configuration_key`` is empty or not valid UTF-16
         """
         ProtectedConfigurationPurpose._require_key(configuration_key)
-        return bytes(Utf8.encode_strict(f"{ProtectedConfigurationPurpose.PREFIX}:{ascii_upper(configuration_key)}"))
+        return bytes(Utf8.encode(f"{ProtectedConfigurationPurpose.PREFIX}:{ascii_upper(configuration_key)}"))
 
     @staticmethod
     def _require_key(configuration_key: str) -> None:

@@ -111,7 +111,7 @@ _EVERYTHING = {
 
 
 def test_from_environment_reads_every_variable(protector: DataProtector) -> None:
-    options = VaultClientOptions.from_environment(protector, _EVERYTHING, allow_insecure_from_environment=True)
+    options = VaultClientOptions.from_environment(protector, _EVERYTHING, allow_insecure_from_environment=True, allow_ca_from_environment=True)
     assert options.address == "https://agent.example.com:8100"
     assert options.request_timeout == timedelta(seconds=90)
     assert options.rate_limiter is not None and (options.rate_limiter.requests_per_second, options.rate_limiter.burst) == (2.5, 4)
@@ -132,6 +132,26 @@ def test_from_environment_turns_verification_off_only_when_the_caller_allows_it(
     assert allowed.tls is not None and allowed.tls.insecure_skip_verify is True
     kept = VaultClientOptions.from_environment(None, {"VAULT_SKIP_VERIFY": "false"})
     assert kept.tls is not None and kept.tls.insecure_skip_verify is False
+
+
+@pytest.mark.parametrize("name", ["VAULT_CACERT", "VAULT_CACERT_BYTES", "VAULT_CAPATH"])
+def test_from_environment_replaces_the_trusted_authorities_only_when_the_caller_allows_it(name: str, caplog: pytest.LogCaptureFixture) -> None:
+    with pytest.raises(ValueError, match=rf"{name} .*allow_ca_from_environment"):
+        VaultClientOptions.from_environment(None, {name: "/etc/ca"}, allow_insecure_from_environment=True)
+    assert not caplog.records
+    allowed = VaultClientOptions.from_environment(None, {name: "/etc/ca"}, allow_ca_from_environment=True)
+    assert allowed.tls is not None and not allowed.tls.allow_environment_trust_store
+    [warning] = caplog.records
+    assert warning.levelname == "WARNING" and warning.name == "hkdfguard.integration.hashicorpvault"
+    assert (getattr(warning, "event.id", None), getattr(warning, "event.name", None)) == (4, "CertificateAuthoritiesFromEnvironment")
+    assert f"({name})" in warning.getMessage() and "/etc/ca" not in warning.getMessage()
+
+
+def test_from_environment_lets_openssls_variables_replace_the_trust_store_only_when_allowed() -> None:
+    environ = {"SSL_CERT_FILE": "/etc/ca.pem"}
+    assert VaultClientOptions.from_environment(None, environ).tls is None
+    allowed = VaultClientOptions.from_environment(None, environ, allow_ca_from_environment=True)
+    assert allowed.tls is not None and allowed.tls.allow_environment_trust_store and not allowed.tls.is_empty
 
 
 def test_from_environment_with_nothing_set_is_the_defaults() -> None:

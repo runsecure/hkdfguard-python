@@ -11,6 +11,7 @@ from hkdfguard.abstractions import CryptographicError, PipelineDataProtector
 from hkdfguard.cache import ResponseBody, SecretJsonBody
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.awssecretsmanager import _capture
+from hkdfguard.pipeline.awssecretsmanager._client_rules import check_client
 
 _NAME_PUNCTUATION: Final = frozenset("/_+=.@-")
 _NOT_FOUND: Final = "ResourceNotFoundException"
@@ -96,7 +97,8 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
             comes from the environment too: ``AWS_ENDPOINT_URL`` (or
             ``AWS_ENDPOINT_URL_SECRETS_MANAGER``) or the profile's ``endpoint_url``, and its trust
             store from ``AWS_CA_BUNDLE``, so whoever sets the writer's environment chooses where its
-            credentials and secrets go. One that isn't https is refused; give a client to use one.
+            credentials and secrets go. One that isn't https is refused; a client
+            given may use http to this machine, for an emulator.
         :param allow_partial: whether the secrets a pull found may be written when it found no value
             for some of them; by default every write refuses an incomplete set
         :raises TypeError: ``protector`` or ``secret_names`` is ``None``, or ``client`` has no
@@ -104,7 +106,8 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
         :raises ValueError: ``secret_names`` is empty, or holds ``None``, a name Secrets Manager can't
             hold (with a key), one whose file name isn't one FilePerSecretCache can read, or two with
             the same file name, in any case
-        :raises ValueError: no client was given, and the endpoint configured isn't https
+        :raises ValueError: no client was given, and the endpoint configured isn't https; or the one
+            given has a plain http endpoint anywhere but this machine, or was made with ``verify=False``
         :raises botocore.exceptions.NoRegionError: no client was given, and no region is configured
         """
         super().__init__(protector, secret_names, self.is_valid_secret_name, allow_partial=allow_partial)
@@ -118,11 +121,12 @@ class AwsSecretsManagerSecretPipelineWriter(SecretPipelineWriter):
                     close()
                 # Not quoted: an endpoint URL may hold credentials.
                 raise ValueError("The Secrets Manager endpoint configured (AWS_ENDPOINT_URL, AWS_ENDPOINT_URL_SECRETS_MANAGER or the profile's "
-                                 "endpoint_url) isn't https; the writer won't send credentials or read secrets over it. Pass a client "
-                                 "to use it deliberately.")
+                                 "endpoint_url) isn't https; the writer won't send credentials or read secrets over it. For an emulator "
+                                 "on this machine, pass a client.")
         events = getattr(getattr(client, "meta", None), "events", None)
         if events is None or not callable(getattr(events, "register_first", None)):
             raise TypeError("client must be a botocore client: it has no meta.events to take the secret out of each response on.")
+        check_client(client)
         self._client = client
         self._owns_client = owns_client
         # Ahead of every handler already registered, so none of them sees the body before it is redacted.

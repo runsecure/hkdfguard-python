@@ -403,6 +403,25 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
         assert not writer.is_valid_secret_name("a" * (writer.MAX_SECRET_NAME_LENGTH + 1))
         assert not writer.is_valid_secret_name(None)
 
+    def test_loopback_http_is_refused_when_https_is_required(self) -> None:
+        with pytest.raises(ValueError, match="https"):
+            self.create(self.protector, ["item"], HashiCorpVaultPipelineOptions(require_https=True))
+
+    def test_a_path_that_could_be_vaults_own_api_is_refused(self) -> None:
+        for mount_path in ("sys", "auth/token", "identity"):
+            with pytest.raises(ValueError, match="Vault's own API"):
+                self.create(self.protector, ["item"], HashiCorpVaultPipelineOptions(mount_path=mount_path, allow_reserved_mount_segments=True))
+        with pytest.raises(ValueError, match="allow_reserved_mount_segments"):
+            self.create(self.protector, ["item"], HashiCorpVaultPipelineOptions(mount_path="team/sys"))
+
+        # Version 1 puts a secret's path straight after the mount path; version 2 has "data" between them.
+        first = HashiCorpVaultPipelineOptions(kv_version=VaultKvVersion.V1, mount_path="team")
+        for name in ("sys/config", "app/auth/x#key"):
+            with pytest.raises(ValueError, match="allow_reserved_mount_segments"):
+                self.create(self.protector, ["item", name], first)
+            self.create(self.protector, ["item", name], replace(first, allow_reserved_mount_segments=True)).close()
+            self.create(self.protector, ["item", name], replace(first, kv_version=VaultKvVersion.V2)).close()
+
     def test_the_constructor_checks_the_address_token_source_and_options(self) -> None:
         with pytest.raises(TypeError):
             HashiCorpVaultSecretPipelineWriter(self.vault.address, None, self.protector, ["item"])  # type: ignore[arg-type]

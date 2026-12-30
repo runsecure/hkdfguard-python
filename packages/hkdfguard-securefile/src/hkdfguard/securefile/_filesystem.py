@@ -26,9 +26,12 @@ FUSE_MAGIC: Final = 0x65735546
 LINUX_NETWORK: Final = {
     0x6969: "nfs", 0x517B: "smb", 0xFF534D42: "cifs", 0xFE534D42: "smb2", 0x01021997: "9p", 0x00C36400: "ceph", 0x5346414F: "afs",
     0x6B414653: "afs", 0x73757245: "coda", 0x564C: "ncp", 0x0BD00BD0: "lustre", 0x47504653: "gpfs", 0x786F4256: "vboxsf", 0xBACBACBC: "vmhgfs",
+    0x19830326: "beegfs", 0x7461636F: "ocfs2", 0x01161970: "gfs2", 0x20030528: "orangefs", 0xAAD7AAEA: "panfs", 0xBEEFDEAD: "snfs",
+    0x61636673: "acfs", 0x013111A8: "ibrix", 0x7C7C6673: "prl_fs",
 }
 """statfs's ``f_type`` (``linux/magic.h``, and the out-of-tree drivers' own) for filesystems whose files
-another machine holds. Docker Desktop's bind mounts ("fakeowner", 0x6a656a63) are left out on
+another machine holds, or can write: a cluster filesystem's disk is shared, and whoever is root on any of
+its machines decides who owns a file. Docker Desktop's bind mounts ("fakeowner", 0x6a656a63) are left out on
 purpose, as in the Node port: that is how a developer mounts files into a container."""
 
 # macOS statfs f_flags (sys/mount.h).

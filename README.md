@@ -257,7 +257,10 @@ the package is installed.
 
 On **macOS** the per-user location is used only when there is no system install. Its home folder
 comes from the account database (`pwd.getpwuid`), never `$HOME`, so setting the environment can't
-move it. Either install must be version 0.9.4 or later - the library's `LC_ID_DYLIB` current
+move it. The user's own account can write to it, so it is refused unless the application calls
+`hkdfguard.native.interop.allow_mac_user_install()` before anything loads the library: meant for
+development, never a server. Called after a load that didn't allow it, it raises an error. There is
+no environment variable for it. Either install must be version 0.9.4 or later - the library's `LC_ID_DYLIB` current
 version, which its signature covers - so an older signed release can't be planted in its place.
 No folder above it, nor the file, may carry an extended ACL entry letting anyone else write to it
 (`chmod +a`, which the mode bits don't show); only the install's owners may hold one, never a group.
@@ -303,6 +306,8 @@ name. Before loading, it requires all of the following:
   service's environment: whatever `LD_PRELOAD` or `LD_AUDIT` loads runs when the process starts,
   before the check, and can hide from it. Protect the service's environment (its unit file,
   container spec or launch configuration) as carefully as its binaries.
+- The package that owns the file, by `dpkg`'s status or else `rpm`, must be version 0.9.4 or later. A
+  file no package owns is refused.
 - Every folder on the Python executable's `DT_RPATH`, which the linker searches for the library's
   dependencies when the executable has no `DT_RUNPATH`, must pass the same path checks, with
   `$ORIGIN` taken as the executable's folder. python-build-standalone's Python, which uv installs,
@@ -503,8 +508,8 @@ roll one back.
 A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, neither starting nor ending with `.`, and not a Windows device name such as `CON` or `com1.txt`, so it
 can't reach outside the folder. Any other name (for example `ConnectionStrings:Admin`), a missing or
 empty file and a missing folder all return 0, so the cache can sit in a `ProtectedCacheCollection`
-beside other sources - ahead of any remote one; a missing secret isn't remembered, so a file added
-later is found. Names match ignoring ASCII case on every platform, as values are bound:
+beside other sources - ahead of any remote one. A missing secret isn't remembered, but the folder's
+listing is kept for up to 5 seconds, so a file added under a name in another case can take that long to be found. Names match ignoring ASCII case on every platform, as values are bound:
 `DB-PASSWORD` finds the file `db-password`, on Linux too. The two authenticate as each other, so while the folder
 holds two files whose names differ only in case, as Linux allows, either name raises
 `PermissionError` rather than risk serving one secret as the other. A file over 64 KiB raises `FileTooLargeError` (an
@@ -742,10 +747,20 @@ twenty-two component distributions to PyPI using trusted publishing, without a s
 
 To release: run `python scripts/set-version.py <version>` (then `uv lock`), which sets the version in
 the root and every `packages/*/pyproject.toml` and pins every dependency on a sibling distribution to
-exactly that version; merge to `main`, then push a tag `v<version>` (for example `v1.0.0`). The
-workflow refuses a tag that is not on `main` or that differs from any package's version, and a build
+exactly that version; merge to `main`, then push a signed tag: `git tag -s v1.0.0 -m v1.0.0`, with
+`gpg.format=ssh` and a key `.github/release-signers` on `main` lists. The
+workflow refuses a tag that is not on `main`, not signed by such a key, or that differs from any package's version, and a build
 in which any sibling dependency is not pinned to the build's version. Running it by hand from the Actions tab builds and checks only.
-Verify a downloaded file with `gh attestation verify <file> --repo runsecure/hkdfguard-python`.
+Every job after the build checks the files' SHA-256 digest against the build's before using them.
+
+Verify a downloaded file against the workflow and tag that made it, since `--repo` alone accepts
+anything any workflow or branch of the repository attested:
+
+```bash
+gh attestation verify <file> --repo runsecure/hkdfguard-python \
+  --signer-workflow runsecure/hkdfguard-python/.github/workflows/release.yml \
+  --source-ref refs/tags/v1.0.0
+```
 
 `python scripts/check-dist.py dist --tag v1.0.0` runs the same checks locally after the `uv build` above: one wheel and
 sdist per distribution, one version, exact sibling pins, each wheel installing only its own subpackage, and each

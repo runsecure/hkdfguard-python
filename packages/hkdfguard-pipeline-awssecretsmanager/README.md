@@ -51,7 +51,8 @@ package only reads.
   sets the pipeline's environment chooses where its credentials go and whose answers it trusts, so
   treat those like credentials. An endpoint that isn't https is refused with `ValueError`.
   Pass `client=` to use your own (`boto3.client("secretsmanager", region_name=...)`), configured with
-  its own timeouts and retries; the writer leaves it open. botocore is synchronous, so
+  its own timeouts and retries; the writer leaves it open. One with a plain http endpoint anywhere but
+  this machine, or made with `verify=False`, is refused. botocore is synchronous, so
   `pull_secrets_async` makes each call in a worker thread.
 
 **A secret never becomes a `str`.** As `hkdfguard-cache-awssecretsmanager` does, the writer

@@ -106,6 +106,18 @@ def test_the_drive_root_may_grant_modify_but_not_deleting_what_is_in_it() -> Non
     refused(f"'{ROOT}' grants ", {ROOT: folder(SYSTEM, allow(AUTHENTICATED_USERS, 0x40))})
 
 
+def test_where_a_folder_is_about_to_be_made_is_held_to_the_rule_for_a_folder_above() -> None:
+    def above(security: SecurityDescriptorInfo) -> None:
+        folders = {ROOT: folder(TRUSTED_INSTALLER), PARENT: security}
+        verify_windows(PARENT, USER, folders.__getitem__, lambda _: 0x10, lambda _: None, above=True)
+
+    above(folder(ADMINISTRATORS, allow(AUTHENTICATED_USERS, 0x116), allow(AUTHENTICATED_USERS, MODIFY, INHERIT_ONLY_ACE)))
+    with pytest.raises(PermissionError, match="grants"):
+        above(folder(ADMINISTRATORS, allow(OTHER, 0x40)))
+    with pytest.raises(PermissionError, match="is owned by"):
+        above(folder(OTHER))
+
+
 @pytest.mark.parametrize("path", [OUT, PARENT, ROOT])
 @pytest.mark.parametrize(("owner", "described"), [(OTHER, OTHER), (None, "an unknown principal")])
 def test_an_owner_who_is_neither_the_user_nor_an_administrator_is_refused(path: str, owner: str | None, described: str) -> None:

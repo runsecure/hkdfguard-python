@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from hkdfguard.securefile import verify_private_folder
+from hkdfguard.securefile import verify_private_folder, verify_private_parent
 from hkdfguard.securefile._filesystem import FilesystemKind, UnreliableFilesystem
 from hkdfguard.securefile._macos_acl import AclWriteGrant
 from hkdfguard.securefile._private_folder import verify
@@ -97,3 +97,35 @@ def test_on_real_folders(tmp_path: Path) -> None:
     tmp_path.chmod(0o770)
     with pytest.raises(PermissionError, match="writable by"):
         verify_private_folder(str(tmp_path))
+
+
+# --- Where a folder is about to be made --------------------------------------------------------
+
+
+@pytest.mark.parametrize(("folder", "resolved"), [("/home/ci", "/home/ci"), ("/tmp", "/tmp"), ("/", "/"), ("/work", "/home/ci")])
+def test_a_place_only_the_writer_and_root_control_passes(folder: str, resolved: str) -> None:
+    files = Files().link("/work", "/home/ci", 0)
+    assert verify(folder, WRITER, files.entries.get, files.links.get, above=True) == resolved
+
+
+@pytest.mark.parametrize(("files", "folder", "why"), [
+    (Files().dir("/home/ci", mode=0o777), "/home/ci", "writable by every user"),
+    (Files().dir("/tmp/theirs", OTHER), "/tmp/theirs", "uid 1001"),
+    (Files().link("/tmp/link", "/home/ci", OTHER), "/tmp/link", "uid 1001"),
+])
+def test_a_place_someone_else_controls_is_refused(files: Files, folder: str, why: str) -> None:
+    with pytest.raises(PermissionError, match=why):
+        verify(folder, WRITER, files.entries.get, files.links.get, above=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_the_deepest_existing_folder_above_is_the_one_checked(tmp_path: Path) -> None:
+    real = os.path.realpath(tmp_path)
+    assert verify_private_parent(str(tmp_path / "a" / "b" / "c")) == real
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a").chmod(0o777)
+    with pytest.raises(PermissionError, match="writable by every user"):
+        verify_private_parent(str(tmp_path / "a" / "b" / "c"))
+    assert verify_private_parent(str(tmp_path / "a")) == real
+    with pytest.raises(ValueError, match=r"holds '\.\.'"):
+        verify_private_parent(str(tmp_path) + "/a/../b")

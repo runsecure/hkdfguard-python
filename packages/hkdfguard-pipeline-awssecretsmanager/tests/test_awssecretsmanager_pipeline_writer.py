@@ -289,6 +289,22 @@ class TestAwsSecretsManagerSecretPipelineWriter(SecretPipelineWriterContract):
         with pytest.raises(NoRegionError):
             AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"])
 
+    def test_a_client_that_would_expose_the_secrets_is_refused(self) -> None:
+        def made(**settings: Any) -> Any:
+            return botocore.session.get_session().create_client("secretsmanager", region_name="us-east-1", aws_access_key_id="testing",
+                                                                aws_secret_access_key="testing", **settings)
+
+        for endpoint in ("http://user:pw@sm.example:8080", "http://10.0.0.1", "http://localhost.example", "http://127.0.0.1.example"):
+            with pytest.raises(ValueError, match="isn't https") as raised:
+                AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"], made(endpoint_url=endpoint))
+            assert "example" not in str(raised.value) and "pw" not in str(raised.value)
+        for settings in ({"use_ssl": False}, {"verify": False}, {"verify": False, "endpoint_url": "https://sm.example"}):
+            with pytest.raises(ValueError, match="could"):
+                AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"], made(**settings))
+        for endpoint in ("https://sm.example", "http://localhost:4566", "http://127.0.0.1:4566", "http://[::1]:4566"):
+            AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"], made(endpoint_url=endpoint))
+        AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"], made(verify=__file__))
+
     def test_a_client_without_an_event_system_is_refused(self) -> None:
         with pytest.raises(TypeError, match="botocore client"):
             AwsSecretsManagerSecretPipelineWriter(self.protector, ["item"], object())  # type: ignore[arg-type]

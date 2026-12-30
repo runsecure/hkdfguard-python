@@ -66,7 +66,11 @@ as `tls_file_trust`. The client key and the key stores are read into a buffer ze
 
 An address must be https, except on loopback (a local Vault Agent or dev server: a loopback IP
 address, or `localhost` when it resolves only to loopback addresses), and must not hold
-credentials, a query or a fragment. Errors never quote a response body that isn't Vault's, a URL's
+credentials, a query or a fragment. The address actually connected to must be loopback too, or nothing
+is sent; `require_https` refuses http altogether. A mount path that is Vault's own API (`sys`, `auth`,
+`identity`) is refused. `SSL_CERT_FILE`, `SSL_CERT_DIR`, `VAULT_CACERT`, `VAULT_CACERT_BYTES` and
+`VAULT_CAPATH` choose who is trusted as Vault only when the application allows it, and then a warning
+names the variable. Errors never quote a response body that isn't Vault's, a URL's
 user info, query or fragment, or an environment variable's value. A path is `/`-separated segments of letters, digits, `.`, `_` and
 `-`, none `.` or `..`. A request that fails transiently is retried 3-10 times, waiting from the
 configured delay and doubling up to 10 seconds, plus a random 0-100 ms.

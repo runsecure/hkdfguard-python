@@ -120,8 +120,13 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
             policy never sees a captured body (see ``SecretCapturePolicy``). Options that would put a
             policy of the application's closer to the network than the capture policy, or replace the
             pipeline, are refused: ``policies``, ``generated_client``, ``authentication_policy``,
-            ``custom_hook_policy``, ``raw_response_hook``, ``logging_policy`` and
-            ``http_logging_policy``.
+            ``custom_hook_policy``, ``raw_response_hook``, ``logging_policy``,
+            ``http_logging_policy``, ``verify_challenge_resource`` and ``connection_verify``.
+            The environment's proxy and certificate settings
+            (``HTTPS_PROXY``, ``ALL_PROXY``, ``REQUESTS_CA_BUNDLE``, ``CURL_CA_BUNDLE``) are ignored:
+            name a proxy with ``proxies``, or pass ``use_env_settings=True`` to use them all. Neither
+            reaches a ``transport`` given here, or the credential, which has an HTTP client of its
+            own: configure those yourself.
         :param miss_lifetime: how long a missing secret is remembered, 5 seconds by default; see
             :class:`~hkdfguard.cache.RemoteSecretCache`, as for ``clock``
         :raises TypeError: ``vault_url``, ``credential`` or ``key_ring`` is ``None``, or
@@ -143,6 +148,10 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
         for name, reason in _REFUSED_OPTIONS.items():
             if name in options:
                 raise ValueError(f"client_options must not set {name}: {reason}.")
+        # Otherwise the environment alone (HTTPS_PROXY, REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE) could route
+        # every secret through another host and choose the certificates that vouch for it. azure-core
+        # reads this only for a transport it creates; a transport given is as its owner made it.
+        options.setdefault("use_env_settings", False)
 
         per_retry = options.pop("per_retry_policies", None)
         policies: list[Any] = [] if per_retry is None else list(per_retry) if isinstance(per_retry, Iterable) else [per_retry]

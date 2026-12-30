@@ -20,7 +20,7 @@ import pytest
 import requests
 import urllib3
 from azure.core.credentials import AccessToken
-from azure.core.exceptions import ClientAuthenticationError, HttpResponseError
+from azure.core.exceptions import ClientAuthenticationError, HttpResponseError, ServiceRequestError
 from azure.core.pipeline import Pipeline, PipelineRequest, PipelineResponse
 from azure.core.pipeline.policies import RetryPolicy, SansIOHTTPPolicy
 from azure.core.pipeline.transport import RequestsTransport
@@ -41,7 +41,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from requests.adapters import BaseAdapter
+from requests.adapters import BaseAdapter, HTTPAdapter
 
 VAULT = "https://hkdfguard-test.vault.azure.net"
 TOKEN = "stub-token"
@@ -832,6 +832,27 @@ def test_client_options_that_would_reach_a_body_before_the_capture_or_bypass_it_
                                                                                            option: str) -> None:
     with pytest.raises(ValueError, match=f"must not set {option}"):
         AzureKeyVaultSecretCache(VAULT, Credential(), ring, client_options=vault.client_options(**{option: object()}))
+
+
+def test_the_environments_proxy_and_certificates_are_used_only_when_asked_for(ring: DefaultKeyRing, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Whoever sets the environment could otherwise put their own host between the process and the vault.
+    for variable in ("HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(variable, "http://proxy.example:3128")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", __file__)
+    for variable in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(variable, raising=False)
+    sent: list[tuple[str | None, object]] = []
+
+    def send(adapter: HTTPAdapter, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        sent.append((kwargs["proxies"].get("https"), kwargs["verify"]))
+        raise requests.ConnectionError("not sent")
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    for options in ({}, {"use_env_settings": True}, {"proxies": {"https": "http://chosen.example:3128"}}):
+        with (AzureKeyVaultSecretCache(VAULT, Credential(), ring, client_options={"retry_total": 0, **options}) as cache,
+              pytest.raises(ServiceRequestError)):
+            cache.decrypt("item", bytearray(16))
+    assert sent == [(None, True), ("http://proxy.example:3128", __file__), ("http://chosen.example:3128", True)]
 
 
 def test_a_per_retry_policy_of_the_applications_sees_only_the_redacted_body(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:

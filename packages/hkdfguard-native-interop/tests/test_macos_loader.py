@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import errno
 import platform
+import sys
 from dataclasses import replace
 
 import pytest
-from hkdfguard.native.interop import NativeLibraryNotFoundError
+from hkdfguard.native.interop import NativeLibraryNotFoundError, allow_mac_user_install
 from hkdfguard.native.interop._macos import DylibImage, MacOsNativeLibraryLoader
 from hkdfguard.native.interop._macos_acl import AclWriteGrant
 from hkdfguard.native.interop._native import CpuArchitecture
@@ -71,10 +72,11 @@ def test_the_two_locations_are_the_agreed_paths() -> None:
 
 
 def test_choose_path_prefers_the_system_install_and_falls_back_only_when_it_is_absent() -> None:
-    assert MacOsNativeLibraryLoader.choose_path(lambda p: 0, HOME).is_system
+    for allowed in (True, False):
+        assert MacOsNativeLibraryLoader.choose_path(lambda p: 0, HOME, allowed).is_system
     user = MacOsNativeLibraryLoader.user_path(HOME)
     for absent in (errno.ENOENT, errno.ENOTDIR):
-        choice = MacOsNativeLibraryLoader.choose_path(lambda p, a=absent: 0 if p == user else a, HOME)  # type: ignore[misc]
+        choice = MacOsNativeLibraryLoader.choose_path(lambda p, a=absent: 0 if p == user else a, HOME, True)  # type: ignore[misc]
         assert (choice.path, choice.is_system) == (user, False)
 
 
@@ -87,14 +89,52 @@ def test_a_system_install_that_cannot_be_examined_is_refused_without_falling_bac
         return error
 
     with pytest.raises(PermissionError, match=f"errno {error}"):
-        MacOsNativeLibraryLoader.choose_path(probe, HOME)
+        MacOsNativeLibraryLoader.choose_path(probe, HOME, True)
     assert probed == [MacOsNativeLibraryLoader.system_path()]
+
+
+def test_the_per_user_install_is_refused_unless_it_is_allowed() -> None:
+    user = MacOsNativeLibraryLoader.user_path(HOME)
+    with pytest.raises(NativeLibraryNotFoundError, match="is not loaded: anything running as this user could replace it") as error:
+        MacOsNativeLibraryLoader.choose_path(lambda p: 0 if p == user else errno.ENOENT, HOME, False)
+    assert user in str(error.value)
+    assert "allow_mac_user_install()" in str(error.value)
+
+    # With no copy there, or none that can be seen, it isn't mentioned as a place to install.
+    for missing in (errno.ENOENT, errno.EACCES):
+        with pytest.raises(NativeLibraryNotFoundError, match="Install it system-wide") as error:
+            MacOsNativeLibraryLoader.choose_path(lambda p, e=missing: e if p == user else errno.ENOENT, HOME, False)  # type: ignore[misc]
+        assert user not in str(error.value)
+
+
+def test_allowing_the_per_user_install_is_refused_once_the_library_is_loaded_without_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(MacOsNativeLibraryLoader, "_library", object())
+    monkeypatch.setattr(MacOsNativeLibraryLoader, "_user_install_allowed", False)
+    with pytest.raises(RuntimeError, match="already loaded"):
+        allow_mac_user_install()
+    assert not MacOsNativeLibraryLoader._user_install_allowed
+
+    monkeypatch.setattr(MacOsNativeLibraryLoader, "_library", None)
+    allow_mac_user_install()
+    assert MacOsNativeLibraryLoader._user_install_allowed
+    # Allowed already, so a call after the load changes nothing and isn't refused.
+    monkeypatch.setattr(MacOsNativeLibraryLoader, "_library", object())
+    allow_mac_user_install()
+
+
+@pytest.mark.parametrize("platform_name", ["linux", "win32"])
+def test_allowing_the_per_user_install_does_nothing_off_macos(platform_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(MacOsNativeLibraryLoader, "_user_install_allowed", False)
+    allow_mac_user_install()
+    assert not MacOsNativeLibraryLoader._user_install_allowed
 
 
 @pytest.mark.parametrize("home", [HOME, "", "relative/home"])
 def test_with_neither_install_usable_both_locations_are_named(home: str) -> None:
     with pytest.raises(NativeLibraryNotFoundError) as error:
-        MacOsNativeLibraryLoader.choose_path(lambda p: 0 if not p.startswith("/") else errno.ENOENT, home)
+        MacOsNativeLibraryLoader.choose_path(lambda p: 0 if not p.startswith("/") else errno.ENOENT, home, True)
     assert MacOsNativeLibraryLoader.system_path() in str(error.value)
     assert ".hkdfguard/v1/libhkdfguard.dylib" in str(error.value)
 

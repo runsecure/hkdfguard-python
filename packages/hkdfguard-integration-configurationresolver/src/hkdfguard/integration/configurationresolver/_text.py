@@ -44,8 +44,10 @@ def decode_stream_text(data: bytes, encoding: str | None) -> str:
 
 def utf8_of(text: str | Buffer) -> tuple[bytes | bytearray, bool]:
     """``text`` as UTF-8 bytes that can be searched, and whether they are a copy the caller zeroes.
-    A ``str`` is encoded as every port does (an unpaired surrogate becomes U+FFFD); a ``bytes`` or
-    ``bytearray`` is used as it is; any other buffer is copied."""
+    A ``str`` is encoded; a ``bytes`` or ``bytearray`` is used as it is; any other buffer is copied.
+
+    :raises ValueError: a ``str`` holds an unpaired surrogate
+    """
     if isinstance(text, str):
         return Utf8.encode(text), True
     if isinstance(text, (bytes, bytearray)):

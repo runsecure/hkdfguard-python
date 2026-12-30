@@ -81,7 +81,7 @@ class ProtectedCacheBase(ProtectedReadOnlyCache):
         """
         if name is None:
             raise TypeError("name must not be None.")
-        return bytes(Utf8.encode_strict(ProtectedCacheBase.AAD_PREFIX + ascii_upper(name)))
+        return bytes(Utf8.encode(ProtectedCacheBase.AAD_PREFIX + ascii_upper(name)))
 
     @staticmethod
     def _canonical_name(name: str) -> str:

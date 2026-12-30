@@ -62,27 +62,21 @@ class Utf8:
     """UTF-8 encoding exactly as every HkdfGuard port does it.
 
     Text is read as the .NET and Java ports read theirs - as UTF-16 - so a surrogate pair held in a
-    ``str`` (as two code points) encodes as the single character it stands for. :meth:`encode`
-    substitutes U+FFFD for an unpaired surrogate, as .NET's Encoding.UTF8 does; :meth:`encode_strict`
-    refuses one instead, for AADs and other identifiers, where a substitution would give two
-    different names the same bytes.
+    ``str`` (as two code points) encodes as the single character it stands for. An unpaired
+    surrogate is refused, never replaced: a substitution would encrypt a secret other than the one
+    given, and give two different names the same bytes.
     """
 
     @staticmethod
     def encode(text: str) -> bytearray:
-        """``text`` as UTF-8, substituting U+FFFD for an unpaired surrogate. The caller owns the
-        result and should zero it once done. Zeroing erases this buffer only: CPython encodes a
-        ``str`` through a temporary immutable ``bytes`` first, which can't be zeroed, and neither
-        can ``text`` itself."""
-        return bytearray(Utf8._normalize(text, "replace"), "utf-8")
+        """``text`` as UTF-8. The caller owns the result and should zero it once done. Zeroing erases
+        this buffer only: CPython encodes a ``str`` through a temporary immutable ``bytes`` first,
+        which can't be zeroed, and neither can ``text`` itself.
 
-    @staticmethod
-    def encode_strict(text: str) -> bytearray:
-        """``text`` as UTF-8.
-
-        :raises ValueError: ``text`` holds an unpaired surrogate (it is not valid UTF-16)
+        :raises ValueError: ``text`` holds an unpaired surrogate (it is not valid UTF-16); the
+            message doesn't quote it
         """
-        return bytearray(Utf8._normalize(text, "strict"), "utf-8")
+        return bytearray(Utf8._normalize(text), "utf-8")
 
     @staticmethod
     def is_valid(data: Buffer) -> bool:
@@ -98,16 +92,15 @@ class Utf8:
     @staticmethod
     def require_well_formed(text: str) -> None:
         """:raises ValueError: ``text`` holds an unpaired surrogate"""
-        Utf8._normalize(text, "strict")
+        Utf8._normalize(text)
 
     @staticmethod
-    def _normalize(text: str, errors: str) -> str:
+    def _normalize(text: str) -> str:
         if _SURROGATE.search(text) is None:
             return text
-        # Round-trip through UTF-16 so a pair joins into one character and a lone surrogate either
-        # becomes U+FFFD (replace) or raises (strict).
+        # Round-trip through UTF-16 so a pair joins into one character and a lone surrogate raises.
         try:
-            return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", errors)
+            return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
         except UnicodeDecodeError as error:
             raise ValueError(f"The text is not valid UTF-16: it has an unpaired surrogate near index {error.start // 2}.") from None
 

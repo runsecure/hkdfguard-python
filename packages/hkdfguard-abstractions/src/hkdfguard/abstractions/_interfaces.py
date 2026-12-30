@@ -286,14 +286,13 @@ class PipelineDataProtector(_Closable):
             lies, never decoded into a ``str``, so a secret that must not become one can be
             encrypted. Read, never written: the caller owns it, and should zero a writable buffer
             once done (the copy encrypted from inside this call is zeroed). A ``str`` can't be
-            zeroed, nor can the temporary ``bytes`` CPython makes while encoding it; an unpaired
-            surrogate in it becomes U+FFFD, as everywhere else.
+            zeroed, nor can the temporary ``bytes`` CPython makes while encoding it.
         :param secret_identifier: the configuration key the value will be stored under (full
             path, e.g. ``"ConnectionStrings:Admin"``); :meth:`decrypt` must name the same secret
         :returns: the formatted, encrypted value
         :raises TypeError: ``plaintext`` is neither a ``str`` nor a buffer
-        :raises ValueError: ``secret_identifier`` is empty or not valid UTF-16, or a buffer
-            ``plaintext`` isn't well-formed UTF-8
+        :raises ValueError: ``secret_identifier`` is empty or not valid UTF-16, a ``str``
+            ``plaintext`` holds an unpaired surrogate, or a buffer isn't well-formed UTF-8
         """
 
     @abstractmethod

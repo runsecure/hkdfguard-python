@@ -160,3 +160,22 @@ def test_the_process_environment_is_checked_against_real_paths(monkeypatch: pyte
         monkeypatch.setenv("TPM2OPENSSL_TCTI", f"{tmp_path}/libtss2-tcti-evil.so")
         with pytest.raises(PermissionError, match=r"^TPM2OPENSSL_TCTI .* is not trusted"):
             _provider_environment.verify_process_environment()
+
+
+def test_the_environment_is_checked_again_for_a_provider_already_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    if ssl.OPENSSL_VERSION_INFO[0] < 3:
+        pytest.skip("OpenSSL 3 only")
+    monkeypatch.setattr(_openssl_provider, "_loaded", {"pkcs11": 1})
+    checks: list[None] = []
+    monkeypatch.setattr(_provider_environment, "verify_process_environment", lambda: checks.append(None))
+    _openssl_provider.ensure_loaded("pkcs11")
+    assert checks == [None]
+
+
+def test_a_value_set_at_import_and_removed_since_is_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _provider_environment.VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(_provider_environment, "_read_proc_environ", lambda: b"PATH=/bin\0")
+    monkeypatch.setattr(_provider_environment, "_IMPORT_TIME_VALUES", {"OPENSSL_CONF": "openssl.cnf"})
+    with pytest.raises(PermissionError, match=r"OPENSSL_CONF .* relative to the working directory"):
+        _provider_environment.verify_process_environment()

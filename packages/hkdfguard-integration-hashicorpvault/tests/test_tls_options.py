@@ -649,10 +649,10 @@ def test_file_trust_of_the_wrong_type_is_refused() -> None:
 def test_the_environment_s_tls_files_are_read_with_the_trust_given(pki: Pki) -> None:
     environ = {"VAULT_CACERT": str(pki.write("ca.pem", pki.ca.certificate_pem))}
 
-    default = VaultClientOptions.from_environment(environ=environ)
+    default = VaultClientOptions.from_environment(environ=environ, allow_ca_from_environment=True)
     assert default.tls is not None and default.tls.file_trust == KeyFileTrust.ADMINISTRATORS_ONLY
 
-    options = VaultClientOptions.from_environment(environ=environ, tls_file_trust=current_user_trust())
+    options = VaultClientOptions.from_environment(environ=environ, tls_file_trust=current_user_trust(), allow_ca_from_environment=True)
     assert options.tls is not None and options.tls.file_trust == current_user_trust()
     options.tls.create_ssl_context()
 

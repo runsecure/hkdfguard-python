@@ -1210,6 +1210,41 @@ def test_the_constructor_rejects_an_address_that_would_expose_the_token(make_rin
         new_cache(make_ring, address)
 
 
+def test_loopback_http_is_refused_when_https_is_required(vault: FakeVault, create: Create) -> None:
+    with pytest.raises(ValueError, match="https"):
+        create(require_https=True)
+    create(address="https://vault.example.com:8200", require_https=True)
+
+
+def test_a_mount_path_that_is_vaults_own_api_is_refused(vaults: Callable[..., FakeVault], create: Create) -> None:
+    for mount_path in ("sys", "auth/token", "identity", "SYS"):
+        with pytest.raises(ValueError, match="Vault's own API"):
+            create(mount_path=mount_path, allow_reserved_mount_segments=True)
+    with pytest.raises(ValueError, match="allow_reserved_mount_segments"):
+        create(mount_path="team/sys")
+    nested = vaults("team/sys")
+    nested.set("item", "value")
+    assert decrypt_string(create(on=nested, mount_path="team/sys", allow_reserved_mount_segments=True), "item") == "value"
+
+
+def test_a_kv_version_1_path_that_could_be_vaults_own_api_is_refused_without_a_call(vaults: Callable[..., FakeVault], create: Create) -> None:
+    # Were "team" a namespace, /v1/team/sys/... would be its sys API. Version 2 has "data" between them.
+    first = vaults("team", VaultKvVersion.V1)
+    first.set("sys/config", "value")
+    cache = create(on=first, mount_path="team", kv_version=VaultKvVersion.V1)
+    with pytest.raises(ValueError, match="allow_reserved_mount_segments"):
+        cache.decrypt("sys/config", bytearray(16))
+    with pytest.raises(ValueError, match="allow_reserved_mount_segments"):
+        asyncio.run(cache.decrypt_async("app/auth/x", bytearray(16)))
+    assert first.reads == [] and first.unexpected_requests == []
+    allowed = create(on=first, mount_path="team", kv_version=VaultKvVersion.V1, allow_reserved_mount_segments=True)
+    assert decrypt_string(allowed, "sys/config") == "value"
+
+    second = vaults("team")
+    second.set("sys/config", "value")
+    assert decrypt_string(create(on=second, mount_path="team"), "sys/config") == "value"
+
+
 def test_the_constructor_rejects_invalid_options(vault: FakeVault, make_ring: Callable[..., DefaultKeyRing]) -> None:
     ring = make_ring()
     protector = ring.create_protector(TOKEN_PURPOSE)

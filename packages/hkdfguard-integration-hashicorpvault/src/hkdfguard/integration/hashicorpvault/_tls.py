@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import secrets
 import ssl
+import sys
 import tempfile
 from collections.abc import Buffer, Callable
 from dataclasses import dataclass, field
@@ -17,8 +19,9 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, DataProtector
+from hkdfguard.integration.hashicorpvault._log import DEFAULT_LOGGER, certificate_authorities_from_environment
 from hkdfguard.integration.hashicorpvault._pkcs12_protection import OID_DATA, OID_KEY_BAG, unprotected
-from hkdfguard.securefile import KeyFileTrust, TrustedFile
+from hkdfguard.securefile import KeyFileTrust, TrustedFile, verify_private_parent
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
@@ -27,9 +30,13 @@ PASSWORD_PURPOSE: Final = "HkdfGuard.Integration.HashiCorpVault.KeyStorePassword
 """The purpose of the protector a key store's password is protected by:
 ``key_ring.create_protector(PASSWORD_PURPOSE)``."""
 
+
 # The first four bytes of a JKS and a JCEKS key store, neither of which Python can read.
 _JAVA_KEY_STORE_MAGIC: Final = (b"\xfe\xed\xfe\xed", b"\xce\xce\xce\xce")
 _MAX_CHAIN_LENGTH: Final = 10
+
+# What OpenSSL reads its trusted roots from in place of the system's.
+_ROOT_VARIABLES: Final = ("SSL_CERT_FILE", "SSL_CERT_DIR")
 
 # A PEM file or PKCS#12 store this size holds far more than any certificate chain and key.
 _MAX_FILE_BYTES: Final = 1024 * 1024
@@ -132,6 +139,11 @@ class VaultTlsOptions:
     group that deploys them, never the account the application runs as, except on a developer
     machine."""
 
+    allow_environment_trust_store: bool = False
+    """Lets OpenSSL's SSL_CERT_FILE and SSL_CERT_DIR replace the system's trust store, when no CA
+    certificates are given here. Off, they are ignored, with a warning: whoever sets one could have
+    this process trust a server of theirs, and send it the Vault token."""
+
     PASSWORD_PURPOSE = PASSWORD_PURPOSE
 
     @staticmethod
@@ -161,13 +173,16 @@ class VaultTlsOptions:
                 and self.client_certificate_file is None and _is_empty(self.client_certificate_pem)
                 and self.client_certificate_key_file is None and _is_empty(self.client_certificate_key_pem)
                 and self.server_name is None and not self.insecure_skip_verify
-                and self.trust_store_file is None and self.client_key_store_file is None)
+                and self.trust_store_file is None and self.client_key_store_file is None and not self.allow_environment_trust_store)
 
-    def create_ssl_context(self) -> ssl.SSLContext:
+    def create_ssl_context(self, logger: logging.Logger | None = None) -> ssl.SSLContext:
         """An SSLContext trusting and presenting what these options say: TLS 1.2 or later, verifying
         Vault's certificate and host name unless :attr:`insecure_skip_verify`. A connection made with
-        it must send :attr:`server_name`, when set, as its ``server_hostname``.
+        it must send :attr:`server_name`, when set, as its ``server_hostname``. It never logs its
+        session keys, whatever SSLKEYLOGFILE says.
 
+        :param logger: where SSL_CERT_FILE and SSL_CERT_DIR being used, or ignored, is logged;
+            ``None`` for the integrations' own
         :raises TypeError: an option is of the wrong type
         :raises ValueError: a certificate, key or key store can't be read, or its file isn't trusted
             (:attr:`file_trust`; the cause is the ``PermissionError``); a client certificate has no
@@ -178,11 +193,8 @@ class VaultTlsOptions:
         """
         self._check_types()
         roots = None if self.insecure_skip_verify else self._server_certificates()
-        if roots is None:
-            context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)  # NOSONAR - verifies unless insecure_skip_verify
-        else:
-            context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cadata="".join(_pem(c) for c in roots))  # NOSONAR - verifies
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context = client_context(None if roots is None else "".join(_pem(c) for c in roots),
+                                 allow_environment_trust_store=self.allow_environment_trust_store, logger=logger)
         if self.insecure_skip_verify:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE  # NOSONAR - VAULT_SKIP_VERIFY, an explicit opt-in for development
@@ -208,6 +220,8 @@ class VaultTlsOptions:
                 raise TypeError(f"{name} must be a str.")
         if not isinstance(self.insecure_skip_verify, bool):
             raise TypeError("insecure_skip_verify must be a bool.")
+        if not isinstance(self.allow_environment_trust_store, bool):
+            raise TypeError("allow_environment_trust_store must be a bool.")
         if self.password_protector is not None and not isinstance(self.password_protector, DataProtector):
             raise TypeError("password_protector must be a DataProtector.")
         if not isinstance(self.file_trust, KeyFileTrust):
@@ -524,7 +538,14 @@ def _load_client_key(context: ssl.SSLContext, key: PrivateKeyTypes, chain: list[
     # leaves this process, to a file only this user can read, and deleted once loaded.
     one_time = secrets.token_urlsafe(32).encode("ascii")
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.BestAvailableEncryption(one_time))
-    descriptor, path = tempfile.mkstemp(prefix="hkdfguard-vault-", suffix=".pem")
+    folder = tempfile.gettempdir()
+    try:
+        # From the environment (TMPDIR), so checked: in a folder others could change, they could swap the file for their own.
+        verify_private_parent(os.path.join(folder, "hkdfguard"))
+    except PermissionError as error:
+        raise PermissionError(f"The temporary folder can't be used: {error} Set TMPDIR (TEMP on Windows) to a folder only this user can "
+                              "change.") from error
+    descriptor, path = tempfile.mkstemp(dir=folder, prefix="hkdfguard-vault-", suffix=".pem")
     try:
         with os.fdopen(descriptor, "wb") as file:
             for certificate in chain:
@@ -577,12 +598,59 @@ def _not_protected(what: str) -> ValueError:
 
 
 
+def client_context(roots: str | None = None, *, allow_environment_trust_store: bool = False, logger: logging.Logger | None = None) -> ssl.SSLContext:
+    """The context every connection to Vault is made with, unless the caller gives one: TLS 1.2 or
+    later, verifying the certificate and host name against ``roots`` (PEM), or the system's trust store.
+
+    Unlike ``ssl.create_default_context``, nothing in the environment weakens it. SSLKEYLOGFILE, which
+    that function honours, would write the keys that decrypt every token and secret to a file of the
+    environment's choosing. SSL_CERT_FILE and SSL_CERT_DIR, which OpenSSL reads its roots from in place of the
+    system's, are used only with ``allow_environment_trust_store``; either way it is logged.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # requires a certificate, and checks the host name
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    if sys.version_info >= (3, 13):
+        # As create_default_context sets from 3.13.
+        context.verify_flags |= ssl.VerifyFlags.VERIFY_X509_PARTIAL_CHAIN | ssl.VerifyFlags.VERIFY_X509_STRICT
+    if roots is not None:
+        context.load_verify_locations(cadata=roots)
+        return context
+
+    named = [name for name in _ROOT_VARIABLES if os.environ.get(name)]
+    if not named or allow_environment_trust_store:
+        context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    else:
+        _load_system_roots(context)
+    if named and allow_environment_trust_store:
+        certificate_authorities_from_environment(named, logger)
+    elif named:
+        (logger if logger is not None else DEFAULT_LOGGER).warning(
+            "%s is ignored: Vault's certificate is checked against the system's trust store. Give the certificates in VaultTlsOptions, or set "
+            "its allow_environment_trust_store.", " and ".join(named))
+    return context
+
+
+def _load_system_roots(context: ssl.SSLContext) -> None:
+    # What load_default_certs loads, but for what the environment names in its place.
+    if sys.platform == "win32":
+        for store in ("CA", "ROOT"):
+            for certificate, encoding, trust in ssl.enum_certificates(store):
+                if encoding == "x509_asn" and (trust is True or ssl.Purpose.SERVER_AUTH.oid in trust):
+                    with contextlib.suppress(ssl.SSLError):  # one OpenSSL can't read, as load_default_certs skips it
+                        context.load_verify_locations(cadata=certificate)
+    paths = ssl.get_default_verify_paths()
+    file = paths.openssl_cafile if os.path.isfile(paths.openssl_cafile) else None
+    directory = paths.openssl_capath if os.path.isdir(paths.openssl_capath) else None
+    if file is not None or directory is not None:
+        context.load_verify_locations(file, directory)
+
+
 def check_tls_options(ssl_context: object, tls: object) -> None:
     """Refuses an ``ssl_context`` or ``tls`` of the wrong type, or both together: each says how to
     connect, so one would silently override the other.
 
     :raises TypeError: ``ssl_context`` isn't an ``ssl.SSLContext`` or ``tls`` a :class:`VaultTlsOptions`
-    :raises ValueError: both are given
+    :raises ValueError: both are given, or ``ssl_context`` writes its session keys to a file
     """
     if ssl_context is not None and not isinstance(ssl_context, ssl.SSLContext):
         raise TypeError("ssl_context must be an ssl.SSLContext.")
@@ -590,3 +658,7 @@ def check_tls_options(ssl_context: object, tls: object) -> None:
         raise TypeError("tls must be VaultTlsOptions.")
     if ssl_context is not None and tls is not None:
         raise ValueError("ssl_context and tls can't be given together: set the TLS settings with one or the other.")
+    # ssl.create_default_context sets it from SSLKEYLOGFILE without a word. The caller's context isn't changed for them.
+    if ssl_context is not None and ssl_context.keylog_filename is not None:
+        raise ValueError("ssl_context writes its session keys to a file (keylog_filename, which ssl.create_default_context sets from "
+                         "SSLKEYLOGFILE), and whoever reads it can decrypt every token and secret. Set its keylog_filename to None.")

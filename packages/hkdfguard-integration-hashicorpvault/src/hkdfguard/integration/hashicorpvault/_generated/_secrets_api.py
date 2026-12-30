@@ -179,13 +179,23 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v1")) + "/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v1"))
+            + "/"
+            + _client.escape_secret_path(path, options)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "GET", request_path, None, query, options, JsonValue.read_json_dict)
 
     async def kv_v1_read_async(self, path: str, *, options: VaultRequestOptions | None = None) -> VaultResponse[dict[str, JsonValue]] | None:
         """As :meth:`kv_v1_read`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v1")) + "/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v1"))
+            + "/"
+            + _client.escape_secret_path(path, options)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "GET", request_path, None, query, options, JsonValue.read_json_dict)
 
@@ -210,7 +220,12 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v1")) + "/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v1"))
+            + "/"
+            + _client.escape_secret_path(path, options)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -224,7 +239,12 @@ class SecretsApi:
         """As :meth:`kv_v1_write`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v1")) + "/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v1"))
+            + "/"
+            + _client.escape_secret_path(path, options)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -240,13 +260,23 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v1")) + "/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v1"))
+            + "/"
+            + _client.escape_secret_path(path, options)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "DELETE", request_path, None, query, options, JsonValue.read_json_dict)
 
     async def kv_v1_delete_async(self, path: str, *, options: VaultRequestOptions | None = None) -> VaultResponse[dict[str, JsonValue]] | None:
         """As :meth:`kv_v1_delete`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v1")) + "/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v1"))
+            + "/"
+            + _client.escape_secret_path(path, options)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "DELETE", request_path, None, query, options, JsonValue.read_json_dict)
 
@@ -262,14 +292,26 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v1")) + "/" + _client.escape_path_segment(path) + "/"
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v1"))
+            + "/"
+            + _client.escape_secret_path(path, options)
+            + "/"
+        )
         query = _client.query_parameters(options)
         query.append(("list", "true"))
         return _client.send(self._client, "GET", request_path, None, query, options, StandardListResponse.from_json)
 
     async def kv_v1_list_async(self, path: str, *, options: VaultRequestOptions | None = None) -> VaultResponse[StandardListResponse] | None:
         """As :meth:`kv_v1_list`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v1")) + "/" + _client.escape_path_segment(path) + "/"
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v1"))
+            + "/"
+            + _client.escape_secret_path(path, options)
+            + "/"
+        )
         query = _client.query_parameters(options)
         query.append(("list", "true"))
         return await _client.send_async(self._client, "GET", request_path, None, query, options, StandardListResponse.from_json)
@@ -284,7 +326,7 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/config"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2")) + "/config"
         query = _client.query_parameters(options)
         return _client.send(self._client, "GET", request_path, None, query, options, KvV2ReadConfigurationResponse.from_json)
 
@@ -294,7 +336,7 @@ class SecretsApi:
         options: VaultRequestOptions | None = None,
     ) -> VaultResponse[KvV2ReadConfigurationResponse] | None:
         """As :meth:`kv_v2_read_configuration`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/config"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2")) + "/config"
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "GET", request_path, None, query, options, KvV2ReadConfigurationResponse.from_json)
 
@@ -316,7 +358,7 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/config"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2")) + "/config"
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -329,7 +371,7 @@ class SecretsApi:
         """As :meth:`kv_v2_configure`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/config"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2")) + "/config"
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -344,13 +386,23 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/data/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
+            + "/data/"
+            + _client.escape_path_segment(path)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "GET", request_path, None, query, options, KvV2ReadResponse.from_json)
 
     async def kv_v2_read_async(self, path: str, *, options: VaultRequestOptions | None = None) -> VaultResponse[KvV2ReadResponse] | None:
         """As :meth:`kv_v2_read`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/data/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
+            + "/data/"
+            + _client.escape_path_segment(path)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "GET", request_path, None, query, options, KvV2ReadResponse.from_json)
 
@@ -374,7 +426,12 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/data/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
+            + "/data/"
+            + _client.escape_path_segment(path)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, KvV2WriteResponse.from_json)
 
@@ -388,7 +445,12 @@ class SecretsApi:
         """As :meth:`kv_v2_write`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/data/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
+            + "/data/"
+            + _client.escape_path_segment(path)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, KvV2WriteResponse.from_json)
 
@@ -403,13 +465,23 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/data/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
+            + "/data/"
+            + _client.escape_path_segment(path)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "DELETE", request_path, None, query, options, JsonValue.read_json_dict)
 
     async def kv_v2_delete_async(self, path: str, *, options: VaultRequestOptions | None = None) -> VaultResponse[dict[str, JsonValue]] | None:
         """As :meth:`kv_v2_delete`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/data/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
+            + "/data/"
+            + _client.escape_path_segment(path)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "DELETE", request_path, None, query, options, JsonValue.read_json_dict)
 
@@ -433,7 +505,12 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/delete/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
+            + "/delete/"
+            + _client.escape_path_segment(path)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -447,7 +524,12 @@ class SecretsApi:
         """As :meth:`kv_v2_delete_versions`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2")) + "/delete/" + _client.escape_path_segment(path)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
+            + "/delete/"
+            + _client.escape_path_segment(path)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -473,7 +555,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/destroy/"
             + _client.escape_path_segment(path)
         )
@@ -492,7 +574,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/destroy/"
             + _client.escape_path_segment(path)
         )
@@ -512,7 +594,7 @@ class SecretsApi:
         """
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/metadata/"
             + _client.escape_path_segment(path)
         )
@@ -528,7 +610,7 @@ class SecretsApi:
         """As :meth:`kv_v2_read_metadata`, without blocking the event loop."""
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/metadata/"
             + _client.escape_path_segment(path)
         )
@@ -557,7 +639,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/metadata/"
             + _client.escape_path_segment(path)
         )
@@ -576,7 +658,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/metadata/"
             + _client.escape_path_segment(path)
         )
@@ -601,7 +683,7 @@ class SecretsApi:
         """
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/metadata/"
             + _client.escape_path_segment(path)
         )
@@ -617,7 +699,7 @@ class SecretsApi:
         """As :meth:`kv_v2_delete_metadata_and_all_versions`, without blocking the event loop."""
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/metadata/"
             + _client.escape_path_segment(path)
         )
@@ -637,7 +719,7 @@ class SecretsApi:
         """
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/metadata/"
             + _client.escape_path_segment(path)
             + "/"
@@ -650,7 +732,7 @@ class SecretsApi:
         """As :meth:`kv_v2_list`, without blocking the event loop."""
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/metadata/"
             + _client.escape_path_segment(path)
             + "/"
@@ -672,7 +754,7 @@ class SecretsApi:
         """
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/subkeys/"
             + _client.escape_path_segment(path)
         )
@@ -688,7 +770,7 @@ class SecretsApi:
         """As :meth:`kv_v2_read_subkeys`, without blocking the event loop."""
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/subkeys/"
             + _client.escape_path_segment(path)
         )
@@ -717,7 +799,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/undelete/"
             + _client.escape_path_segment(path)
         )
@@ -736,7 +818,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "kv-v2"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "kv-v2"))
             + "/undelete/"
             + _client.escape_path_segment(path)
         )
@@ -756,7 +838,7 @@ class SecretsApi:
         """
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/backup/"
             + _client.escape_path_segment(name)
         )
@@ -772,7 +854,7 @@ class SecretsApi:
         """As :meth:`transit_back_up_key`, without blocking the event loop."""
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/backup/"
             + _client.escape_path_segment(name)
         )
@@ -800,7 +882,7 @@ class SecretsApi:
         """
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/byok-export/"
             + _client.escape_path_segment(destination)
             + "/"
@@ -819,7 +901,7 @@ class SecretsApi:
         """As :meth:`transit_byok_key`, without blocking the event loop."""
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/byok-export/"
             + _client.escape_path_segment(destination)
             + "/"
@@ -851,7 +933,7 @@ class SecretsApi:
         """
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/byok-export/"
             + _client.escape_path_segment(destination)
             + "/"
@@ -873,7 +955,7 @@ class SecretsApi:
         """As :meth:`transit_byok_key_version`, without blocking the event loop."""
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/byok-export/"
             + _client.escape_path_segment(destination)
             + "/"
@@ -894,7 +976,7 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/cache-config"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/cache-config"
         query = _client.query_parameters(options)
         return _client.send(self._client, "GET", request_path, None, query, options, JsonValue.read_json_dict)
 
@@ -904,7 +986,7 @@ class SecretsApi:
         options: VaultRequestOptions | None = None,
     ) -> VaultResponse[dict[str, JsonValue]] | None:
         """As :meth:`transit_read_cache_configuration`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/cache-config"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/cache-config"
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "GET", request_path, None, query, options, JsonValue.read_json_dict)
 
@@ -926,7 +1008,7 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/cache-config"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/cache-config"
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -939,7 +1021,7 @@ class SecretsApi:
         """As :meth:`transit_configure_cache`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/cache-config"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/cache-config"
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -953,7 +1035,7 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/config/keys"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/config/keys"
         query = _client.query_parameters(options)
         return _client.send(self._client, "GET", request_path, None, query, options, JsonValue.read_json_dict)
 
@@ -963,7 +1045,7 @@ class SecretsApi:
         options: VaultRequestOptions | None = None,
     ) -> VaultResponse[dict[str, JsonValue]] | None:
         """As :meth:`transit_read_keys_configuration`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/config/keys"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/config/keys"
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "GET", request_path, None, query, options, JsonValue.read_json_dict)
 
@@ -985,7 +1067,7 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/config/keys"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/config/keys"
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -998,7 +1080,7 @@ class SecretsApi:
         """As :meth:`transit_configure_keys`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/config/keys"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/config/keys"
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -1027,7 +1109,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/datakey/"
             + _client.escape_path_segment(plaintext)
             + "/"
@@ -1049,7 +1131,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/datakey/"
             + _client.escape_path_segment(plaintext)
             + "/"
@@ -1080,7 +1162,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/decrypt/"
             + _client.escape_path_segment(name)
         )
@@ -1099,7 +1181,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/decrypt/"
             + _client.escape_path_segment(name)
         )
@@ -1128,7 +1210,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/encrypt/"
             + _client.escape_path_segment(name)
         )
@@ -1147,7 +1229,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/encrypt/"
             + _client.escape_path_segment(name)
         )
@@ -1168,7 +1250,7 @@ class SecretsApi:
         """
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/export/"
             + _client.escape_path_segment(type_)
             + "/"
@@ -1187,7 +1269,7 @@ class SecretsApi:
         """As :meth:`transit_export_key`, without blocking the event loop."""
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/export/"
             + _client.escape_path_segment(type_)
             + "/"
@@ -1218,7 +1300,7 @@ class SecretsApi:
         """
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/export/"
             + _client.escape_path_segment(type_)
             + "/"
@@ -1240,7 +1322,7 @@ class SecretsApi:
         """As :meth:`transit_export_key_version`, without blocking the event loop."""
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/export/"
             + _client.escape_path_segment(type_)
             + "/"
@@ -1264,7 +1346,7 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/hash"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/hash"
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -1277,7 +1359,7 @@ class SecretsApi:
         """As :meth:`transit_hash`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/hash"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/hash"
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -1303,7 +1385,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/hash/"
             + _client.escape_path_segment(urlalgorithm)
         )
@@ -1322,7 +1404,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/hash/"
             + _client.escape_path_segment(urlalgorithm)
         )
@@ -1349,7 +1431,12 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/hmac/" + _client.escape_path_segment(name)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
+            + "/hmac/"
+            + _client.escape_path_segment(name)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -1363,7 +1450,12 @@ class SecretsApi:
         """As :meth:`transit_generate_hmac`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/hmac/" + _client.escape_path_segment(name)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
+            + "/hmac/"
+            + _client.escape_path_segment(name)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -1391,7 +1483,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/hmac/"
             + _client.escape_path_segment(name)
             + "/"
@@ -1413,7 +1505,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/hmac/"
             + _client.escape_path_segment(name)
             + "/"
@@ -1432,14 +1524,14 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/keys/"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/keys/"
         query = _client.query_parameters(options)
         query.append(("list", "true"))
         return _client.send(self._client, "GET", request_path, None, query, options, StandardListResponse.from_json)
 
     async def transit_list_keys_async(self, *, options: VaultRequestOptions | None = None) -> VaultResponse[StandardListResponse] | None:
         """As :meth:`transit_list_keys`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/keys/"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/keys/"
         query = _client.query_parameters(options)
         query.append(("list", "true"))
         return await _client.send_async(self._client, "GET", request_path, None, query, options, StandardListResponse.from_json)
@@ -1455,13 +1547,23 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/keys/" + _client.escape_path_segment(name)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
+            + "/keys/"
+            + _client.escape_path_segment(name)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "GET", request_path, None, query, options, JsonValue.read_json_dict)
 
     async def transit_read_key_async(self, name: str, *, options: VaultRequestOptions | None = None) -> VaultResponse[dict[str, JsonValue]] | None:
         """As :meth:`transit_read_key`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/keys/" + _client.escape_path_segment(name)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
+            + "/keys/"
+            + _client.escape_path_segment(name)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "GET", request_path, None, query, options, JsonValue.read_json_dict)
 
@@ -1485,7 +1587,12 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/keys/" + _client.escape_path_segment(name)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
+            + "/keys/"
+            + _client.escape_path_segment(name)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -1499,7 +1606,12 @@ class SecretsApi:
         """As :meth:`transit_create_key`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/keys/" + _client.escape_path_segment(name)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
+            + "/keys/"
+            + _client.escape_path_segment(name)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -1514,13 +1626,23 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/keys/" + _client.escape_path_segment(name)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
+            + "/keys/"
+            + _client.escape_path_segment(name)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "DELETE", request_path, None, query, options, JsonValue.read_json_dict)
 
     async def transit_delete_key_async(self, name: str, *, options: VaultRequestOptions | None = None) -> VaultResponse[dict[str, JsonValue]] | None:
         """As :meth:`transit_delete_key`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/keys/" + _client.escape_path_segment(name)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
+            + "/keys/"
+            + _client.escape_path_segment(name)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "DELETE", request_path, None, query, options, JsonValue.read_json_dict)
 
@@ -1546,7 +1668,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/config"
@@ -1566,7 +1688,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/config"
@@ -1596,7 +1718,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/csr"
@@ -1616,7 +1738,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/csr"
@@ -1646,7 +1768,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/import"
@@ -1666,7 +1788,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/import"
@@ -1696,7 +1818,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/import_version"
@@ -1716,7 +1838,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/import_version"
@@ -1746,7 +1868,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/rotate"
@@ -1766,7 +1888,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/rotate"
@@ -1796,7 +1918,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/set-certificate"
@@ -1816,7 +1938,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/set-certificate"
@@ -1846,7 +1968,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/trim"
@@ -1866,7 +1988,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/keys/"
             + _client.escape_path_segment(name)
             + "/trim"
@@ -1892,7 +2014,7 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/random"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/random"
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -1905,7 +2027,7 @@ class SecretsApi:
         """As :meth:`transit_generate_random`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/random"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/random"
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -1932,7 +2054,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/random/"
             + _client.escape_path_segment(source)
         )
@@ -1951,7 +2073,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/random/"
             + _client.escape_path_segment(source)
         )
@@ -1983,7 +2105,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/random/"
             + _client.escape_path_segment(source)
             + "/"
@@ -2005,7 +2127,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/random/"
             + _client.escape_path_segment(source)
             + "/"
@@ -2036,7 +2158,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/random/"
             + _client.escape_path_segment(urlbytes)
         )
@@ -2055,7 +2177,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/random/"
             + _client.escape_path_segment(urlbytes)
         )
@@ -2080,7 +2202,7 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/restore"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/restore"
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -2093,7 +2215,7 @@ class SecretsApi:
         """As :meth:`transit_restore_key`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/restore"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/restore"
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -2119,7 +2241,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/restore/"
             + _client.escape_path_segment(name)
         )
@@ -2138,7 +2260,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/restore/"
             + _client.escape_path_segment(name)
         )
@@ -2167,7 +2289,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/rewrap/"
             + _client.escape_path_segment(name)
         )
@@ -2186,7 +2308,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/rewrap/"
             + _client.escape_path_segment(name)
         )
@@ -2213,7 +2335,12 @@ class SecretsApi:
         """
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/sign/" + _client.escape_path_segment(name)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
+            + "/sign/"
+            + _client.escape_path_segment(name)
+        )
         query = _client.query_parameters(options)
         return _client.send(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -2227,7 +2354,12 @@ class SecretsApi:
         """As :meth:`transit_sign`, without blocking the event loop."""
         if request is None:
             raise TypeError("request must not be None.")
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/sign/" + _client.escape_path_segment(name)
+        request_path = (
+            "/v1/"
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
+            + "/sign/"
+            + _client.escape_path_segment(name)
+        )
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "POST", request_path, request, query, options, JsonValue.read_json_dict)
 
@@ -2255,7 +2387,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/sign/"
             + _client.escape_path_segment(name)
             + "/"
@@ -2277,7 +2409,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/sign/"
             + _client.escape_path_segment(name)
             + "/"
@@ -2308,7 +2440,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/verify/"
             + _client.escape_path_segment(name)
         )
@@ -2327,7 +2459,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/verify/"
             + _client.escape_path_segment(name)
         )
@@ -2358,7 +2490,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/verify/"
             + _client.escape_path_segment(name)
             + "/"
@@ -2380,7 +2512,7 @@ class SecretsApi:
             raise TypeError("request must not be None.")
         request_path = (
             "/v1/"
-            + _client.escape_path_segment(_client.mount_path_or(options, "transit"))
+            + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit"))
             + "/verify/"
             + _client.escape_path_segment(name)
             + "/"
@@ -2399,12 +2531,12 @@ class SecretsApi:
         :returns: Vault's response; ``None`` if it has no body
         :raises VaultResponseError: Vault refuses the request
         """
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/wrapping_key"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/wrapping_key"
         query = _client.query_parameters(options)
         return _client.send(self._client, "GET", request_path, None, query, options, JsonValue.read_json_dict)
 
     async def transit_read_wrapping_key_async(self, *, options: VaultRequestOptions | None = None) -> VaultResponse[dict[str, JsonValue]] | None:
         """As :meth:`transit_read_wrapping_key`, without blocking the event loop."""
-        request_path = "/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "transit")) + "/wrapping_key"
+        request_path = "/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "transit")) + "/wrapping_key"
         query = _client.query_parameters(options)
         return await _client.send_async(self._client, "GET", request_path, None, query, options, JsonValue.read_json_dict)

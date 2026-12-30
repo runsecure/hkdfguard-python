@@ -20,7 +20,8 @@ only from its verified install location (see the repository README, "Native acce
 The library is loaded on first use, only after its location, signature and dependencies pass this
 platform's checks (dependencies: only from System32 on Windows, only from dyld's shared cache on
 macOS, each through a trusted path on Linux): `%ProgramFiles%\HkdfGuard\v1` on Windows, the `libhkdfguard1` package's directory on
-Linux, `/Library/Application Support/HkdfGuard/v1` or `~/.hkdfguard/v1` on Apple silicon Macs.
+Linux, `/Library/Application Support/HkdfGuard/v1` or, only after `allow_mac_user_install()`,
+`~/.hkdfguard/v1` on Apple silicon Macs. On Linux the owning package must be 0.9.4 or later.
 `HkdfGuardNative` calls the library's functions (each returns its status; an argument the library
 would refuse is refused first), and `capabilities()` says which function groups it exports.
 `NativeStatus` lists every status the library returns, number for number with its header, and

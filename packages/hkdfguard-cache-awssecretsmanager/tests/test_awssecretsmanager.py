@@ -756,3 +756,20 @@ def test_a_response_for_another_secret_is_refused_and_nothing_is_cached(aws: Fak
     aws.set_string("prod/Db", "right")
     assert decrypt_string(cache, "prod/Db") == "right"
     assert aws.gets == ["prod/Db", "prod/Db"]
+
+
+def test_a_client_that_would_expose_the_secrets_is_refused(ring: DefaultKeyRing) -> None:
+    def made(**settings: Any) -> Any:
+        return botocore.session.get_session().create_client("secretsmanager", region_name="us-east-1", aws_access_key_id="testing",
+                                                            aws_secret_access_key="testing", **settings)
+
+    for endpoint in ("http://user:pw@sm.example:8080", "http://10.0.0.1", "http://localhost.example", "http://127.0.0.1.example"):
+        with pytest.raises(ValueError, match="isn't https") as raised:
+            AwsSecretsManagerSecretCache(made(endpoint_url=endpoint), ring)
+        assert "example" not in str(raised.value) and "pw" not in str(raised.value)
+    for settings in ({"use_ssl": False}, {"verify": False}, {"verify": False, "endpoint_url": "https://sm.example"}):
+        with pytest.raises(ValueError, match="could"):
+            AwsSecretsManagerSecretCache(made(**settings), ring)
+    for endpoint in ("https://sm.example", "http://localhost:4566", "http://127.0.0.1:4566", "http://[::1]:4566"):
+        AwsSecretsManagerSecretCache(made(endpoint_url=endpoint), ring)
+    AwsSecretsManagerSecretCache(made(verify=__file__), ring)

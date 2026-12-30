@@ -14,6 +14,7 @@ from hkdfguard.abstractions import (
     BinaryDestination,
     EncryptedFormatProvider,
     KeyNotFoundError,
+    KeyVersions,
     ObjectClosedError,
     ProtectedConfigurationPurpose,
     Utf8,
@@ -101,11 +102,12 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
                  algorithm: AeadAlgorithm = AeadAlgorithm.AES_256_GCM) -> None:
         """:param format_provider: formats/parses the protected values, e.g. DefaultFormatProvider
         :param key_version: the version stamped on every value - the version the host registers this
-            DEK's key file under
+            DEK's key file under: a signed 32-bit integer, or no host could read the values
         :param algorithm: the AEAD every value is sealed with - the algorithm the host registers the
             key file with
-        :raises TypeError: ``format_provider`` is ``None``
-        :raises ValueError: ``algorithm`` isn't an :class:`~hkdfguard.abstractions.AeadAlgorithm`
+        :raises TypeError: ``format_provider`` is ``None``, or ``key_version`` isn't an int
+        :raises ValueError: ``key_version`` is outside the signed 32-bit range, or ``algorithm`` isn't
+            an :class:`~hkdfguard.abstractions.AeadAlgorithm`
         """
         self._start(format_provider, key_version, algorithm, random_key(KEY_LENGTH), EncryptionBudget())
 
@@ -123,6 +125,7 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
         try:
             if format_provider is None:
                 raise TypeError("format_provider must not be None.")
+            KeyVersions.require_valid(key_version, "key_version")
             if not isinstance(algorithm, AeadAlgorithm):
                 raise ValueError(f"{algorithm!r} is not a supported AEAD algorithm.")
             # An AES-256-GCM session is keyed with the DEK itself, so shares its buffer; a
@@ -239,8 +242,8 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
         caller's buffer is only read.
 
         :raises TypeError: ``plaintext`` is neither a ``str`` nor a buffer
-        :raises ValueError: ``secret_identifier`` is empty or not valid UTF-16, or a buffer
-            ``plaintext`` isn't well-formed UTF-8
+        :raises ValueError: ``secret_identifier`` is empty or not valid UTF-16, a ``str``
+            ``plaintext`` holds an unpaired surrogate, or a buffer isn't well-formed UTF-8
         :raises ObjectClosedError: the protector has been closed
         """
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION

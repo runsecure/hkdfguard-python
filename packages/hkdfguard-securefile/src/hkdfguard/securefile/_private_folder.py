@@ -63,8 +63,39 @@ def verify_private_folder(folder: str) -> str:
     return verify(os.path.normpath(folder), os.geteuid(), status_or_none, read_link)
 
 
+def verify_private_parent(path: str) -> str:
+    """Raises unless ``path``, which need not exist, is somewhere only this process's user and the
+    administrators could rename or replace it once made: the deepest folder above it that exists, and
+    every one above that, passes the rule :func:`verify_private_folder` has for the folders above its
+    own. So a root-owned sticky folder such as ``/tmp`` passes. Call it before creating ``path`` and any
+    folders missing above it, so that nothing is made through a link or in a folder someone else controls.
+
+    :param path: an absolute path, as :func:`verify_private_folder` takes it
+    :returns: the path that existing folder resolves to
+    :raises ValueError: on Linux and macOS, the path holds ``..``
+    :raises PermissionError: a folder above it could be changed by someone else
+    :raises OSError: what exists above it isn't a folder, or could not be examined
+    """
+    if sys.platform == "win32":
+        existing = _deepest_existing(os.path.abspath(path), lambda item: os.path.lexists(_extended_length(item)))
+        verify_windows(existing, _win32.current_user_sid(), lambda item: _win32.security_descriptor_of(_extended_length(item)),
+                       lambda item: _win32.file_attributes(_extended_length(item)), _win32.account_name, above=True)
+        return existing
+    if ".." in path.split("/"):
+        raise ValueError(f"'{path}' holds '..', which the system resolves only after following symbolic links. Pass the full path.")
+    return verify(_deepest_existing(os.path.normpath(path), os.path.lexists), os.geteuid(), status_or_none, read_link, above=True)
+
+
+def _deepest_existing(path: str, exists: Callable[[str], bool]) -> str:
+    """The deepest folder above ``path`` that exists; the root, if none does."""
+    folder = os.path.dirname(path)
+    while not exists(folder) and os.path.dirname(folder) != folder:
+        folder = os.path.dirname(folder)
+    return folder
+
+
 def verify_windows(folder: str, user: str, get_security: Callable[[str], SecurityDescriptorInfo], get_attributes: Callable[[str], int],
-                   account_name: AccountName) -> None:
+                   account_name: AccountName, *, above: bool = False) -> None:
     """:func:`verify_private_folder`'s Windows rules over the security descriptors and attributes given.
 
     Checked from the drive root down, so once a folder has passed, no one else can swap what is below it
@@ -75,6 +106,7 @@ def verify_windows(folder: str, user: str, get_security: Callable[[str], Securit
     the folder, but each file written there would take them.
 
     :param user: the SID of the user writing
+    :param above: ``folder`` is only a folder above the one to be written: held to their rule
     """
     checks = WindowsKeyFileChecks
     trusted = (*checks.ALWAYS_TRUSTED, user, _OWNER_RIGHTS)
@@ -85,7 +117,7 @@ def verify_windows(folder: str, user: str, get_security: Callable[[str], Securit
         security = get_security(item)
         if index > 0 and get_attributes(item) & _win32.FILE_ATTRIBUTE_REPARSE_POINT:
             raise _refused(folder, f"'{item}' is a symbolic link, junction or other reparse point; write to the real folder")
-        if index == len(items) - 1:
+        if index == len(items) - 1 and not above:
             # Write attributes too: enough to turn an empty folder into a junction.
             guarded = checks.GUARDED_RIGHTS | checks.WRITE_ATTRIBUTES
         else:
@@ -94,7 +126,7 @@ def verify_windows(folder: str, user: str, get_security: Callable[[str], Securit
         why = checks.why_untrusted(security, item, guarded, trusted, account_name=account_name, owners=owners)
         if why is not None:
             raise _refused(folder, why)
-        if index == len(items) - 1:
+        if index == len(items) - 1 and not above:
             why = checks.why_untrusted(_only_inherited(security), item, guarded, (*trusted, _CREATOR_OWNER), account_name=account_name,
                                        owners=owners)
             if why is not None:
@@ -121,26 +153,27 @@ def _extended_length(path: str) -> str:
 
 
 def verify(folder: str, effective_user_id: int, get_status: Callable[[str], UnixFileStatus | None],
-           get_link: Callable[[str], str | None]) -> str:
-    """:func:`verify_private_folder` over the statuses and links given."""
+           get_link: Callable[[str], str | None], *, above: bool = False) -> str:
+    """:func:`verify_private_folder` over the statuses and links given; with ``above``,
+    :func:`verify_private_parent` over the existing folder given."""
     named = get_status(folder)
-    if named is not None and named.type is UnixFileType.SYMBOLIC_LINK:
+    if not above and named is not None and named.type is UnixFileType.SYMBOLIC_LINK:
         raise PermissionError(f"'{folder}' is a symbolic link: write to the folder itself.")
 
     def status_of(path: str) -> UnixFileStatus | None:
         status = get_status(path)
         return None if status is None else replace(status, filesystem=None)
 
-    def above(path: str) -> UnixFileStatus | None:
+    def status_above(path: str) -> UnixFileStatus | None:
         status = status_of(path)
         if status is not None and status.type is UnixFileType.DIRECTORY and status.owner_id == 0 and status.mode & _STICKY:
             return replace(status, mode=status.mode & ~(UnixFileStatus.GROUP_WRITE | UnixFileStatus.OTHER_WRITE), acl_write_grants=())
         return status
 
     trust = KeyFileTrust(unix_user_ids=[effective_user_id])
-    resolved = UnixKeyFileChecks.resolve(folder, trust, above, get_link, expected_type=UnixFileType.DIRECTORY, what=_WHAT)
+    resolved = UnixKeyFileChecks.resolve(folder, trust, status_above, get_link, expected_type=UnixFileType.DIRECTORY, what=_WHAT)
     assert resolved is not None  # a missing path raises unless allow_missing
-    status = status_of(resolved)
+    status = (status_above if above else status_of)(resolved)
     if status is None:
         raise FileNotFoundError(f"{_WHAT} '{folder}' was not found.")
     # The folder itself has no sticky allowance: it is where the files go.

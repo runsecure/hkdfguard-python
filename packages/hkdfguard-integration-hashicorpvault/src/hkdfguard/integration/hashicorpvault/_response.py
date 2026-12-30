@@ -4,7 +4,7 @@ and a wrapped response's - protected as they are read - and the errors a refusal
 from __future__ import annotations
 
 import http.client
-from collections.abc import Callable
+from collections.abc import Buffer, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.message import Message
@@ -188,13 +188,36 @@ def is_token_lookup(url: str) -> bool:
     return path.endswith(("/auth/token/lookup", "/auth/token/lookup-self"))
 
 
-def find_data_ids(body: memoryview) -> list[tuple[int, int]]:
+class DeadlineJsonReader(JsonReader):
+    """A :class:`JsonReader` that keeps to a request's deadline: parsing a body that arrived in time
+    can take far longer than reading it did."""
+
+    _INTERVAL = 1024
+
+    def __init__(self, json: Buffer, check_deadline: Callable[[], None]) -> None:
+        """:param check_deadline: raises once the deadline has passed"""
+        super().__init__(json)
+        self._check_deadline = check_deadline
+        self._until_check = 1
+
+    def _checkpoint(self) -> None:
+        self._until_check -= 1
+        if self._until_check <= 0:
+            self._until_check = self._INTERVAL
+            self._check_deadline()
+
+
+def _no_deadline() -> None:
+    pass
+
+
+def find_data_ids(body: memoryview, check_deadline: Callable[[], None] = _no_deadline) -> list[tuple[int, int]]:
     """Where each data.id string's escaped text sits in ``body``, and its length: a top-level "data"
     object's "id" members that are strings, nothing nested deeper. Overwriting one keeps its length, so
     the JSON stays as it was. A body that isn't JSON has none; malformed, those before the fault."""
     ids: list[tuple[int, int]] = []
     try:
-        reader = JsonReader(body)
+        reader = DeadlineJsonReader(body, check_deadline)
         if not reader.read() or reader.token() is not JsonToken.START_OBJECT:
             return ids
         while reader.read() and reader.token() is JsonToken.PROPERTY_NAME:
@@ -231,31 +254,34 @@ def redact_ids_equal_to(body: memoryview, ids: list[tuple[int, int]], token: mem
             body[start:start + length] = b"*" * length
 
 
-def read_response[T](body: memoryview, token_protector: DataProtector, reader: Callable[[JsonValue], T | None]) -> VaultResponse[T] | None:  # noqa: PLR0912 - one per member
+def read_response[T](body: memoryview, token_protector: DataProtector, reader: Callable[[JsonValue], T | None],  # noqa: PLR0912 - one per member
+                     check_deadline: Callable[[], None] = _no_deadline) -> VaultResponse[T] | None:
     """``body`` as a response - the standard envelope when it has a "data" member (as
     vault-client-go decides), or "auth" or "wrap_info", so a token is never mistaken for data;
     otherwise the body whole as its data - its data read with ``reader``; ``None`` if it is empty.
     The tokens in auth.client_token and wrap_info.token are protected straight from the body's bytes.
 
-    :raises VaultJsonError: the body isn't JSON, or not of the shape ``reader`` reads
+    :param check_deadline: raises once the request's deadline has passed; called throughout
+    :raises VaultJsonError: the body isn't JSON, holds more than :data:`MAX_JSON_VALUES` values in all, or not of the shape ``reader`` reads
     """
     if not len(body):
         return None
-    if not _is_envelope(body):
-        return VaultResponse(data=JsonValue.parse(body).read_model(reader))
+    if not _is_envelope(body, check_deadline):
+        return VaultResponse(data=JsonValue.parse(body, reader=DeadlineJsonReader(body, check_deadline)).read_model(reader))
 
+    # One for the whole response, whichever member its values are in.
     budget = JsonBudget()
     try:
-        json = JsonReader(body)
+        json = DeadlineJsonReader(body, check_deadline)
         json.read()
         fields: dict[str, object] = {}
         while json.read() and json.token() is JsonToken.PROPERTY_NAME:
             name = json.get_string()
             json.read()
             if name == "auth":
-                fields["auth"] = _read_auth(json, token_protector)
+                fields["auth"] = _read_auth(json, token_protector, budget)
             elif name == "wrap_info":
-                fields["wrap_info"] = _read_wrap_info(json, token_protector)
+                fields["wrap_info"] = _read_wrap_info(json, token_protector, budget)
             else:
                 value = JsonValue.read_from(json, budget)
                 match name:
@@ -297,10 +323,10 @@ def response_error(status: int, body: memoryview, method: str, url: str) -> Vaul
     return VaultResponseError(message, status, [], raw, method, url)
 
 
-def _is_envelope(body: memoryview) -> bool:
+def _is_envelope(body: memoryview, check_deadline: Callable[[], None]) -> bool:
     # Whether body is an object with a "data", "auth" or "wrap_info" member. Malformed, it isn't.
     try:
-        reader = JsonReader(body)
+        reader = DeadlineJsonReader(body, check_deadline)
         if not reader.read() or reader.token() is not JsonToken.START_OBJECT:
             return False
         while reader.read() and reader.token() is JsonToken.PROPERTY_NAME:
@@ -313,12 +339,12 @@ def _is_envelope(body: memoryview) -> bool:
     return False
 
 
-def _read_auth(json: JsonReader, token_protector: DataProtector) -> VaultResponseAuth | None:
+def _read_auth(json: JsonReader, token_protector: DataProtector, budget: JsonBudget) -> VaultResponseAuth | None:
     if json.token() is JsonToken.NULL:
         return None
     if json.token() is not JsonToken.START_OBJECT:
         raise VaultJsonError("Expected a JSON object for auth.")
-    token, m = _read_members(json, "client_token", token_protector)
+    token, m = _read_members(json, "client_token", token_protector, budget)
 
     def member(name: str) -> JsonValue:
         return m.get(name, JsonValue.NULL)
@@ -337,12 +363,12 @@ def _read_auth(json: JsonReader, token_protector: DataProtector) -> VaultRespons
         member("mfa_requirement").read_model(VaultMfaRequirement.from_json))
 
 
-def _read_wrap_info(json: JsonReader, token_protector: DataProtector) -> VaultResponseWrapInfo | None:
+def _read_wrap_info(json: JsonReader, token_protector: DataProtector, budget: JsonBudget) -> VaultResponseWrapInfo | None:
     if json.token() is JsonToken.NULL:
         return None
     if json.token() is not JsonToken.START_OBJECT:
         raise VaultJsonError("Expected a JSON object for wrap_info.")
-    token, m = _read_members(json, "token", token_protector)
+    token, m = _read_members(json, "token", token_protector, budget)
 
     def member(name: str) -> JsonValue:
         return m.get(name, JsonValue.NULL)
@@ -351,7 +377,8 @@ def _read_wrap_info(json: JsonReader, token_protector: DataProtector) -> VaultRe
                                  member("creation_path").read_str(), member("wrapped_accessor").read_str())
 
 
-def _read_members(json: JsonReader, token_name: str, token_protector: DataProtector) -> tuple[StaticVaultToken | None, dict[str, JsonValue]]:
+def _read_members(json: JsonReader, token_name: str, token_protector: DataProtector,
+                  budget: JsonBudget) -> tuple[StaticVaultToken | None, dict[str, JsonValue]]:
     # The members of the object json has just started, the one named token_name protected rather than read.
     token: StaticVaultToken | None = None
     values: dict[str, JsonValue] = {}
@@ -362,7 +389,7 @@ def _read_members(json: JsonReader, token_name: str, token_protector: DataProtec
         if is_token:
             token = _protect_token(json, token_protector)
         else:
-            values[name] = JsonValue.read_from(json)
+            values[name] = JsonValue.read_from(json, budget)
     return token, values
 
 

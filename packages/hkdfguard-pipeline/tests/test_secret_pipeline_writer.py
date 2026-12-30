@@ -319,6 +319,21 @@ class TestSecretPipelineWriter(SecretPipelineWriterContract):
         assert (shared / "below" / "item").exists()
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+    def test_no_folder_is_created_below_one_others_could_change(self, tmp_path: Path) -> None:
+        # Whoever can change it could put a link there, and have folders made wherever it leads.
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        self.store.set("item", "value")
+        with FakeWriter(self.protector, ["item"], self.store) as writer:
+            writer.pull_secrets()
+            with pytest.raises(PermissionError, match="writable by"):
+                writer.write_protected_secret_files(shared / "a" / "b")
+            with pytest.raises(PermissionError, match="writable by"):
+                writer.write_json_secrets(shared / "a" / "b" / "secrets.json")
+            assert list(shared.iterdir()) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
     def test_a_new_folder_is_created_with_an_explicit_mode(self, tmp_path: Path) -> None:
         self.store.set("item", "value")
         previous = os.umask(0)

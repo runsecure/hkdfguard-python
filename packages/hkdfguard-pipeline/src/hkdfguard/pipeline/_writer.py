@@ -29,7 +29,7 @@ from hkdfguard.abstractions import (
 )
 from hkdfguard.abstractions._streams import write_all
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError, SecretJsonBody, SecretValueReceiver
-from hkdfguard.securefile import verify_private_folder
+from hkdfguard.securefile import verify_private_folder, verify_private_parent
 
 _KEY_SEPARATOR: Final = "#"
 _FILE_NAME_SEPARATOR: Final = "__"
@@ -578,7 +578,8 @@ class _Folder:
     another (:func:`hkdfguard.securefile.verify_private_folder`): on Linux and macOS owned by someone
     else, writable by its group or others, or under a folder that is, a root-owned sticky one such as
     /tmp aside; on Windows by its owner and access control list, and those of the folders above it. A
-    folder that doesn't exist is created ``rwxr-xr-x`` (less the umask)."""
+    folder that doesn't exist is created ``rwxr-xr-x`` (less the umask), once the folders above it that do
+    exist have passed."""
 
     def __init__(self, path: str) -> None:
         """:param path: the folder, absolute
@@ -588,7 +589,10 @@ class _Folder:
         """
         self.path = path
         self._fd: int | None = None
-        _make_folders(path)
+        if not os.path.lexists(_extended_length(path)):
+            # Before anything is made: through a link of someone else's, folders would be created wherever it leads.
+            verify_private_parent(path)
+            _make_folders(path)
         if sys.platform == "win32":
             info = os.lstat(path)
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:

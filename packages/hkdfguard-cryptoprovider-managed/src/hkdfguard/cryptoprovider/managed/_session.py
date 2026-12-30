@@ -37,7 +37,11 @@ class EncryptionBudget:
     SP 800-38D caps an AES-GCM key at 2^32 encryptions; past that the chance of a repeated nonce -
     which breaks both confidentiality and integrity for everything under the key - is no longer
     negligible. ChaCha20-Poly1305 has the same 96-bit random nonce, so the same limit applies. One
-    budget is shared by every session built on the same key. Thread-safe."""
+    budget is shared by every session built on the same key. Thread-safe.
+
+    A budget belongs to the process that made it. In a forked child each process would count from the
+    same point, so together they could pass the limit: :meth:`consume` refuses there. Decryption
+    doesn't consume, so it still works."""
 
     DEFAULT_LIMIT: Final = 1 << 31
     """Hard stop: half the NIST limit, leaving headroom below it. A managed key's DEK never leaves
@@ -54,6 +58,7 @@ class EncryptionBudget:
         self.warning_threshold: Final = warning_threshold
         self.limit: Final = limit
         self._count = 0
+        self._pid = os.getpid()
         self._lock = threading.Lock()
 
     @property
@@ -66,7 +71,12 @@ class EncryptionBudget:
         """Reserves one encryption. ``True`` exactly once, for the reservation that reaches the warning threshold.
 
         :raises EncryptionLimitReachedError: the limit has been reached; the key must be rotated
+        :raises RuntimeError: this process was forked from the one that made the key
         """
+        pid = os.getpid()
+        if pid != self._pid:
+            raise RuntimeError(f"This key was made in process {self._pid}, and this is {pid}, a fork of it: each process would count the key's "
+                               "encryptions separately. Make keys after forking; decryption still works.")
         with self._lock:
             if self._count >= self.limit:
                 raise EncryptionLimitReachedError(

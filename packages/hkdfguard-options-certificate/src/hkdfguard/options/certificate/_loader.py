@@ -366,8 +366,10 @@ def _from_pkcs12(path: str, password: bytearray | None, trust: KeyFileTrust, req
                  allow_unprotected: bool = False) -> LoadedCertificate:
     data = _files.read_file(path, trust)
     try:
-        # Read for its certificate alone, a file needs no password but must be protected all the same:
-        # without a MAC, whoever can write it can swap the certificate.
+        # Read for its certificate alone, a file needs no password, but one with no MAC, or with a key in
+        # the clear, is refused all the same: neither is how a protected file is exported. The MAC then
+        # verifies under the empty password, which anyone can compute, so it shows the file is whole, not
+        # who wrote it: that rests on the file's owner and permissions, and on Thumbprint when it is set.
         contents = _pkcs12.decode(data, password, require_protection=not allow_unprotected)
     except BaseException:
         # The whole file: a key in the clear, if it holds one.

@@ -195,6 +195,43 @@ def test_a_missing_secret_isnt_remembered_so_a_file_added_later_is_found(folder:
     assert decrypt_string(cache, "item") == "value"
 
 
+def test_repeated_misses_list_the_folder_once_until_the_listing_ages(folder: Path, ring: DefaultKeyRing, monkeypatch: pytest.MonkeyPatch) -> None:
+    write(folder, ring, "item", "value")
+    cache = create_cache(folder, ring)
+    now = 1000.0
+    monkeypatch.setattr(cache, "_clock", lambda: now)
+    listed: list[object] = []
+    listdir = os.listdir
+
+    def counted(path: Any) -> list[str]:
+        listed.append(path)
+        return listdir(path)
+
+    monkeypatch.setattr(os, "listdir", counted)
+
+    for i in range(20):
+        assert cache.decrypt(f"absent-{i}", bytearray(16)) == 0
+    assert decrypt_string(cache, "ITEM") == "value"
+    assert len(listed) <= 2  # a filesystem that ignores case finds "ITEM" itself, and lists once more for its real spelling
+
+    listed.clear()
+    now += FilePerSecretCache.LISTING_LIFETIME.total_seconds()
+    assert cache.decrypt("absent", bytearray(16)) == 0
+    assert len(listed) == 1
+
+
+def test_a_file_added_later_is_found_by_another_spelling_once_the_listing_ages(folder: Path, ring: DefaultKeyRing,
+                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = create_cache(folder, ring)
+    now = 1000.0
+    monkeypatch.setattr(cache, "_clock", lambda: now)
+    assert cache.decrypt("item", bytearray(16)) == 0
+
+    write(folder, ring, "item", "value")
+    now += FilePerSecretCache.LISTING_LIFETIME.total_seconds()
+    assert decrypt_string(cache, "ITEM") == "value"
+
+
 def test_a_missing_or_empty_file_is_missing(folder: Path, ring: DefaultKeyRing) -> None:
     (folder / "empty").write_bytes(b" \n")
     cache = create_cache(folder, ring)

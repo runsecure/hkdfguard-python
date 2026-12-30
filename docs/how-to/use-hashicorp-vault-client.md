@@ -72,16 +72,22 @@ runs as, except on a developer machine:
 ```python
 from hkdfguard.securefile import KeyFileTrust
 
-options = VaultClientOptions.from_environment(token_protector, tls_file_trust=KeyFileTrust(unix_group_ids=[deploy_gid]))
+options = VaultClientOptions.from_environment(token_protector, allow_ca_from_environment=True,
+                                              tls_file_trust=KeyFileTrust(unix_group_ids=[deploy_gid]))
 ```
 
 `from_environment` refuses `VAULT_SKIP_VERIFY=true` with a `ValueError`, so a variable alone never
 turns certificate checks off. For development only, pass `allow_insecure_from_environment=True`.
+It refuses `VAULT_CACERT`, `VAULT_CACERT_BYTES` and `VAULT_CAPATH` in the same way, since they choose
+whose server is trusted as Vault, unless you pass `allow_ca_from_environment=True`; that also lets
+`SSL_CERT_FILE` and `SSL_CERT_DIR` replace the system's trust store, which are otherwise ignored.
+Whenever one is used, a warning names it (event 4, `CertificateAuthoritiesFromEnvironment`).
 
 A store's password is given encrypted, by a protector on your key ring created for
 `VaultTlsOptions.PASSWORD_PURPOSE` (`VaultTlsOptions.protect_password`). It's decrypted only while
 the store is read. To supply your own `ssl.SSLContext` instead, set `ssl_context`. You can't combine
-the two.
+the two. A context with `keylog_filename` set is refused, as `ssl.create_default_context` sets it from
+`SSLKEYLOGFILE`: whoever reads that file can decrypt every token and secret.
 
 The secret cache and the pipeline writer take the same `VaultTlsOptions` through their own `tls`
 option.
@@ -90,7 +96,12 @@ option.
 > local Vault Agent or dev server), or when you set `allow_unencrypted_http`, because every request
 > carries a token. Loopback means a loopback IP address (`127.0.0.1`, `[::1]`), or `localhost`
 > only if it resolves to loopback addresses alone, checked when the client is created and before a
-> redirect is followed. Prefer the IP address: a name is resolved again when the client connects.
+> redirect is followed. The address actually connected to is checked again before anything is sent. Set
+> `require_https` to refuse plain `http` on loopback too.
+
+A secrets engine's `mount_path` can't start with `sys`, `auth` or `identity`, Vault's own API. After the
+first segment they are refused too, since `admin/sys` is a namespace's API, unless the request's
+`VaultRequestOptions(allow_reserved_mount_segments=True)` says an engine really is mounted there.
 
 Errors keep secrets out of what gets logged. A response that isn't Vault's error list (a proxy's
 page, say) is never quoted in the exception's message; it is in `raw_response_bytes`. An
@@ -263,7 +274,7 @@ except VaultResponseError as error:
 | Optional fields | Zero values left out (`omitempty`) | `None` by default and left out, so `False` and `0` can be sent |
 | Response fields Vault types differently from its spec | Decoding fails | A number where the spec says string is read as its text |
 | Rate limiting | `rate.Limiter` | `VaultRateLimiter`, the same token bucket |
-| Retries | Yes, every method | Yes, as vault-client-go - except `sys/wrapping/unwrap` and `rewrap` (under any namespace, with or without a trailing slash), which use up their token, and every `POST`, which may be made twice: retried only if the request never left the process, or Vault answered 412 or 429. `VaultRetryOptions(replay_writes=True)` retries a `POST` as vault-client-go does |
+| Retries | Yes, every method | Yes, as vault-client-go - except a request for a wrapped response, and `sys/wrapping/unwrap` and `rewrap` (under any namespace, with or without a trailing slash), which use up their token, and every `POST`, which may be made twice: retried only if the request never left the process, or Vault answered 412 or 429. `VaultRetryOptions(replay_writes=True)` retries a `POST` as vault-client-go does |
 | Response size | Unlimited | At most `VaultClient.MAX_RESPONSE_LENGTH` (32 MiB, Vault's own request limit) and a million JSON values; `read_raw` streams larger bodies |
 | Timeout | Go's client timeout, for the whole exchange | `request_timeout` is a deadline for the whole request, retries included: a server answering a byte at a time is cut off at it |
 | MFA, namespaces, replication, callbacks, TLS | Yes | Yes, as vault-client-go |

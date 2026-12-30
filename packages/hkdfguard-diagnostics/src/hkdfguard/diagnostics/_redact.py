@@ -3,12 +3,12 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
-import json
 import re
-from collections.abc import Callable, Iterable
+import unicodedata
+from collections.abc import Iterable
 from typing import Final, Protocol, runtime_checkable
-from urllib.parse import quote, quote_plus
 
 REDACTED_NAME: Final = "[redacted]"
 """Replaces a secret's name in a failure that is logged or traced while sensitive logging is off."""
@@ -18,11 +18,6 @@ _WHOLE_TOKEN_BELOW: Final = 3
 
 _QUOTED_NAMES: Final = "_hkdfguard_quoted_names"
 """The attribute :func:`quotes_names` keeps an exception's names in."""
-
-_JSON_SHORT_ESCAPES: Final = {"\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
-_GO_SHORT_ESCAPES: Final = {**_JSON_SHORT_ESCAPES, "\a": "\\a", "\v": "\\v", '"': '\\"', "\\": "\\\\"}
-_HTML_ESCAPES: Final = str.maketrans({c: f"\\u{ord(c):04x}" for c in "<>&\u2028\u2029"})
-_LINE_ESCAPES: Final = str.maketrans({c: f"\\u{ord(c):04x}" for c in "\u2028\u2029"})
 
 
 @runtime_checkable
@@ -90,59 +85,78 @@ def redacted(error: BaseException, names: Iterable[object]) -> RedactedError:
 
 def _redact_name(message: str, name: str) -> str:
     whole_token = len(name.encode("utf-8", "surrogatepass")) < _WHOLE_TOKEN_BELOW
-    for spelling in _spellings(name):
-        pattern = re.escape(spelling)
-        if whole_token:
-            pattern = f"(?<![A-Za-z0-9_-]){pattern}(?![A-Za-z0-9_-])"
+    for pattern in _patterns(name, escapes=any(c in message for c in "%\\&+")):
+        bounded = f"(?<![A-Za-z0-9_-])(?:{pattern})(?![A-Za-z0-9_-])" if whole_token else pattern
         # re.ASCII: only ASCII letters match in either case.
-        message = re.sub(pattern, lambda _match: REDACTED_NAME, message, flags=re.IGNORECASE | re.ASCII)
+        message = re.sub(bounded, lambda _match: REDACTED_NAME, message, flags=re.IGNORECASE | re.ASCII)
     return message
 
 
-def _spellings(name: str) -> list[str]:
-    """``name`` as written, then every other way an error may quote it, longest first: URL path- and
-    query-escaped (a request URL); as Python's repr and ascii quote it, and Go's %q and %+q (Vault is
-    written in Go); and as JSON encoders write it inside a string - with and without HTML escaping,
-    ``/`` escaped as ``\\/``, and every non-alphanumeric or non-ASCII character as a ``\\uXXXX``
-    escape. Each is the text between the quotes."""
-    text = json.dumps(name, ensure_ascii=False)[1:-1]
-    json_forms = [text, text.translate(_LINE_ESCAPES), text.translate(_HTML_ESCAPES), json.dumps(name)[1:-1], _unicode_escaped(name)]
-    forms = [
-        # What each encoder leaves unescaped: Go's PathEscape, Python's quote, and everything escaped.
-        quote(name, safe="$&+=:@", errors="replace"), quote(name, safe="/", errors="replace"), quote(name, safe="", errors="replace"),
-        quote_plus(name, errors="replace"),
-        repr(name)[1:-1], ascii(name)[1:-1],
-        # As repr escapes it within longer text that holds both quotes.
-        repr("'\"" + name)[4:-1], ascii("'\"" + name)[4:-1],
-        _go_quoted(name, str.isprintable), _go_quoted(name, lambda c: " " <= c <= "~"),
-        *json_forms, *(form.replace("/", "\\/") for form in json_forms),
+def _patterns(name: str, *, escapes: bool) -> list[str]:
+    """Regular expressions for every way an error may quote ``name``: as written, and in Unicode's
+    composed and decomposed forms; with any of its characters escaped (see :func:`_escaped`), when the
+    message holds a character an escape starts with; and whole, in base64 or hexadecimal."""
+    forms = list(dict.fromkeys((name, unicodedata.normalize("NFC", name), unicodedata.normalize("NFD", name))))
+    patterns = ["".join(_escaped(match) for match in _RUNS.findall(form)) if escapes else re.escape(form) for form in forms]
+    data = name.encode("utf-8", "surrogatepass")
+    if len(data) >= _WHOLE_TOKEN_BELOW:
+        # Without its padding, which an encoder may leave out; "=" left behind says nothing.
+        encoded = base64.b64encode(data).rstrip(b"=").decode("ascii")
+        patterns += [re.escape(encoded), re.escape(encoded.replace("+", "-").replace("/", "_")), data.hex()]
+    return patterns
+
+
+_RUNS: Final = re.compile(r"\\+|[\ud800-\udbff][\udc00-\udfff]|.", re.DOTALL)
+"""A name's units: a run of backslashes, a surrogate pair held as two code points, or one character."""
+
+_SHORT_ESCAPES: Final = {"\0": "0", "\a": "a", "\b": "b", "\t": "t", "\n": "n", "\v": "v", "\f": "f", "\r": "r"}
+_BACKSLASHES: Final = r"\\{1,8}"
+"""Those before an escape: one, or doubled up to three times. Bounded, as is each repetition here, so the time a
+message takes grows only with its length."""
+
+
+def _escaped(unit: str) -> str:
+    """A regular expression for one of a name's units however it is written: as it is; percent-encoded
+    (a URL), up to five times over; behind backslashes, as JSON, Python, Go, C, Rust and
+    JavaScript write it (``\\/``, ``\\n``, ``\\u002f``, ``\\u{2f}``, ``\\U0000002f``, ``\\x2f``,
+    ``\\057``), the backslashes doubled again when that is quoted in turn; and as an HTML or XML
+    character reference. Which characters an encoder escapes is its choice, so each is allowed for
+    every one: a mixture is matched too."""
+    if unit[0] == "\\":
+        # As many, or doubled once or twice. A long run gives none back to what follows, which would be tried at each length.
+        count = len(unit)
+        return rf"(?:\\{{{count},{4 * count}}}{'' if count < _WHOLE_TOKEN_BELOW else '+'}|(?:{_coded(unit[0])}){{{count}}})"
+    if len(unit) == 2:
+        unit = unit.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    raw = re.escape(unit) if unit.isalnum() or unit == "%" else rf"\\{{0,8}}{re.escape(unit)}"
+    # The other case of an ASCII letter has a code of its own.
+    cases = dict.fromkeys((unit, unit.lower(), unit.upper())) if unit.isascii() else (unit,)
+    return "(?:" + "|".join((raw, *(_coded(c) for c in cases))) + ")"
+
+
+def _coded(c: str) -> str:
+    code = ord(c)
+    lone_surrogate = 0xD800 <= code <= 0xDFFF
+    data = c.encode("utf-8", "surrogatepass")
+    units = c.encode("utf-16-be", "surrogatepass")
+    ways = [
+        "".join(f"%(?:25){{0,4}}{b:02x}" for b in data),
+        "".join(rf"{_BACKSLASHES}u{units[i]:02x}{units[i + 1]:02x}" for i in range(0, len(units), 2)),
+        rf"{_BACKSLASHES}u\{{0*{code:x}\}}", rf"{_BACKSLASHES}U{code:08x}",
+        "".join(rf"{_BACKSLASHES}x{b:02x}" for b in data), "".join(rf"{_BACKSLASHES}{b:03o}" for b in data),
+        f"&(?:amp;)*#(?:0*{code}|x0*{code:x});",
     ]
-    return [name, *sorted({form for form in forms if form and form != name}, key=len, reverse=True)]
+    if code <= 0xFF:
+        ways.append(rf"{_BACKSLASHES}x{code:02x}")
+    if c in _SHORT_ESCAPES:
+        ways.append(rf"{_BACKSLASHES}{_SHORT_ESCAPES[c]}")
+    if c == " ":
+        ways.append(r"\+")
+    if lone_surrogate:
+        ways += ["\ufffd", r"\?", "%(?:25){0,4}3f"]  # what an encoder that can't write it puts instead
+    if (reference := _HTML_REFERENCES.get(c)) is not None:
+        ways.append(f"&(?:amp;)*{reference};")
+    return "|".join(ways)
 
 
-def _go_quoted(name: str, printable: Callable[[str], bool]) -> str:
-    # name as strconv.Quote writes it between the quotes; as QuoteToASCII, when only ASCII is printable.
-    out: list[str] = []
-    for c in name:
-        code = ord(c)
-        if (short := _GO_SHORT_ESCAPES.get(c)) is not None:
-            out.append(short)
-        elif printable(c):
-            out.append(c)
-        elif code < 0x20 or code == 0x7F:
-            out.append(f"\\x{code:02x}")
-        else:
-            out.append(f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}")
-    return "".join(out)
-
-
-def _unicode_escaped(name: str) -> str:
-    # Every character but an ASCII letter or digit as a JSON \uXXXX escape of each UTF-16 unit.
-    out: list[str] = []
-    for c in name:
-        if c.isascii() and c.isalnum():
-            out.append(c)
-        else:
-            units = c.encode("utf-16-be", "surrogatepass")
-            out += (f"\\u{units[i]:02x}{units[i + 1]:02x}" for i in range(0, len(units), 2))
-    return "".join(out)
+_HTML_REFERENCES: Final = {"&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos"}

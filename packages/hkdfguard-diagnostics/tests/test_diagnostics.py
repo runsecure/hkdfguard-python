@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import traceback
 from collections.abc import Iterator
 
@@ -319,6 +320,21 @@ def test_entries_below_the_loggers_level_and_a_none_logger_write_nothing() -> No
     ("it's", repr("it's \"it's\""), "'[redacted] \"[redacted]\"'"),
     ("caf\u00e9", ascii("caf\u00e9"), "'[redacted]'"),
     ("a\x01b\x07", r'no secret "a\x01b\a"', 'no secret "[redacted]"'),
+    # Percent-encoded twice, or every character; nested quoting; HTML; other languages' escapes; mixtures.
+    ("prod/db", "GET /v1/prod%252Fdb", "GET /v1/[redacted]"),
+    ("prod/db", "GET /v1/%70%72%6f%64%2f%64%62", "GET /v1/[redacted]"),
+    ("prod/db", r'{"error":"{\"name\":\"prod\\/db\"}"}', r'{"error":"{\"name\":\"[redacted]\"}"}'),
+    ("a<b>&'c'", "<p>a&lt;b&gt;&amp;&#39;c&#x27;</p>", "<p>[redacted]</p>"),
+    ("caf\u00e9", "caf&#233; caf&#xE9; caf%C3%A9", "[redacted] [redacted] [redacted]"),
+    ("caf\u00e9", repr("caf\u00e9".encode()), "b'[redacted]'"),
+    ("caf\u00e9", r"caf\303\251 caf\u{e9} caf\U000000E9", "[redacted] [redacted] [redacted]"),
+    ("caf\u00e9", "cafe\u0301", "[redacted]"),
+    ("a b\\c", r"a%20b\\c a+b%5Cc", "[redacted] [redacted]"),
+    # Whole, in base64 with and without padding, and in hexadecimal.
+    ("db-password", "key ZGItcGFzc3dvcmQ= not found", "key [redacted]= not found"),
+    ("db-password", "key 64622D70617373776F7264 not found", "key [redacted] not found"),
+    # Nothing else goes: other escapes, and a name's characters apart.
+    ("prod/db", "prod%2Fd b%2F &#47; \\u002f", "prod%2Fd b%2F &#47; \\u002f"),
     # One or two bytes: only as a whole token.
     ("db", "db: no db-password, adbc or (db)", "[redacted]: no db-password, adbc or ([redacted])"),
     ("", "nothing", "nothing"),
@@ -381,3 +397,13 @@ def test_logged_names_are_the_name_and_what_each_source_derives_from_it() -> Non
             return [name, "prod/" + name]
 
     assert logged_names("db", object(), Prefixing(), Prefixing()) == ["db", "prod/db"]
+
+
+@pytest.mark.parametrize("name", ["/" * 200, "a\\b" * 50, "\\" * 100, "%25" * 60])
+@pytest.mark.parametrize("filler", ["\\", "%25", "&#", "/"])
+def test_redacting_takes_no_time_to_speak_of_whatever_the_message_holds(name: str, filler: str) -> None:
+    # A message is the remote service's to choose: one that made the pattern backtrack would hold the thread.
+    message = filler * 20_000
+    started = time.perf_counter()
+    HkdfGuardTelemetry.CACHE.logged_error(ValueError(message), name)
+    assert time.perf_counter() - started < 5

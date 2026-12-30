@@ -50,6 +50,9 @@ only reads.
   `logging_policy`, `http_logging_policy`, `verify_challenge_resource` (which turned off lets a
   `vault_url` that isn't Key Vault's receive the bearer token) and `connection_verify`. The
   `vault_url` must be the vault's https address alone, with no path, query, fragment or credentials.
+  The environment's proxy and certificate settings (`HTTPS_PROXY`,
+  `REQUESTS_CA_BUNDLE` and the like) are ignored: name a proxy with `proxies`, or pass
+  `use_env_settings=True`. A `transport` of yours, and the credential's own HTTP client, are yours to configure.
   At most 64 KiB of an error response is read, and `SecretClient`, which quotes the body in its error,
   gets only Key Vault's own error (a single top-level `error` object); any other body is replaced by
   an error with the code `ResponseWithheld`, naming only the status. On AKS, Microsoft Entra Workload Identity supplies the

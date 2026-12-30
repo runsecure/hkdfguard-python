@@ -14,8 +14,7 @@ a pipeline in one language can deliver a DEK to a host running the other.
 ### Host requirements
 
 - **The native library 0.9.4 or later** on every host: Linux, macOS and Windows. The loaders
-  refuse anything older on Windows and macOS. On Linux, an older library lacks the functions this
-  release calls, so it fails with `PlatformNotSupportedError`.
+  refuse anything older; on Linux, going by the version of the package that owns the library.
 - **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file
   or protected-secret file written by an earlier build fails with `InvalidKeyFileError` (status
   -35, "must be wrapped again"). Deliver the DEK to `hkdfguard wrap` again, or redeploy.
@@ -475,7 +474,9 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **A PKCS#12 file read without a password must be protected too.** With `RequirePrivateKey` off and no
   `File.PasswordSecretName`, `CertificateOptionsLoader` read a file with no integrity MAC, or with a
   private key in the clear. It now raises `InvalidCertificateFileError`, as it already did with a
-  password, unless `File.AllowUnprotectedPrivateKey` is set. As in the .NET port.
+  password, unless `File.AllowUnprotectedPrivateKey` is set. As in the .NET port. A MAC checked with no
+  password is computed under the empty one, as anyone can: it shows the file is whole, not who wrote it.
+  The file's owner and permissions are what protect the certificate; set `Thumbprint` to pin it.
 - **A Vault key store its password doesn't protect is refused.** `VaultTlsOptions` opened a PKCS#12
   trust or client key store with no MAC (`openssl pkcs12 -nomac`), or with a private key in the clear
   (`-keypbe NONE`), whatever password it was given. Each now raises `ValueError`; export the store
@@ -517,6 +518,27 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   it before the operation ran, so a failed add or fetch logged both "completed" and "failed". It now
   follows a successful add or add_or_update, or a fetch or file load that returned, whether or not it
   found the secret; a failure logs only event 2.
+
+### Stricter checks
+
+- **Per-user macOS installs need `allow_mac_user_install()`**, called before the library loads.
+- **Linux checks the native library's version.** The package owning it must be 0.9.4 or later.
+- **A key ring is refused in a forked process.** `KeyRing.get_current()` and in-memory encryption raise
+  `RuntimeError` in a child of `os.fork`: both processes would count one key's encryptions apart.
+  Build the ring in the child, or use the `spawn` start method.
+- **Malformed text is refused.** A `str` with an unpaired surrogate raises `ValueError` instead of being
+  encrypted as U+FFFD, and so does a configuration value that isn't UTF-8.
+- **Key versions must be integers**, for the pipeline's protector too.
+- **Folders are checked before one is created below them.** A pipeline writer checks the deepest existing
+  folder first. Private keys briefly written to the temporary folder need one only this user can
+  change, or one with the sticky bit: set `TMPDIR` where `/tmp` is a world-writable mount without it.
+- **Vault.** New options `require_https` and `allow_reserved_mount_segments`; CA variables are used only
+  with `from_environment(allow_ca_from_environment=True)`; an `ssl_context` with `keylog_filename` is refused; a
+  request for a wrapped response is retried only when Vault can't have acted on it.
+- **Azure and AWS.** The Azure clients ignore the environment's proxy and CA settings unless
+  `client_options` has `use_env_settings=True`. An AWS client with a plain http endpoint off this
+  machine, or with `verify=False`, is refused.
+- **Release tags are signed**, and the README's verification command names the workflow and tag.
 
 ### Pipeline names and template escapes
 

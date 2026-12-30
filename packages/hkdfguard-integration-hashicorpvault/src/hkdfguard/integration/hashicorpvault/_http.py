@@ -19,9 +19,10 @@ from datetime import timedelta
 from typing import Final, Protocol
 
 from hkdfguard.abstractions import ArrayUtility, CryptographicError, DataProtector, KeyNotFoundError
-from hkdfguard.integration.hashicorpvault._connection import TOKEN_HEADER, is_valid_token, retry_delay
+from hkdfguard.integration.hashicorpvault._connection import TOKEN_HEADER, is_loopback_address, is_valid_token, retry_delay
 from hkdfguard.integration.hashicorpvault._errors import VaultRequestError
-from hkdfguard.integration.hashicorpvault._tls import VaultTlsOptions, check_tls_options
+from hkdfguard.integration.hashicorpvault._log import DEFAULT_LOGGER, EVENT_ID_KEY, EVENT_NAME_KEY
+from hkdfguard.integration.hashicorpvault._tls import VaultTlsOptions, check_tls_options, client_context
 
 REQUEST_HEADER: Final = "X-Vault-Request"
 """Marks every request as Vault's own clients do, so Vault answers an unauthenticated one 403 rather
@@ -30,35 +31,34 @@ than redirecting it to the UI."""
 NAMESPACE_HEADER: Final = "X-Vault-Namespace"
 """The header a request's Vault Enterprise namespace is sent in."""
 
-DEFAULT_LOGGER: Final = logging.getLogger("hkdfguard.integration.hashicorpvault")
-"""Where the Vault integrations log when given no logger of their own."""
-
-EVENT_ID_KEY: Final = "event.id"
-EVENT_NAME_KEY: Final = "event.name"
-"""The record attributes each entry's event id and name are under, as ``HkdfGuardLog``'s are: 1
-``Retrying``, 2 ``FollowingRedirect``, 3 ``CertificateVerificationSkipped``, .NET's Vault client's own."""
 
 
 class VaultConnector:
     """Opens a connection of its own to Vault for each request - no proxy, no redirect followed -
     over TLS for an https address: with ``ssl_context`` if given, else ``tls``'s context (its files
-    read here, once), else ``ssl.create_default_context()``.
+    read here, once), else one trusting the system's roots (:func:`client_context`). Over plain http,
+    the address it connected to must be loopback unless ``allow_unencrypted_http``: checked on the
+    connection itself, before anything is sent, since a name checked earlier can resolve elsewhere by
+    then.
 
     An https connector whose context doesn't verify Vault's certificate - one that doesn't require a
     certificate, or doesn't check the host name - logs a warning (event 3) as it is made."""
 
-    __slots__ = ("_context", "_host", "_https", "_port", "_server_name", "_timeout_seconds")
+    __slots__ = ("_allow_unencrypted_http", "_context", "_host", "_https", "_port", "_server_name", "_timeout_seconds")
 
     def __init__(self, https: bool, host: str, port: int | None, timeout: timedelta, ssl_context: ssl.SSLContext | None = None,  # noqa: PLR0917 - api_base's tuple, as it comes
-                 tls: VaultTlsOptions | None = None, *, logger: logging.Logger | None = None, warn_unverified: bool = True) -> None:
+                 tls: VaultTlsOptions | None = None, *, logger: logging.Logger | None = None, warn_unverified: bool = True,
+                 allow_unencrypted_http: bool = False) -> None:
         """:param logger: where an unverified certificate is warned of; ``None`` for :data:`DEFAULT_LOGGER`
         :param warn_unverified: ``False`` not to warn again: for a connector that reuses one that has
+        :param allow_unencrypted_http: ``True`` to send plain http to an address that isn't loopback
         :raises TypeError: see :func:`check_tls_options`
         :raises ValueError: see :func:`check_tls_options` and :meth:`VaultTlsOptions.create_ssl_context`
         """
         check_tls_options(ssl_context, tls)
         self._https = https
         self._host = host
+        self._allow_unencrypted_http = allow_unencrypted_http
         # Always explicit: given None, http.client reads a port off the host, and a bare IPv6 host
         # ("::ffff:7f00:1") would connect to its last group as a port, not to the address checked.
         self._port = port if port is not None else (http.client.HTTPS_PORT if https else http.client.HTTP_PORT)
@@ -69,9 +69,9 @@ class VaultConnector:
         elif ssl_context is not None:
             self._context = ssl_context
         elif tls is not None and not tls.is_empty:
-            self._context = tls.create_ssl_context()
+            self._context = tls.create_ssl_context(logger)
         else:
-            self._context = ssl.create_default_context()
+            self._context = client_context(logger=logger)
         # Set by VAULT_SKIP_VERIFY as readily as in code, so it is said every time one is made: a
         # stray variable in production would otherwise send every token to whoever answers.
         context = self._context
@@ -90,10 +90,24 @@ class VaultConnector:
     def connect(self) -> http.client.HTTPConnection:
         """A new, not yet connected, connection to Vault."""
         if self._context is None:
-            return http.client.HTTPConnection(self._host, self._port, timeout=self._timeout_seconds)
+            connection = http.client.HTTPConnection if self._allow_unencrypted_http else _LoopbackHttpConnection
+            return connection(self._host, self._port, timeout=self._timeout_seconds)
         if self._server_name is not None:
             return _NamedHttpsConnection(self._host, self._port, self._timeout_seconds, self._context, self._server_name)
         return http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout_seconds, context=self._context)
+
+
+class _LoopbackHttpConnection(http.client.HTTPConnection):
+    # Plain http, sent only to this machine: refused, with nothing sent, once connected anywhere else.
+
+    def connect(self) -> None:
+        super().connect()
+        address = str(self.sock.getpeername()[0])
+        if not is_loopback_address(address):
+            self.close()
+            # Not an OSError, which would be retried.
+            raise ValueError(f"Vault's host '{self.host}' resolved to {address}, which isn't a loopback address: nothing was sent, since plain "
+                             "http would carry the token over the network in the clear. Use https, or a loopback IP address.")
 
 
 class _NamedHttpsConnection(http.client.HTTPSConnection):
