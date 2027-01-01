@@ -122,7 +122,7 @@ def test_with_no_usable_home_only_the_system_install_is_considered() -> None:
         return errno.ENOENT
 
     with pytest.raises(NativeLibraryNotFoundError):
-        Loader.choose_path(probe, Loader.home_from_account(None))
+        Loader.choose_path(probe, Loader.home_from_account(None), True)
     assert probed == [Loader.system_path()]
 
 

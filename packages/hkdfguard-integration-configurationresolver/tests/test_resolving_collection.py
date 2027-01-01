@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from configurationresolver_test_support import FakeRemoteSecretCache, PlainSource, SettingsProvider, decrypt_text, decrypt_text_async, new_cache, new_ring
-from hkdfguard.abstractions import AeadAlgorithm, ProtectedCacheBase
+from hkdfguard.abstractions import AeadAlgorithm, ProtectedCacheBase, WritableBuffer
+from hkdfguard.cache import ProtectedCacheCollection
 from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, KeyRing
 from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
@@ -19,6 +20,8 @@ from hkdfguard.integration.configurationresolver import (
     ResolvingProtectedCacheCollection,
 )
 from hkdfguard.integration.configurationresolver._resolving_collection import _store_key
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -46,6 +49,29 @@ def test_template_is_resolved_from_the_sources_and_cached(ring: KeyRing) -> None
     # Read and resolved once; every later lookup decrypts the cached result.
     assert source.decrypt_count("conn") == 1
     assert source.decrypt_count("password") == 1
+
+
+def test_the_collections_own_lookups_are_not_counted_only_its_sources(ring: KeyRing) -> None:
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    HkdfGuardTelemetry.set_meter_provider(provider)
+    try:
+        cache = new_cache(ring, conn="Password=${password}", password="s3cret")
+        collection = ResolvingProtectedCacheCollection(ring).add(cache, templates=True)
+        result = bytearray(64)
+        for _ in range(3):
+            assert result[: collection.decrypt("conn", result)] == b"Password=s3cret"
+        assert result[: asyncio.run(collection.decrypt_async("conn", result))] == b"Password=s3cret"
+
+        data = reader.get_metrics_data()
+        assert data is not None
+        decrypts = [((p.attributes or {}).get(AttributeNames.RESULT), p.value) for rm in data.resource_metrics for sm in rm.scope_metrics
+                    for m in sm.metrics for p in m.data.data_points
+                    if isinstance(p, NumberDataPoint) and (p.attributes or {}).get(AttributeNames.OPERATION_NAME) == SpanNames.Cache.DECRYPT]
+        assert decrypts == [("success", 2)]  # the template and the item it names, each read once
+    finally:
+        HkdfGuardTelemetry.set_meter_provider(None)
+        provider.shutdown()
 
 
 def test_template_is_resolved_by_a_first_decrypt_without_sizing_first(ring: KeyRing) -> None:
@@ -294,6 +320,32 @@ def test_invalidate_leaves_names_that_arent_a_case_spelling_of_it(ring: KeyRing)
     assert not collection.invalidate("conn!")
 
 
+def spelling(name: str, i: int) -> str:
+    """name in its i-th ASCII-case spelling: bit j of i upper-cases letter j."""
+    return "".join(c.upper() if i >> j & 1 else c for j, c in enumerate(name))
+
+
+def test_spellings_of_one_name_are_kept_up_to_a_limit_the_oldest_forgotten_first(ring: KeyRing) -> None:
+    # Security review P-10: one value can't be cached once for every way of writing its name.
+    limit = ResolvingProtectedCacheCollection.MAX_CACHED_SPELLINGS
+    source = PlainSource(value="v")
+    for i in range(limit + 1):
+        source[spelling("template", i)] = "${value}"
+        source[spelling("literal", i)] = "x"
+    collection = ResolvingProtectedCacheCollection(ring).add(source, templates=True)
+    result = bytearray(16)
+    for name in ("template", "literal"):
+        for i in range(limit + 1):
+            assert collection.decrypt(spelling(name, i), result) == 1
+
+    for i in reversed(range(limit + 1)):
+        looked_up = 2 if i == 0 else 1  # the first was forgotten when the last was remembered
+        collection.decrypt(spelling("template", i), result)
+        assert source.decrypt_count(spelling("template", i)) == looked_up
+        collection.decrypt(spelling("literal", i), result)
+        assert source.length_lookup_count(spelling("literal", i)) == looked_up
+
+
 def test_clear_forgets_everything(ring: KeyRing) -> None:
     collection, source = create(ring)
     decrypt_text(collection, "conn")
@@ -499,3 +551,33 @@ def test_a_resolve_reads_each_key_from_the_source_found_holding_it_once(ring: Ke
     # password is looked for once in the first source, while finding its holder, and not again.
     assert first.length_lookup_count("password") == 1
     assert first.decrypt_count("password") == 0
+
+
+class _FailingSource(PlainSource):
+    def decrypt(self, name: str, result: WritableBuffer) -> int:
+        if name == "db-password":
+            raise ConnectionError(f"GET /{name} failed")
+        return super().decrypt(name, result)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_failure_reading_an_item_is_traced_without_its_name(ring: KeyRing, use_async: bool) -> None:
+    source = _FailingSource(conn="Password=${db-password}")
+    source["db-password"] = "s3cret"
+    # Nested, so the outer collection's span doesn't know the template's items.
+    collection = ProtectedCacheCollection().add(ResolvingProtectedCacheCollection(ring).add(source, templates=True))
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    HkdfGuardTelemetry.set_tracer_provider(provider)
+    try:
+        with pytest.raises(ConnectionError, match="db-password"):
+            if use_async:
+                asyncio.run(collection.decrypt_async("conn", bytearray(64)))
+            else:
+                collection.decrypt("conn", bytearray(64))
+    finally:
+        HkdfGuardTelemetry.set_tracer_provider(None)
+
+    shown = "".join(span.to_json() for span in exporter.get_finished_spans())
+    assert "db-password" not in shown and "GET /[redacted] failed" in shown

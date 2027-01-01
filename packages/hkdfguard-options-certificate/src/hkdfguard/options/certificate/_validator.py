@@ -8,6 +8,7 @@ import sys
 from typing import Final
 from urllib.parse import unquote
 
+from hkdfguard.options.certificate import _thumbprints
 from hkdfguard.options.certificate._dn import DistinguishedName
 from hkdfguard.options.certificate._errors import CertificateOptionsValidationError
 from hkdfguard.options.certificate._options import (
@@ -84,10 +85,15 @@ class CertificateOptionsValidator:
             if value is not None and platform is not None and platform != self._platform:
                 failures.append(f"The {name} certificate source can only be used on {name}; this is {_describe(self._platform)}.")
 
+        pinned = options.thumbprint is not None
+        if pinned and _thumbprints.normalize(options.thumbprint) is None:
+            failures.append(f"Thumbprint must be a certificate's SHA-1 (40 hex digits) or SHA-256 (64 hex digits) thumbprint, "
+                            f"not '{options.thumbprint}'.")
+
         if options.windows is not None:
-            self._validate_store("Windows", options.windows, failures)
+            self._validate_store("Windows", options.windows, pinned, failures)
         if options.mac_os is not None:
-            self._validate_store("MacOS", options.mac_os, failures)
+            self._validate_store("MacOS", options.mac_os, pinned, failures)
             # Only where the source is otherwise usable: elsewhere the platform failure says enough.
             if self._platform == MACOS and options.mac_os.store_name in StoreName and options.mac_os.store_name != StoreName.MY:
                 failures.append(f"MacOS.StoreName must be My - the keychain itself, the only store this port reads on macOS - "
@@ -108,13 +114,16 @@ class CertificateOptionsValidator:
         return options
 
     @staticmethod
-    def _validate_store(source: str, store: CertificateStoreOptions, failures: list[str]) -> None:
+    def _validate_store(source: str, store: CertificateStoreOptions, pinned: bool, failures: list[str]) -> None:
         if store.store_location not in StoreLocation:
             failures.append(f"{source}.StoreLocation must be CurrentUser or LocalMachine, not {store.store_location}.")
         if store.store_name not in StoreName:
             failures.append(f"{source}.StoreName must be a store's name - My, Root, CertificateAuthority, TrustedPeople... - not {store.store_name}.")
+        if store.subject is None and pinned:
+            return
         if store.subject is None or not store.subject.strip():
-            failures.append(f'{source}.Subject is required: the certificate\'s subject distinguished name, e.g. "CN=api.example.com".')
+            failures.append(f"{source}.Subject is required unless Thumbprint is set: the certificate's subject distinguished name, "
+                            'e.g. "CN=api.example.com".')
             return
         try:
             DistinguishedName.parse(store.subject)

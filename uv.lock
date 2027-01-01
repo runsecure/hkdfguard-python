@@ -18,6 +18,7 @@ members = [
     "hkdfguard-cache-hashicorpvault",
     "hkdfguard-cache-jsonsecretsfile",
     "hkdfguard-cryptoprovider-managed",
+    "hkdfguard-cryptoprovider-pipelineagent",
     "hkdfguard-dataencryptionkey",
     "hkdfguard-diagnostics",
     "hkdfguard-integration-configurationresolver",
@@ -623,6 +624,7 @@ dependencies = [
     { name = "hkdfguard-cache-hashicorpvault" },
     { name = "hkdfguard-cache-jsonsecretsfile" },
     { name = "hkdfguard-cryptoprovider-managed" },
+    { name = "hkdfguard-cryptoprovider-pipelineagent" },
     { name = "hkdfguard-dataencryptionkey" },
     { name = "hkdfguard-diagnostics" },
     { name = "hkdfguard-integration-configurationresolver" },
@@ -661,6 +663,7 @@ requires-dist = [
     { name = "hkdfguard-cache-hashicorpvault", editable = "packages/hkdfguard-cache-hashicorpvault" },
     { name = "hkdfguard-cache-jsonsecretsfile", editable = "packages/hkdfguard-cache-jsonsecretsfile" },
     { name = "hkdfguard-cryptoprovider-managed", editable = "packages/hkdfguard-cryptoprovider-managed" },
+    { name = "hkdfguard-cryptoprovider-pipelineagent", editable = "packages/hkdfguard-cryptoprovider-pipelineagent" },
     { name = "hkdfguard-dataencryptionkey", editable = "packages/hkdfguard-dataencryptionkey" },
     { name = "hkdfguard-diagnostics", editable = "packages/hkdfguard-diagnostics" },
     { name = "hkdfguard-integration-configurationresolver", editable = "packages/hkdfguard-integration-configurationresolver" },
@@ -826,6 +829,23 @@ requires-dist = [
 ]
 
 [[package]]
+name = "hkdfguard-cryptoprovider-pipelineagent"
+version = "0.9.4"
+source = { editable = "packages/hkdfguard-cryptoprovider-pipelineagent" }
+dependencies = [
+    { name = "hkdfguard-abstractions" },
+    { name = "hkdfguard-dataencryptionkey" },
+    { name = "hkdfguard-diagnostics" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
+    { name = "hkdfguard-dataencryptionkey", editable = "packages/hkdfguard-dataencryptionkey" },
+    { name = "hkdfguard-diagnostics", editable = "packages/hkdfguard-diagnostics" },
+]
+
+[[package]]
 name = "hkdfguard-dataencryptionkey"
 version = "0.9.4"
 source = { editable = "packages/hkdfguard-dataencryptionkey" }
@@ -869,6 +889,7 @@ source = { editable = "packages/hkdfguard-integration-hashicorpvault" }
 dependencies = [
     { name = "cryptography" },
     { name = "hkdfguard-abstractions" },
+    { name = "hkdfguard-diagnostics" },
     { name = "hkdfguard-securefile" },
 ]
 
@@ -876,6 +897,7 @@ dependencies = [
 requires-dist = [
     { name = "cryptography", specifier = ">=50" },
     { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
+    { name = "hkdfguard-diagnostics", editable = "packages/hkdfguard-diagnostics" },
     { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
 ]
 
@@ -954,12 +976,14 @@ source = { editable = "packages/hkdfguard-pipeline" }
 dependencies = [
     { name = "hkdfguard-abstractions" },
     { name = "hkdfguard-cache" },
+    { name = "hkdfguard-securefile" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "hkdfguard-abstractions", editable = "packages/hkdfguard-abstractions" },
     { name = "hkdfguard-cache", editable = "packages/hkdfguard-cache" },
+    { name = "hkdfguard-securefile", editable = "packages/hkdfguard-securefile" },
 ]
 
 [[package]]

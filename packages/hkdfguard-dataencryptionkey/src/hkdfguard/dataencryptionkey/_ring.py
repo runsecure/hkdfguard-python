@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import threading
 import time
 import weakref
@@ -159,8 +160,7 @@ class _DataProtector(abstractions.DataProtector):
         self._name = name
         self._key_ring = key_ring
         self._format_provider = format_provider
-        # Strict: an unpaired surrogate raises rather than becoming U+FFFD, which would give two names one AAD.
-        self._aad = bytes(Utf8.encode_strict(name))
+        self._aad = bytes(Utf8.encode(name))
 
     def encrypt(self, plaintext: str) -> str:
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
@@ -212,6 +212,10 @@ class KeyRing(abstractions.KeyRing):
     early rotations start at most once per :attr:`EARLY_ROTATION_MINIMUM_GAP`. This happens with
     scheduled rotation turned off too, and the timer's cadence is not reset. Key files never rotate
     early. A new key has the algorithm of the version it replaces.
+
+    A ring belongs to the process that built it. In a child made by ``os.fork`` - a preloading
+    ``gunicorn``, ``multiprocessing``'s ``fork`` start method - :meth:`get_current`, and so every
+    encryption, raises ``RuntimeError``; decryption still works. Build the ring after forking.
     """
 
     EARLY_ROTATION_MINIMUM_GAP: Final = timedelta(minutes=1)
@@ -225,6 +229,7 @@ class KeyRing(abstractions.KeyRing):
         if format_provider is None:
             raise TypeError("format_provider must not be None.")
         self._format_provider = format_provider
+        self._pid = os.getpid()
         self._keys: dict[int, abstractions.DataEncryptionKey] = {}
         self._current: int | None = None
         self._lock = threading.Lock()
@@ -325,6 +330,17 @@ class KeyRing(abstractions.KeyRing):
         return self._keys.get(version)
 
     def get_current(self) -> VersionedKey:
+        """:raises RuntimeError: no key has been added, or this process was forked from the one that
+            built the ring: the rotation thread didn't survive the fork, and each process would count
+            its keys' encryptions separately
+        """
+        # Before the lock, which another thread may have held at the fork: the child would wait on it for ever.
+        pid = os.getpid()
+        if pid != self._pid:
+            with HkdfGuardTelemetry.DATA_PROTECTION.start_span(SpanNames.DataProtection.KEY_RING_GET_CURRENT):
+                raise RuntimeError(f"This key ring was built in process {self._pid}, and this is {pid}, a fork of it: its ephemeral key rotation "
+                                   "stopped at the fork, and each process would count its keys' encryptions separately. Build the ring after "
+                                   "forking (in each worker); decryption still works.")
         with self._lock:
             current = self._current
             key = self._keys.get(current) if current is not None else None

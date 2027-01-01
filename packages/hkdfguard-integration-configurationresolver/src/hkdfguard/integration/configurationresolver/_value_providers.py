@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Final
 
-from hkdfguard.abstractions import ArrayUtility, WritableBuffer
+from hkdfguard.abstractions import ArrayUtility, Utf8, WritableBuffer
 from hkdfguard.integration.configurationresolver._errors import ConfigurationKeyError, ConfigurationKeyErrorCode
 
 
@@ -66,7 +66,9 @@ class ValueProviderBase(ValueProvider):
         :meth:`try_get_bytes` needs - or ``None`` if the key was not found."""
 
     def try_get_value(self, key: str) -> tuple[ValueStatus, str | None]:
-        """:raises ConfigurationKeyError: the value kept changing size while it was read"""
+        """:raises ConfigurationKeyError: the value kept changing size while it was read
+        :raises ValueError: the value isn't well-formed UTF-8; it is never altered to make it so
+        """
         for _ in range(_MAX_READ_ATTEMPTS):
             byte_count = self._find_byte_count(key)
             if byte_count is None:
@@ -77,7 +79,10 @@ class ValueProviderBase(ValueProvider):
                 status, length = self.try_get_bytes(key, buffer)
                 if status is ValueStatus.FOUND:
                     with memoryview(buffer) as view:
-                        return ValueStatus.FOUND, str(view[:length], "utf-8", "replace")
+                        # Checked first: a decoder's error would carry a copy of the value.
+                        if not Utf8.is_valid(view[:length]):
+                            raise ValueError(f"The value of the configuration key {key!r} isn't well-formed UTF-8.")
+                        return ValueStatus.FOUND, str(view[:length], "utf-8")
                 if status is not ValueStatus.DESTINATION_TOO_SMALL:
                     return status, None
             finally:

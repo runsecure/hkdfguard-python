@@ -21,7 +21,9 @@ block the event loop. `ProtectedCacheBase` falls back to `_try_populate_async` o
 which calls `_try_populate` unless it is overridden too. Cancel a lookup by cancelling the task
 awaiting it.
 
-`PipelineDataProtector.encrypt` takes the plaintext as a `str` or as its UTF-8 bytes in a buffer,
+`PipelineValueEncryptor` is what a `SecretPipelineWriter` encrypts with: a `PipelineDataProtector`, or
+`hkdfguard-cryptoprovider-pipelineagent`'s `PipelineAgent`, whose DEK never enters the process. Its
+`encrypt` takes the plaintext as a `str` or as its UTF-8 bytes in a buffer,
 which is checked to be UTF-8 where it lies (`Utf8.is_valid`) and never decoded into a `str`.
 `SecretPipelineWriter` is the end of a provisioning pipeline - `pull_secrets` (or
 `pull_secrets_async`), then `write_protected_secret_files` or `write_json_secrets` - implemented over

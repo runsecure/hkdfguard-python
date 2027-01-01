@@ -313,7 +313,8 @@ def create(vault: FakeVault, make_ring: Callable[..., DefaultKeyRing]) -> Iterat
     caches: list[HashiCorpVaultSecretCache] = []
 
     def make(*, on: FakeVault | None = None, address: str | None = None, tokens: VaultTokenProvider | None = None,
-             logger: logging.Logger | None = None, ring: DefaultKeyRing | None = None, **options: Any) -> HashiCorpVaultSecretCache:
+             logger: logging.Logger | None = None, ring: DefaultKeyRing | None = None,
+             miss_lifetime: timedelta = HashiCorpVaultSecretCache.DEFAULT_MISS_LIFETIME, **options: Any) -> HashiCorpVaultSecretCache:
         target = on or vault
         options.setdefault("retry_delay", timedelta(0))
         ring = ring or make_ring()
@@ -321,7 +322,8 @@ def create(vault: FakeVault, make_ring: Callable[..., DefaultKeyRing]) -> Iterat
         if isinstance(tokens, FakeTokenProvider) and tokens.protector is None and not tokens.unprotected:
             tokens.protector = protector
         provider = tokens if tokens is not None else StaticVaultToken.protect(protector, FakeVault.TOKEN)
-        cache = HashiCorpVaultSecretCache(address or target.address, provider, protector, ring, options=Options(**options), logger=logger)
+        cache = HashiCorpVaultSecretCache(address or target.address, provider, protector, ring, options=Options(**options), logger=logger,
+                                         miss_lifetime=miss_lifetime)
         caches.append(cache)
         return cache
 
@@ -461,7 +463,7 @@ def test_decrypt_async_reads_without_blocking(vault: FakeVault, create: Create) 
         assert await cache.find_max_decrypted_length_async("missing") is None
 
     asyncio.run(main())
-    assert vault.reads == ["myapp/db", "missing", "missing"]
+    assert vault.reads == ["myapp/db", "missing"]
 
 
 def test_cancelling_an_async_lookup_while_the_provider_is_awaited_cancels_the_providers_coroutine(vault: FakeVault, create: Create) -> None:
@@ -872,8 +874,17 @@ def test_paths_differing_only_in_case_are_different_secrets_and_different_entrie
     assert vault.reads == ["myapp/Db", "myapp/db", "MYAPP/DB"]
 
 
-def test_a_missing_secret_returns_zero_and_is_looked_up_again_until_it_exists(vault: FakeVault, create: Create) -> None:
+def test_a_missing_secret_returns_zero_and_is_remembered_for_a_while(vault: FakeVault, create: Create) -> None:
     cache = create()
+
+    assert cache.decrypt("later", bytearray(16)) == 0
+    vault.set("later", "now here")
+    assert cache.decrypt("later", bytearray(16)) == 0
+    assert len(vault.reads) == 1
+
+
+def test_a_missing_secret_is_looked_up_again_until_it_exists_when_misses_arent_remembered(vault: FakeVault, create: Create) -> None:
+    cache = create(miss_lifetime=timedelta(0))
 
     assert cache.decrypt("later", bytearray(16)) == 0
     assert cache.find_max_decrypted_length("later") is None
@@ -902,13 +913,13 @@ def test_numbers_and_booleans_are_cached_as_their_text_and_other_values_are_miss
 
 def test_a_duplicated_key_is_refused(vault: FakeVault, create: Create) -> None:
     cache = create()
-    vault.answer = Answer(200, '{"data":{"data":{"k":"a","k":"b"}}}')
+    vault.answer = Answer(200, '{"data":{"data":{"k":"a","k":"b"},"metadata":{}}}')
 
     with pytest.raises(InvalidSecretDataError):
         cache.decrypt("item#k", bytearray(16))
 
 
-@pytest.mark.parametrize("body", ["not json", '["value"]', '{"data":{"data":{"value":"a","value":"b"}}}', ""])
+@pytest.mark.parametrize("body", ["not json", '["value"]', '{"data":{"data":{"value":"a","value":"b"},"metadata":{}}}', ""])
 def test_a_response_that_cant_be_trusted_is_refused_and_not_retried(vault: FakeVault, create: Create, body: str) -> None:
     cache = create()
     vault.answer = Answer(200, body)
@@ -916,6 +927,36 @@ def test_a_response_that_cant_be_trusted_is_refused_and_not_retried(vault: FakeV
     with pytest.raises(InvalidSecretDataError):
         cache.decrypt("item", bytearray(16))
     assert len(vault.reads) == 1
+
+
+@pytest.mark.parametrize(("version", "body"), [
+    (VaultKvVersion.V2, "{}"),
+    (VaultKvVersion.V2, '{"data":null}'),
+    (VaultKvVersion.V2, '{"data":{"data":{"value":"a"}}}'),
+    (VaultKvVersion.V2, '{"status":"ok"}'),
+    (VaultKvVersion.V1, "{}"),
+    (VaultKvVersion.V1, '{"data":null}'),
+])
+def test_a_success_without_vaults_data_is_an_error_not_a_missing_secret(
+        vaults: Callable[..., FakeVault], create: Create,
+        make_ring: Callable[..., DefaultKeyRing], version: VaultKvVersion, body: str) -> None:
+    vault = vaults("secret", version)
+    fallback = ProtectedCache(make_ring())
+    fallback.add("item", "a later source's value")
+    collection = ProtectedCacheCollection().add(create(on=vault, kv_version=version)).add(fallback)
+    vault.answer = Answer(200, body)
+
+    missing = "data.metadata" if version is VaultKvVersion.V2 else "data"
+    with pytest.raises(InvalidSecretDataError, match=f"The response body has no '{missing}' object"):
+        collection.decrypt("item", bytearray(64))
+    with pytest.raises(InvalidSecretDataError):
+        asyncio.run(collection.decrypt_async("item", bytearray(64)))
+    assert len(vault.reads) == 2
+
+
+def test_a_version_with_metadata_and_no_data_is_missing(vault: FakeVault, create: Create) -> None:
+    vault.answer = Answer(200, '{"data":{"data":null,"metadata":{"version":3}}}')
+    assert create().decrypt("item", bytearray(16)) == 0
 
 
 def test_a_cache_that_doesnt_verify_vaults_certificate_says_so(vault: FakeVault, create: Create, caplog: pytest.LogCaptureFixture) -> None:
@@ -928,7 +969,7 @@ def test_a_cache_that_doesnt_verify_vaults_certificate_says_so(vault: FakeVault,
         create(address=f"https://127.0.0.1:{vault.port}/", logger=logger)
     warnings = [record for record in caplog.records if "isn't verified" in record.getMessage()]
     assert len(warnings) == 2
-    assert all(record.name == logger.name and getattr(record, "event_id", None) == 3 for record in warnings)
+    assert all(record.name == logger.name and getattr(record, "event.id", None) == 3 for record in warnings)
 
 
 @pytest.mark.parametrize(("status", "body", "expected"), [
@@ -1169,6 +1210,41 @@ def test_the_constructor_rejects_an_address_that_would_expose_the_token(make_rin
         new_cache(make_ring, address)
 
 
+def test_loopback_http_is_refused_when_https_is_required(vault: FakeVault, create: Create) -> None:
+    with pytest.raises(ValueError, match="https"):
+        create(require_https=True)
+    create(address="https://vault.example.com:8200", require_https=True)
+
+
+def test_a_mount_path_that_is_vaults_own_api_is_refused(vaults: Callable[..., FakeVault], create: Create) -> None:
+    for mount_path in ("sys", "auth/token", "identity", "SYS"):
+        with pytest.raises(ValueError, match="Vault's own API"):
+            create(mount_path=mount_path, allow_reserved_mount_segments=True)
+    with pytest.raises(ValueError, match="allow_reserved_mount_segments"):
+        create(mount_path="team/sys")
+    nested = vaults("team/sys")
+    nested.set("item", "value")
+    assert decrypt_string(create(on=nested, mount_path="team/sys", allow_reserved_mount_segments=True), "item") == "value"
+
+
+def test_a_kv_version_1_path_that_could_be_vaults_own_api_is_refused_without_a_call(vaults: Callable[..., FakeVault], create: Create) -> None:
+    # Were "team" a namespace, /v1/team/sys/... would be its sys API. Version 2 has "data" between them.
+    first = vaults("team", VaultKvVersion.V1)
+    first.set("sys/config", "value")
+    cache = create(on=first, mount_path="team", kv_version=VaultKvVersion.V1)
+    with pytest.raises(ValueError, match="allow_reserved_mount_segments"):
+        cache.decrypt("sys/config", bytearray(16))
+    with pytest.raises(ValueError, match="allow_reserved_mount_segments"):
+        asyncio.run(cache.decrypt_async("app/auth/x", bytearray(16)))
+    assert first.reads == [] and first.unexpected_requests == []
+    allowed = create(on=first, mount_path="team", kv_version=VaultKvVersion.V1, allow_reserved_mount_segments=True)
+    assert decrypt_string(allowed, "sys/config") == "value"
+
+    second = vaults("team")
+    second.set("sys/config", "value")
+    assert decrypt_string(create(on=second, mount_path="team"), "sys/config") == "value"
+
+
 def test_the_constructor_rejects_invalid_options(vault: FakeVault, make_ring: Callable[..., DefaultKeyRing]) -> None:
     ring = make_ring()
     protector = ring.create_protector(TOKEN_PURPOSE)
@@ -1302,3 +1378,14 @@ def test_static_vault_token_protect_holds_only_the_protected_token(make_ring: Ca
     assert FakeVault.TOKEN not in held
     revealed = bytearray(protector.get_max_decrypted_length(held))
     assert revealed[: protector.decrypt(held, revealed)].decode() == FakeVault.TOKEN
+
+
+def test_a_static_token_outlives_the_key_it_was_protected_under(vault: FakeVault, create: Create, make_ring: Callable[..., DefaultKeyRing]) -> None:
+    ring = make_ring()
+    cache = create(ring=ring)
+    ring.add(2, new_key())
+    with ring._lock:
+        del ring._keys[1]
+
+    # A fetch made once the token's first key has retired still sends the token: a refused one would raise.
+    assert cache.decrypt("no/such/secret", bytearray(8)) == 0

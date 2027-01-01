@@ -41,7 +41,7 @@ UNPROVISIONED_SERVICE = "hkdfguard.integrationtest.unprovisioned"
 def installed_library() -> PathChoice | None:
     """The install the loader would choose, or ``None`` when there is none."""
     try:
-        return Loader.choose_path(probe, os.path.expanduser("~"))
+        return Loader.choose_path(probe, os.path.expanduser("~"), True)
     except NativeLibraryNotFoundError:
         return None
 

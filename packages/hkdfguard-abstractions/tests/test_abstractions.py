@@ -15,6 +15,7 @@ from hkdfguard.abstractions import (
     KeyNotFoundError,
     KeyRing,
     KeyTrackingValue,
+    KeyVersions,
     PlatformNotSupportedError,
     ProtectedCacheBase,
     ProtectedConfigurationPurpose,
@@ -59,18 +60,19 @@ def test_zero_memory_clears_a_buffer_or_a_view_of_part_of_one() -> None:
 @pytest.mark.parametrize("text", ["", "hello", "héllo wörld ✓ 🔐", "秘密", "\u007f\u0080߿ࠀ￿"])
 def test_encode_well_formed_text_matches_the_standard_codec(text: str) -> None:
     assert Utf8.encode(text) == text.encode()
-    assert Utf8.encode_strict(text) == text.encode()
 
 
-def test_an_unpaired_surrogate_becomes_ufffd_as_in_every_other_port() -> None:
-    assert Utf8.encode("a\ud800b") == bytearray(b"a\xef\xbf\xbdb")
-    assert Utf8.encode("\udc00") == bytearray(b"\xef\xbf\xbd")
-
-
-def test_encode_strict_refuses_an_unpaired_surrogate() -> None:
+def test_encode_refuses_an_unpaired_surrogate_without_quoting_the_text() -> None:
     for text in ["Key\ud800Tail", "Key\udc00Tail", "Key\ud800"]:
-        with pytest.raises(ValueError, match="unpaired surrogate"):
-            Utf8.encode_strict(text)
+        with pytest.raises(ValueError, match="unpaired surrogate") as raised:
+            Utf8.encode(text)
+        assert "Key" not in str(raised.value) and "Tail" not in str(raised.value)
+
+
+@pytest.mark.parametrize("version", ["1", 1.0, None, True])
+def test_a_key_version_that_isnt_an_int_is_refused(version: object) -> None:
+    with pytest.raises(TypeError, match="key_version must be an int"):
+        KeyVersions.require_valid(version, "key_version")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("text", ["", "ascii", "héllo", "€", "秘密", "😀",
@@ -110,7 +112,7 @@ def test_is_valid_reads_a_view_of_a_wider_format_byte_by_byte() -> None:
 
 
 def test_a_surrogate_pair_held_as_two_code_points_encodes_as_its_character() -> None:
-    assert Utf8.encode_strict("😀") == "😀".encode()
+    assert Utf8.encode("😀") == "😀".encode()
 
 
 # --- ServiceNames -----------------------------------------------------------------------------
@@ -678,8 +680,6 @@ def test_overlaps_detects_shared_memory_between_buffers_and_views() -> None:
 
 
 def test_key_versions_accept_exactly_the_signed_32_bit_range() -> None:
-    from hkdfguard.abstractions import KeyVersions
-
     for version in (-(2**31), -1, 0, 2**31 - 1):
         KeyVersions.require_valid(version)
     for version in (-(2**31) - 1, 2**31):

@@ -482,3 +482,27 @@ def test_a_none_name_raises(path: Path, ring: DefaultKeyRing) -> None:
         cache.find_max_decrypted_length(None)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         run(cache.decrypt_async(None, bytearray(16)))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("text", ['{"Other-Name":1}', '{"other-name":"{0}","OTHER-NAME":"{0}"}', '{"../other-name":"x"}', '{"other-name":"{0}"}'])
+def test_a_failure_about_a_member_is_logged_and_traced_without_its_name(path: Path, ring: DefaultKeyRing, text: str) -> None:
+    write_raw(path, text.replace("{0}", encrypt(ring, "item", "value")))
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    lines: list[str] = []
+    logger = logging.Logger("recording", logging.DEBUG)
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(handler.format(record))  # type: ignore[method-assign]
+    logger.addHandler(handler)
+    HkdfGuardTelemetry.set_tracer_provider(provider)
+    try:
+        # Asked for another name: the failure is about a member, and passes through a collection's span.
+        with pytest.raises((InvalidSecretDataError, AuthenticationTagMismatchError)):
+            ProtectedCacheCollection().add(create_cache(path, ring, logger=logger)).decrypt("asked", bytearray(16))
+    finally:
+        HkdfGuardTelemetry.set_tracer_provider(None)
+
+    assert len(exporter.get_finished_spans()) >= 3
+    assert "other-name" not in ("".join(lines) + "".join(span.to_json() for span in exporter.get_finished_spans())).lower()
+    assert lines

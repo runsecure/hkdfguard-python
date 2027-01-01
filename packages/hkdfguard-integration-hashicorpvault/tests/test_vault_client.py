@@ -351,7 +351,7 @@ def test_a_body_that_isnt_vaults_error_list_is_kept_out_of_the_message(vault: Fa
     assert raised.value.raw_response_bytes == page.encode()
     with pytest.raises(VaultResponseError) as raised:
         client.read("secret/x")
-    assert str(raised.value) == (f"502 Bad Gateway: the response isn't Vault's error list ({MAX_ERROR_BODY_LENGTH + 10} bytes, the first "
+    assert str(raised.value) == (f"502 Bad Gateway: the response isn't Vault's error list (more than {MAX_ERROR_BODY_LENGTH} bytes, the first "
                                  f"{MAX_ERROR_BODY_LENGTH} in raw_response_bytes)")
 
 

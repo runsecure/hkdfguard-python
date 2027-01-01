@@ -91,7 +91,9 @@ reading Vault; cached secrets can still be read.
 | `timeout` | 30 seconds | one attempt: getting the token, or one request and its whole response |
 | `retry_count` | 3 | retries of a transient failure, 3-10 |
 | `retry_delay` | 200 ms | the first wait, doubling up to 10 seconds, plus 0-100 ms |
-| `ssl_context` | `None` | TLS settings for https; `None` for `ssl.create_default_context()`; not with `tls` |
+| `require_https` | `False` | refuse plain http on loopback too |
+| `allow_reserved_mount_segments` | `False` | allow `sys`, `auth` or `identity` after the first segment of `mount_path`, or in a version 1 path; as the first segment of `mount_path` each is still refused |
+| `ssl_context` | `None` | TLS settings for https; `None` for the system's trust store, ignoring `SSL_CERT_FILE`, `SSL_CERT_DIR` and `SSLKEYLOGFILE`; refused if it writes its keys to a `keylog_filename`; not with `tls` |
 | `tls` | `None` | `VaultTlsOptions`: PEM or PKCS#12 trust and client keys, a server name; not with `ssl_context` |
 
 Unlike the Java module, there is no HTTP client option: `http.client` never follows redirects, so

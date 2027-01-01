@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from datetime import timedelta
+from typing import Self
 
-from hkdfguard.abstractions import DataProtector
-from hkdfguard.integration.hashicorpvault._http import run_within
+from hkdfguard.abstractions import ArrayUtility, DataProtector, KeyRing
+from hkdfguard.integration.hashicorpvault._http import decrypt_token, run_within
 
 
 class VaultTokenProvider(ABC):
@@ -38,9 +41,17 @@ class VaultTokenProvider(ABC):
 
 class StaticVaultToken(VaultTokenProvider):
     """A token issued elsewhere - VAULT_TOKEN, say - held only in protected form. Nothing renews or
-    replaces it, so once it expires or is revoked every fetch fails with 403."""
+    replaces it, so once it expires or is revoked every fetch fails with 403.
 
-    __slots__ = ("_protected_token",)
+    The protected form is encrypted under the ring's key of the moment. A ring that rotates and
+    retires keys (an ephemeral key, by default) would leave it undecryptable once that version
+    retires, failing every request until restart; :meth:`keep_current`, or :meth:`protect` given the
+    ring, has it encrypted again under each new key while the old one still decrypts.
+    HashiCorpVaultSecretCache does that for a StaticVaultToken it is given; a :class:`VaultClient`
+    has no ring, so for one, use them.
+    """
+
+    __slots__ = ("_on_rotated", "_protected_token", "_rotation_lock")
 
     def __init__(self, protected_token: str) -> None:
         """:param protected_token: the token as the cache's token protector protected it
@@ -53,13 +64,19 @@ class StaticVaultToken(VaultTokenProvider):
         if not protected_token.strip():
             raise ValueError("The protected token must not be empty or whitespace.")
         self._protected_token = protected_token
+        self._rotation_lock = threading.Lock()
+        # The ring holds its rotation callback weakly: this keeps it alive exactly as long as the token.
+        self._on_rotated: Callable[[int], None] | None = None
 
     @staticmethod
-    def protect(token_protector: DataProtector, token: str) -> StaticVaultToken:
+    def protect(token_protector: DataProtector, token: str, key_ring: KeyRing | None = None) -> StaticVaultToken:
         """Protects ``token`` with ``token_protector`` - the protector the cache is given - and holds
         only the result. ``token`` is a ``str``, which Python can't erase: read it from the
         environment once, here, and keep no other reference to it.
 
+        :param key_ring: the ring ``token_protector`` is on, to keep the token encrypted under its
+            current key as it rotates (:meth:`keep_current`); ``None`` to protect it once, which with a
+            ring that retires keys lasts only as long as the current key
         :raises TypeError: ``token_protector`` or ``token`` is ``None``
         :raises ValueError: ``token`` is empty, or isn't printable ASCII without spaces
         """
@@ -69,7 +86,53 @@ class StaticVaultToken(VaultTokenProvider):
             raise TypeError("token must not be None.")
         if not token or not all("!" <= c <= "~" for c in token):
             raise ValueError("A Vault token is printable ASCII, with no spaces.")
-        return StaticVaultToken(token_protector.encrypt(token))
+        result = StaticVaultToken(token_protector.encrypt(token))
+        if key_ring is not None:
+            result.keep_current(token_protector, key_ring)
+            # A rotation between the encryption and the registration would have gone unseen.
+            result._re_encrypt(token_protector)
+        return result
+
+    def keep_current(self, token_protector: DataProtector, key_ring: KeyRing) -> Self:
+        """Has ``key_ring`` re-encrypt this token with ``token_protector``, a protector on that ring,
+        each time a new key version becomes current - before the version it superseded can retire - so
+        the token keeps decrypting for as long as the ring does. Call it as soon as the token is
+        protected (for a login's :attr:`VaultResponseAuth.client_token`, on the response): a rotation
+        before the call isn't seen. A later call replaces an earlier one. A re-encryption that fails
+        (the token isn't protected by ``token_protector``) leaves the token as it was, so the request
+        that uses it fails as it would have.
+
+        The token is decrypted into a bytearray that is zeroed, but ``DataProtector.encrypt`` takes
+        only a ``str``, so it is one for that call.
+
+        :returns: this token
+        :raises TypeError: ``token_protector`` or ``key_ring`` is ``None``
+        """
+        if token_protector is None:
+            raise TypeError("token_protector must not be None.")
+        if key_ring is None:
+            raise TypeError("key_ring must not be None.")
+
+        def on_rotated(_version: int) -> None:
+            self._re_encrypt(token_protector)
+
+        with self._rotation_lock:
+            self._on_rotated = on_rotated
+        key_ring.add_rotation_callback(on_rotated)
+        return self
+
+    def _re_encrypt(self, token_protector: DataProtector) -> None:
+        # Quietly when it doesn't decrypt: the request that uses the token reports that.
+        with self._rotation_lock:
+            try:
+                token, length = decrypt_token(token_protector, self._protected_token)
+            except RuntimeError:
+                return
+            try:
+                with memoryview(token) as whole, whole[:length] as held:
+                    self._protected_token = token_protector.encrypt(str(held, "ascii"))
+            finally:
+                ArrayUtility.zero_memory(token)
 
     def get_token(self) -> str:
         return self._protected_token

@@ -44,10 +44,12 @@ Or take every setting from the environment variables vault-client-go and the `va
 (`VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`, `VAULT_CACERT` and the rest):
 
 ```python
-vault = VaultClient(token_protector, VaultClientOptions.from_environment(token_protector))
+vault = VaultClient(token_protector, VaultClientOptions.from_environment(token_protector, key_ring=key_ring))
 ```
 
-`from_environment` protects `VAULT_TOKEN` with the protector you pass. Given `None`, it ignores
+`from_environment` protects `VAULT_TOKEN` with the protector you pass. Given the key ring too, it keeps
+the token encrypted under the ring's current key as the ring rotates; see
+[Authenticate](#3-authenticate). Given `None`, it ignores
 `VAULT_TOKEN`. The options are a frozen dataclass: change what it read with `dataclasses.replace`.
 
 The client is a context manager. Close it when you're done with it. Each request opens a connection
@@ -55,7 +57,8 @@ of its own and closes it once Vault has answered.
 
 To trust a private CA or present a client certificate, set `tls` to a `VaultTlsOptions`. It takes
 PEM, as vault-client-go does, or a password-protected PKCS#12 trust store (`trust_store_file`) and
-client key store (`client_key_store_file`). JKS isn't read.
+client key store (`client_key_store_file`). JKS isn't read. A store its password doesn't protect is
+refused: one with no MAC (`openssl pkcs12 -nomac`), or with its key in the clear (`-keypbe NONE`).
 
 Every TLS file must come from where only administrators could put it. The CA certificate file
 (`VAULT_CACERT`), each file in the CA directory (`VAULT_CAPATH`), the client certificate and key
@@ -69,13 +72,22 @@ runs as, except on a developer machine:
 ```python
 from hkdfguard.securefile import KeyFileTrust
 
-options = VaultClientOptions.from_environment(token_protector, tls_file_trust=KeyFileTrust(unix_group_ids=[deploy_gid]))
+options = VaultClientOptions.from_environment(token_protector, allow_ca_from_environment=True,
+                                              tls_file_trust=KeyFileTrust(unix_group_ids=[deploy_gid]))
 ```
+
+`from_environment` refuses `VAULT_SKIP_VERIFY=true` with a `ValueError`, so a variable alone never
+turns certificate checks off. For development only, pass `allow_insecure_from_environment=True`.
+It refuses `VAULT_CACERT`, `VAULT_CACERT_BYTES` and `VAULT_CAPATH` in the same way, since they choose
+whose server is trusted as Vault, unless you pass `allow_ca_from_environment=True`; that also lets
+`SSL_CERT_FILE` and `SSL_CERT_DIR` replace the system's trust store, which are otherwise ignored.
+Whenever one is used, a warning names it (event 4, `CertificateAuthoritiesFromEnvironment`).
 
 A store's password is given encrypted, by a protector on your key ring created for
 `VaultTlsOptions.PASSWORD_PURPOSE` (`VaultTlsOptions.protect_password`). It's decrypted only while
 the store is read. To supply your own `ssl.SSLContext` instead, set `ssl_context`. You can't combine
-the two.
+the two. A context with `keylog_filename` set is refused, as `ssl.create_default_context` sets it from
+`SSLKEYLOGFILE`: whoever reads that file can decrypt every token and secret.
 
 The secret cache and the pipeline writer take the same `VaultTlsOptions` through their own `tls`
 option.
@@ -84,10 +96,16 @@ option.
 > local Vault Agent or dev server), or when you set `allow_unencrypted_http`, because every request
 > carries a token. Loopback means a loopback IP address (`127.0.0.1`, `[::1]`), or `localhost`
 > only if it resolves to loopback addresses alone, checked when the client is created and before a
-> redirect is followed. Prefer the IP address: a name is resolved again when the client connects.
+> redirect is followed. The address actually connected to is checked again before anything is sent. Set
+> `require_https` to refuse plain `http` on loopback too.
+
+A secrets engine's `mount_path` can't start with `sys`, `auth` or `identity`, Vault's own API. After the
+first segment they are refused too, since `admin/sys` is a namespace's API, unless the request's
+`VaultRequestOptions(allow_reserved_mount_segments=True)` says an engine really is mounted there.
 
 Errors keep secrets out of what gets logged. A response that isn't Vault's error list (a proxy's
-page, say) is never quoted in the exception's message; it is in `raw_response_bytes`. An
+page, say) is never quoted in the exception's message; it is in `raw_response_bytes`. At most 64 KiB of an
+error response is read, and a longer one counts as not Vault's error list. An
 exception's `request_url` and `redirect_location` hold no user info, query or fragment, an address
 that is refused is quoted without them, and an environment variable that can't be read is named
 but never quoted, since `VAULT_ADDR` can hold credentials.
@@ -102,11 +120,18 @@ Hand it straight to the client:
 from hkdfguard.integration.hashicorpvault.schema import AppRoleLoginRequest
 
 login = vault.auth.app_role_login(AppRoleLoginRequest(role_id=role_id, secret_id=secret_id))
-vault.set_token(login.auth.client_token)
+vault.set_token(login.auth.client_token.keep_current(token_protector, key_ring))
 ```
 
-For a token you already hold, `vault.set_token(token)` protects it and keeps only the protected
-form. Python can't erase a `str`, so read the token once and keep no other reference to it.
+A protected token is encrypted under the key ring's current key. A ring with an ephemeral key retires
+that key about two days later by default, and the token would then stop decrypting. `keep_current` has
+the ring encrypt the token again under each new key. Leave it out only if the token won't outlive the
+key.
+
+For a token you already hold, use
+`vault.set_token(StaticVaultToken.protect(token_protector, token, key_ring))`, which does the same.
+`vault.set_token(token)` protects it once, under the current key. Either keeps only the protected form.
+Python can't erase a `str`, so read the token once and keep no other reference to it.
 
 To log in, renew and replace tokens on your own schedule, implement `VaultTokenProvider`. The client
 asks it for a protected token on every request.
@@ -139,6 +164,11 @@ takes:
 It returns a `VaultResponse` whose `data` is a typed model from `schema`. Where Vault's spec
 doesn't type the response, `data` is a `dict[str, JsonValue]`. Every method has an `_async`
 counterpart (`kv_v2_read_async`) for asyncio.
+
+`token_look_up` and `token_look_up_self` return the token's properties with the token itself (`id`)
+overwritten by `*`: it is the token you passed in, and returning it as plain data would make it an
+ordinary `str`. The generic methods do the same for those two paths. `read_raw` doesn't: it gives
+Vault's response as it was sent.
 
 None of these prints what it holds. A model's `repr()` names only the fields that are set
 (`AppRoleLoginRequest(set: role_id, secret_id)`), a `JsonValue`'s only its kind and size
@@ -236,6 +266,7 @@ except VaultResponseError as error:
 |---|---|---|
 | Tokens | Plain strings (`SetToken(string)`) | Protected by the token protector; decrypted only into the request's header |
 | Login and wrapping tokens in responses | Strings | Protected as they're read (`StaticVaultToken`) |
+| Token lookup | Returns the token (`id`) | `id` overwritten with `*` |
 | Address | Any scheme | `https`, or `http` on loopback; any other `http` needs `allow_unencrypted_http` |
 | Unix domain sockets | Yes | No |
 | Redirects | Follows one, never `https` to `http`, to any host | Refused (`VaultRedirectError`) unless `follow_redirects` is set; then one, never `https` to `http`, and only to the address's own host and port or a host listed in `redirect_hosts` (an HA cluster's other nodes) |
@@ -244,7 +275,7 @@ except VaultResponseError as error:
 | Optional fields | Zero values left out (`omitempty`) | `None` by default and left out, so `False` and `0` can be sent |
 | Response fields Vault types differently from its spec | Decoding fails | A number where the spec says string is read as its text |
 | Rate limiting | `rate.Limiter` | `VaultRateLimiter`, the same token bucket |
-| Retries | Yes, every method | Yes, as vault-client-go - except `sys/wrapping/unwrap` and `rewrap` (under any namespace, with or without a trailing slash), which use up their token, and every `POST`, which may be made twice: retried only if the request never left the process, or Vault answered 412 or 429. `VaultRetryOptions(replay_writes=True)` retries a `POST` as vault-client-go does |
+| Retries | Yes, every method | Yes, as vault-client-go - except a request for a wrapped response, and `sys/wrapping/unwrap` and `rewrap` (under any namespace, with or without a trailing slash), which use up their token, and every `POST`, which may be made twice: retried only if the request never left the process, or Vault answered 412 or 429. `VaultRetryOptions(replay_writes=True)` retries a `POST` as vault-client-go does |
 | Response size | Unlimited | At most `VaultClient.MAX_RESPONSE_LENGTH` (32 MiB, Vault's own request limit) and a million JSON values; `read_raw` streams larger bodies |
 | Timeout | Go's client timeout, for the whole exchange | `request_timeout` is a deadline for the whole request, retries included: a server answering a byte at a time is cut off at it |
 | MFA, namespaces, replication, callbacks, TLS | Yes | Yes, as vault-client-go |

@@ -38,7 +38,7 @@ only reads.
   Names are 1-127 ASCII letters, digits and hyphens; any other is refused with `ValueError` when the
   writer is made. Key Vault compares names ignoring case, and so do file names, so two names
   differing only in case are refused too.
-- **Answers.** A secret that doesn't exist (404) or is empty is reported missing (`KeyNotFoundError`), and then nothing is written unless the writer was made with `allow_partial=True`. Any other failure
+- **Answers.** A secret that doesn't exist (Key Vault's own 404, `SecretNotFound`) or is empty is reported missing (`KeyNotFoundError`), and then nothing is written unless the writer was made with `allow_partial=True`. Any other failure
   raises the Azure SDK's exception - `HttpResponseError` (with its `status_code`),
   `ClientAuthenticationError`, `ServiceRequestError` - and nothing is kept; a response body that
   can't be trusted as Key Vault's raises `InvalidSecretDataError`.
@@ -50,8 +50,12 @@ only reads.
   `logging_policy`, `http_logging_policy`, `verify_challenge_resource` (which turned off lets a
   `vault_url` that isn't Key Vault's receive the bearer token) and `connection_verify`. The
   `vault_url` must be the vault's https address alone, with no path, query, fragment or credentials.
-  An error response's top-level `value` is blanked before `SecretClient` quotes the body in its
-  error, and a body that isn't a JSON object is dropped. On AKS, Microsoft Entra Workload Identity supplies the
+  The environment's proxy and certificate settings (`HTTPS_PROXY`,
+  `REQUESTS_CA_BUNDLE` and the like) are ignored: name a proxy with `proxies`, or pass
+  `use_env_settings=True`. `SSLKEYLOGFILE` is ignored either way. A `transport` or `session` of yours, and the credential's own HTTP client, are yours to configure.
+  At most 64 KiB of an error response is read, and `SecretClient`, which quotes the body in its error,
+  gets only Key Vault's own error (a single top-level `error` object); any other body is replaced by
+  an error with the code `ResponseWithheld`, naming only the status. On AKS, Microsoft Entra Workload Identity supplies the
   credential through `DefaultAzureCredential` or `WorkloadIdentityCredential`. The client is
   synchronous, so `pull_secrets_async` makes each call in a worker thread.
 

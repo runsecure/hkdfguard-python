@@ -11,7 +11,6 @@ import importlib.metadata
 import logging
 import platform
 import socket
-import ssl
 import threading
 import time
 from collections.abc import Buffer, Callable, Mapping, Sequence
@@ -22,12 +21,20 @@ from typing import Any, ClassVar, Final, Protocol, Self, overload
 from urllib.parse import unquote, urljoin, urlsplit
 
 from hkdfguard.abstractions import ArrayUtility, DataProtector
-from hkdfguard.integration.hashicorpvault._connection import is_loopback, parse_address
+from hkdfguard.diagnostics import REDACTED_NAME, HkdfGuardTelemetry
+from hkdfguard.integration.hashicorpvault._connection import check_secret_path_after_mount, check_secrets_mount_path, is_loopback, parse_address
 from hkdfguard.integration.hashicorpvault._duration import format_go_duration
-from hkdfguard.integration.hashicorpvault._errors import VaultJsonError, VaultRedirectError, VaultRequestError, reason_phrase, without_query
+from hkdfguard.integration.hashicorpvault._errors import (
+    MAX_ERROR_BODY_LENGTH,
+    VaultJsonError,
+    VaultRedirectError,
+    VaultRequestError,
+    VaultResponseError,
+    reason_phrase,
+    without_query,
+)
 from hkdfguard.integration.hashicorpvault._generated import VaultApis
 from hkdfguard.integration.hashicorpvault._http import (
-    DEFAULT_LOGGER,
     NAMESPACE_HEADER,
     REQUEST_HEADER,
     Abandon,
@@ -35,9 +42,11 @@ from hkdfguard.integration.hashicorpvault._http import (
     VaultConnector,
     decrypt_token,
     put_token,
+    read_body,
     set_remaining,
 )
 from hkdfguard.integration.hashicorpvault._json import JsonValue, JsonWriter, SecureBuffer
+from hkdfguard.integration.hashicorpvault._log import DEFAULT_LOGGER, EVENT_ID_KEY, EVENT_NAME_KEY
 from hkdfguard.integration.hashicorpvault._options import (
     VaultClientOptions,
     VaultRequest,
@@ -50,9 +59,17 @@ from hkdfguard.integration.hashicorpvault._options import (
     merge_headers,
 )
 from hkdfguard.integration.hashicorpvault._replication import INDEX_HEADER, ReplicationForwardingMode, ReplicationStateCache
-from hkdfguard.integration.hashicorpvault._response import VaultRawResponse, VaultResponse, read_response, response_error
+from hkdfguard.integration.hashicorpvault._response import (
+    VaultRawResponse,
+    VaultResponse,
+    find_data_ids,
+    is_token_lookup,
+    read_response,
+    redact_ids_equal_to,
+    response_error,
+)
 from hkdfguard.integration.hashicorpvault._retry import default_retry_policy, linear_jitter_backoff
-from hkdfguard.integration.hashicorpvault._tls import check_tls_options
+from hkdfguard.integration.hashicorpvault._tls import check_tls_options, client_context
 from hkdfguard.integration.hashicorpvault._token_provider import StaticVaultToken, VaultTokenProvider
 
 _HEALTH_PATH: Final = "/v1/sys/health"
@@ -151,6 +168,8 @@ class _Sent:
     response: http.client.HTTPResponse
     # Taken before the response is read: http.client drops the connection's once one that closes it is.
     sock: socket.socket
+    # The token it was sent with, protected; None for none.
+    protected_token: str | None = None
 
 
 _NOT_TAKEN_UP: Final = frozenset({412, 429})
@@ -198,7 +217,7 @@ class VaultClient(VaultApis):
     """The largest response body read, in bytes - Vault's own default limit on a request
     (max_request_size) - so a server or proxy answering without end can't exhaust memory. A larger
     response fails with :class:`VaultJsonError`, having read no more than one byte past it;
-    :meth:`read_raw` streams a body without this limit."""
+    :meth:`read_raw` streams a body without this limit. Of a refusal, at most 64 KiB is read."""
 
     def __init__(self, token_protector: DataProtector, options: VaultClientOptions | None = None, logger: logging.Logger | None = None) -> None:
         """:param token_protector: protects and decrypts tokens: a protector on the key ring,
@@ -209,7 +228,7 @@ class VaultClient(VaultApis):
             ``None`` for the ``hkdfguard.integration.hashicorpvault`` logger
         :raises TypeError: ``token_protector`` is ``None``, or an option is of the wrong type
         :raises ValueError: the address isn't https (or http on loopback, or with
-            allow_unencrypted_http), or holds credentials, a query or a fragment; the namespace can't
+            allow_unencrypted_http; never with require_https), or holds credentials, a query or a fragment; the namespace can't
             be sent; the request timeout or a retry wait is negative; both ``ssl_context`` and
             ``tls`` are given; or a certificate can't be read
         """
@@ -219,7 +238,12 @@ class VaultClient(VaultApis):
             options = VaultClientOptions()
         if not isinstance(options, VaultClientOptions):
             raise TypeError("options must be VaultClientOptions.")
-        self._https, self._host, self._port, self._prefix = parse_address(options.address, allow_unencrypted_http=bool(options.allow_unencrypted_http))
+        if not isinstance(options.require_https, bool):
+            raise TypeError("require_https must be a bool.")
+        if options.require_https and options.allow_unencrypted_http:
+            raise ValueError("require_https and allow_unencrypted_http can't both be set.")
+        self._https, self._host, self._port, self._prefix = parse_address(
+            options.address, allow_unencrypted_http=bool(options.allow_unencrypted_http), require_https=options.require_https)
         if not isinstance(options.request_timeout, timedelta) or options.request_timeout < timedelta(0):
             raise ValueError(f"The request timeout must not be negative; it is {options.request_timeout}.")
         if options.retry.retry_wait_min < timedelta(0) or options.retry.retry_wait_max < timedelta(0):
@@ -235,7 +259,7 @@ class VaultClient(VaultApis):
         # The TLS settings read once, here: a certificate that can't be read fails the constructor.
         self._logger = logger if logger is not None else _DEFAULT_LOGGER
         self._connector = VaultConnector(self._https, self._host, self._port, options.request_timeout, options.ssl_context, options.tls,
-                                         logger=self._logger)
+                                         logger=self._logger, allow_unencrypted_http=bool(options.allow_unencrypted_http))
 
         self._options = options
         self._token_protector = token_protector
@@ -281,6 +305,9 @@ class VaultClient(VaultApis):
     def protect_token(self, token: str) -> StaticVaultToken:
         """``token``, protected by the client's token protector: for :meth:`set_token` or
         :attr:`VaultRequestOptions.token`. A ``str`` can't be erased: keep no other reference to it.
+        It is protected once, under the ring's current key: with a ring that retires keys, call
+        :meth:`StaticVaultToken.keep_current` on the result, or it stops decrypting when that key
+        retires.
 
         :raises ValueError: ``token`` is empty, or isn't printable ASCII without spaces
         """
@@ -288,7 +315,7 @@ class VaultClient(VaultApis):
 
     def set_token(self, token: VaultTokenProvider | str) -> None:
         """Makes every later request with ``token`` - protected first if it is a ``str`` (see
-        :meth:`protect_token`) - unless the request sets its own; see
+        :meth:`protect_token`, for one that must outlive the ring's current key) - unless the request sets its own; see
         https://developer.hashicorp.com/vault/docs/concepts/tokens."""
         if token is None:
             raise TypeError("token must not be None.")
@@ -420,7 +447,9 @@ class VaultClient(VaultApis):
     def read_raw(self, path: str, options: VaultRequestOptions | None = None) -> VaultRawResponse:
         """Reads ``path`` (GET /v1/path) and returns Vault's response as it is: not parsed, not
         checked for an error status, and its body not bound by
-        :attr:`VaultClientOptions.request_timeout` - for a large or streamed body. Close it once read."""
+        :attr:`VaultClientOptions.request_timeout` - for a large or streamed body. Close it once read.
+        Nothing in it is protected or redacted: a login's token, or the one a token lookup returns, is
+        there as Vault sent it."""
         work = self._raw(v1_path(_require_str(path, "path")), options)
         return work(_abandon())
 
@@ -606,23 +635,68 @@ class VaultClient(VaultApis):
         try:
             lost = f"The connection was lost during Vault's response to {sent.request.method} {without_query(sent.request.url)}."
             body_stream = DeadlineBody(sent.response, sent.sock, deadline, _DeadlineExceededError, lost_message=lost, abandon=abandon)
+            # sys/health answers 429, 472, 473, 501 and 503 with the health status itself.
+            # Only 2xx is success: a 3xx that isn't a redirect to follow or refuse (303, 304,
+            # 308 - a proxy's, Vault sends none) would otherwise read as a write that was made.
+            status = sent.response.status
+            if not 200 <= status <= 299 and path != _HEALTH_PATH:
+                raise self._refusal(sent, body_stream)
             length = sent.response.length
             if length is not None and length > self.MAX_RESPONSE_LENGTH:
                 raise VaultJsonError(f"Vault's response is {length} bytes, more than the {self.MAX_RESPONSE_LENGTH} this client reads.")
             with SecureBuffer(length or 0) as content:
                 content.read_from(body_stream.readinto, self.MAX_RESPONSE_LENGTH)
-                # sys/health answers 429, 472, 473, 501 and 503 with the health status itself.
-                # Only 2xx is success: a 3xx that isn't a redirect to follow or refuse (303, 304,
-                # 308 - a proxy's, Vault sends none) would otherwise read as a write that was made.
-                status = sent.response.status
                 with content.view() as view:
-                    if not 200 <= status <= 299 and path != _HEALTH_PATH:
-                        raise response_error(status, view, sent.request.method, sent.request.url)
-                    return read_response(view, self._token_protector, reader)
+                    self._redact_tokens(view, sent, modifiers, deadline, abandon)
+                    return read_response(view, self._token_protector, reader, lambda: _check_deadline(deadline, abandon))
         finally:
             abandon.track(None)
             sent.response.close()
             sent.connection.close()
+
+    @staticmethod
+    def _refusal(sent: _Sent, body: DeadlineBody) -> VaultResponseError:
+        # No more of a refusal is read than its errors could need: Vault's are a few hundred bytes, and
+        # parsing a long one could outlast the deadline.
+        buffer = bytearray(MAX_ERROR_BODY_LENGTH + 1)
+        try:
+            length = read_body(body, buffer)
+            with memoryview(buffer) as whole, whole[:length] as view:
+                return response_error(sent.response.status, view, sent.request.method, sent.request.url)
+        finally:
+            ArrayUtility.zero_memory(buffer)
+
+    def _redact_tokens(self, body: memoryview, sent: _Sent, modifiers: _Modifiers, deadline: float, abandon: Abandon) -> None:
+        # Overwrites with '*', in place and before the body is parsed, every data.id string in a token
+        # lookup's response, and in any other response every data.id string equal to the token the
+        # request was sent with or the client's own (an unwrapped lookup's response, or a lookup
+        # reached by a path is_token_lookup doesn't recognise). Every other token a response carries is
+        # protected as it's read; this one comes back as plain data, which would leave a token the
+        # caller only holds protected as an ordinary str.
+        ids = find_data_ids(body, lambda: _check_deadline(deadline, abandon))
+        if not ids:
+            return
+        if is_token_lookup(sent.request.url):
+            for start, length in ids:
+                body[start:start + length] = b"*" * length
+            return
+
+        candidates = [sent.protected_token]
+        own = self._modifiers.token
+        if own is not None and own is not modifiers.token:
+            candidates.append(self._get_token(own, deadline, abandon))
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            try:
+                token, token_length = decrypt_token(self._token_protector, candidate)
+            except RuntimeError:
+                continue  # No token this client could have sent.
+            try:
+                with memoryview(token) as whole, whole[:token_length] as held:
+                    redact_ids_equal_to(body, ids, held)
+            finally:
+                ArrayUtility.zero_memory(token)
 
     def _send_core(self, method: str, path: str, body: memoryview | None, query: Query | None, modifiers: _Modifiers,  # noqa: PLR0917 - private
                    deadline: float, abandon: Abandon) -> _Sent:
@@ -665,7 +739,8 @@ class VaultClient(VaultApis):
                 return sent
 
             redirects -= 1
-            self._logger.info("Vault redirected %s %s to %s; following it.", method, without_query(path), without_query(location.url), extra={"event_id": 2})
+            self._logger.info("Vault redirected %s %s to %s; following it.", method, _logged_path(path), _logged_target(location.url),
+                              extra={EVENT_ID_KEY: 2, EVENT_NAME_KEY: "FollowingRedirect"})
             sent.response.close()
             sent.connection.close()
             target = location
@@ -697,6 +772,8 @@ class VaultClient(VaultApis):
         scheme = parts.scheme.lower()
         if request.url.lower().startswith("https:") and scheme != "https":
             raise VaultRedirectError(status, "the redirect would cause a protocol downgrade", location, request.method, request.url)
+        if scheme != "https" and self._options.require_https:
+            raise VaultRedirectError(status, "the redirect isn't to https, which require_https requires", location, request.method, request.url)
         if scheme != "https" and not (scheme == "http" and (is_loopback(parts.hostname) or self._options.allow_unencrypted_http)):
             raise VaultRedirectError(status, "the redirect would send the token over unencrypted http", location, request.method, request.url)
         own = (parts.hostname.lower(), _port_or_default(scheme == "https", port)) == (
@@ -714,9 +791,13 @@ class VaultClient(VaultApis):
         # A request that uses up its token (unwrap, rewrap) is retried only when Vault can't have
         # acted on it: it never left this process, or Vault answered that it didn't take it up. Any
         # other retry would find the token already used, and the wrapped secret lost. So is a POST,
-        # unless replay_writes: sent twice, it may create a second token or secret ID, or a version.
+        # unless replay_writes: sent twice, it may create a second token or secret ID, or a version. And
+        # so is any request whose answer Vault wraps, whatever its method: each time it is carried out
+        # Vault makes another wrapping token, and one whose answer was lost still unwraps the secret for
+        # as long as it lasts, with no one to say it is there.
         retry = self._options.retry
-        single_use = is_single_use(path) or (method == "POST" and not retry.replay_writes)
+        single_use = (is_single_use(path) or modifiers.response_wrapping_ttl > timedelta(0)
+                      or (method == "POST" and not retry.replay_writes))
         attempt = 0
         while True:
             request = self._create_request(method, target, body, modifiers, states)
@@ -754,9 +835,10 @@ class VaultClient(VaultApis):
             if delay.total_seconds() >= _remaining(deadline):
                 raise _DeadlineExceededError
 
-            self._logger.warning("Vault request %s %s failed (%s); retry %d of %d in %s.", method, without_query(path),
-                                 repr(failure) if failure is not None else f"{status}{reason_phrase(status)}", attempt + 1, retry.retry_max, delay,
-                                 extra={"event_id": 1})
+            reason = _logged_failure(failure, path) if failure is not None else f"{status}{reason_phrase(status)}"
+            self._logger.warning("Vault request %s %s failed (%s); retry %d of %d in %s.", method, _logged_path(path), reason,
+                                 attempt + 1, retry.retry_max, delay,
+                                 extra={EVENT_ID_KEY: 1, EVENT_NAME_KEY: "Retrying"})
             if abandon.wait(delay.total_seconds()):
                 raise _abandoned()
             attempt += 1
@@ -801,7 +883,7 @@ class VaultClient(VaultApis):
             if abandon.abandoned:
                 raise _abandoned() from None
             raise
-        return _Sent(request, connection, response, sock)
+        return _Sent(request, connection, response, sock, protected_token)
 
     def _put_request(self, connection: http.client.HTTPConnection, target: _Target, request: VaultRequest, body: memoryview | None,
                      protected_token: str | None) -> None:
@@ -848,9 +930,10 @@ class VaultClient(VaultApis):
         # same TLS context (and no server-name override, which named Vault's own host).
         if (target.https, target.host, target.port) == (self._https, self._host, self._port):
             return self._connector
-        context = self._connector.ssl_context or (_default_context() if target.https else None)
+        context = self._connector.ssl_context or (client_context(logger=self._logger) if target.https else None)
         # The client's own connector has warned of a context that doesn't verify.
-        return VaultConnector(target.https, target.host, target.port, self._options.request_timeout, context, warn_unverified=False)
+        return VaultConnector(target.https, target.host, target.port, self._options.request_timeout, context, warn_unverified=False,
+                              allow_unencrypted_http=bool(self._options.allow_unencrypted_http))
 
     def _get_token(self, provider: VaultTokenProvider, deadline: float, abandon: Abandon) -> str:
         # The protected token get_token returns, waited for within the deadline on a thread of its own.
@@ -901,6 +984,31 @@ def mount_path_or(options: VaultRequestOptions | None, default_mount_path: str) 
     if options is None or options.mount_path is None:
         return default_mount_path
     return options.mount_path.strip("/") or default_mount_path
+
+
+def secrets_mount_path_or(options: VaultRequestOptions | None, default_mount_path: str) -> str:
+    """:func:`mount_path_or` for a secrets engine, whose requests go to /v1/{mount path}/...
+
+    :raises ValueError: the mount path is Vault's own API: see :func:`check_secrets_mount_path`
+    """
+    mount_path = mount_path_or(options, default_mount_path)
+    check_secrets_mount_path(mount_path, allow_reserved_nested_segments=_allows_reserved(options))
+    return mount_path
+
+
+def escape_secret_path(value: str, options: VaultRequestOptions | None) -> str:
+    """:func:`escape_path_segment` for a parameter that goes straight after a secrets engine's mount
+    path (a KV version 1 path).
+
+    :raises TypeError: ``value`` isn't a ``str``
+    :raises ValueError: it could be Vault's own API: see :func:`check_secret_path_after_mount`
+    """
+    check_secret_path_after_mount(_require_str(value, "path"), allow_reserved_nested_segments=_allows_reserved(options))
+    return escape_path_segment(value)
+
+
+def _allows_reserved(options: VaultRequestOptions | None) -> bool:
+    return options is not None and options.allow_reserved_mount_segments is True
 
 
 def escape_path_segment(value: str) -> str:
@@ -1030,6 +1138,30 @@ def _port_or_default(https: bool, port: int | None) -> int:
     return port if port is not None else (443 if https else 80)
 
 
+def _logged_path(path: str) -> str:
+    # path as a log record may show it: a KV path ends in the secret's name, and a secret's name is
+    # logged only while sensitive logging is on.
+    return without_query(path) if HkdfGuardTelemetry.ROOT.sensitive_logging_enabled else REDACTED_NAME
+
+
+def _logged_target(url: str) -> str:
+    # Where a redirect goes, as a log record may show it: its path names the secret as the request's
+    # does, so only the server is given while sensitive logging is off.
+    shown = without_query(url)
+    if HkdfGuardTelemetry.ROOT.sensitive_logging_enabled:
+        return shown
+    scheme, separator, rest = shown.partition("://")
+    return f"{scheme}{separator}{rest.partition('/')[0]}"
+
+
+def _logged_failure(failure: BaseException, path: str) -> str:
+    # failure as a log record may show it, without the path if its message quotes the request.
+    if HkdfGuardTelemetry.ROOT.sensitive_logging_enabled:
+        return repr(failure)
+    named = without_query(path)
+    return f"{type(failure).__name__}: {HkdfGuardTelemetry.ROOT.logged_error(failure, named, named.removeprefix('/v1/'))}"
+
+
 def is_single_use(path: str) -> bool:
     """Whether ``path`` (under /v1/) uses up the token it is sent with - sys/wrapping/unwrap or
     rewrap - as Vault reads it: percent-decoded, with empty segments and a trailing slash ignored,
@@ -1037,6 +1169,14 @@ def is_single_use(path: str) -> bool:
     that happens to end so is taken for one too: it is only retried less."""
     segments = [segment for segment in unquote(path).split("/") if segment]
     return len(segments) >= 4 and segments[0] == "v1" and segments[-3:-1] == ["sys", "wrapping"] and segments[-1] in {"unwrap", "rewrap"}
+
+
+def _check_deadline(deadline: float, abandon: Abandon) -> None:
+    # While a response is parsed, which nothing else would interrupt.
+    if abandon.abandoned:
+        raise _abandoned()
+    if _remaining(deadline) <= 0:
+        raise _DeadlineExceededError
 
 
 def _remaining(deadline: float) -> float:
@@ -1049,9 +1189,3 @@ def _abandon() -> Abandon:
 
 def _abandoned() -> ConnectionAbortedError:
     return ConnectionAbortedError(_ABANDONED)
-
-
-def _default_context() -> ssl.SSLContext:
-    context = ssl.create_default_context()
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    return context

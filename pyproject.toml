@@ -1,4 +1,4 @@
-# The workspace root is also a metapackage for installing all twenty-two distributions.
+# The workspace root is also a metapackage for installing all twenty-three distributions.
 [project]
 name = "hkdfguard"
 version = "0.9.4"
@@ -10,6 +10,7 @@ dependencies = [
     "hkdfguard-diagnostics==0.9.4",
     "hkdfguard-abstractions==0.9.4",
     "hkdfguard-cryptoprovider-managed==0.9.4",
+    "hkdfguard-cryptoprovider-pipelineagent==0.9.4",
     "hkdfguard-native-interop==0.9.4",
     "hkdfguard-native==0.9.4",
     "hkdfguard-securefile==0.9.4",
@@ -66,6 +67,7 @@ members = ["packages/*"]
 hkdfguard-diagnostics = { workspace = true }
 hkdfguard-abstractions = { workspace = true }
 hkdfguard-cryptoprovider-managed = { workspace = true }
+hkdfguard-cryptoprovider-pipelineagent = { workspace = true }
 hkdfguard-native-interop = { workspace = true }
 hkdfguard-native = { workspace = true }
 hkdfguard-securefile = { workspace = true }
@@ -94,7 +96,8 @@ addopts = ["--import-mode=importlib", "-ra"]
 # configurationresolver_test_support.py, what hkdfguard-integration-configurationresolver's tests share; and
 # pipeline_test_support.py, the contract every hkdfguard-pipeline-* writer's tests run; and
 # certificate_test_support.py, what hkdfguard-options-certificate's tests share; and
-# native_fake_test_support.py, the fake native library hkdfguard-native's tests share.
+# native_fake_test_support.py, the fake native library hkdfguard-native's tests share; and
+# azure_key_vault_transport_test_support.py, what the Azure Key Vault cache's and pipeline writer's connections must do.
 pythonpath = [
     "packages/hkdfguard-native-interop/tests",
     "packages/hkdfguard-native/tests",
@@ -102,6 +105,7 @@ pythonpath = [
     "packages/hkdfguard-integration-configurationresolver/tests",
     "packages/hkdfguard-pipeline/tests",
     "packages/hkdfguard-options-certificate/tests",
+    "packages/hkdfguard-cache/tests",
 ]
 markers = ["native: calls the real native library (skipped unless one is installed and provisioned)"]
 
@@ -128,6 +132,7 @@ mypy_path = [
     "packages/hkdfguard-diagnostics/src",
     "packages/hkdfguard-abstractions/src",
     "packages/hkdfguard-cryptoprovider-managed/src",
+    "packages/hkdfguard-cryptoprovider-pipelineagent/src",
     "packages/hkdfguard-native/src",
     # After hkdfguard-native/src: hkdfguard.native is a regular package that extends its path to this.
     "packages/hkdfguard-native-interop/src",
@@ -157,6 +162,7 @@ mypy_path = [
     "packages/hkdfguard-integration-configurationresolver/tests",  # configurationresolver_test_support.py
     "packages/hkdfguard-pipeline/tests",  # pipeline_test_support.py
     "packages/hkdfguard-options-certificate/tests",  # certificate_test_support.py
+    "packages/hkdfguard-cache/tests",  # azure_key_vault_transport_test_support.py
 ]
 namespace_packages = true
 explicit_package_bases = true

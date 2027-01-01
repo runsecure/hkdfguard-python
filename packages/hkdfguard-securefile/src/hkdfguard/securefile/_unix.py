@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import ClassVar, Final
 
-from hkdfguard.securefile import _linux_acl, _macos_acl
+from hkdfguard.securefile import _filesystem, _linux_acl, _macos_acl
+from hkdfguard.securefile._filesystem import FilesystemKind, UnreliableFilesystem
 from hkdfguard.securefile._macos_acl import AclWriteGrant
 from hkdfguard.securefile._trust import KeyFileTrust
 
@@ -47,6 +48,9 @@ class UnixFileStatus:
     device: int = 0
     inode: int = 0
     """Which file it is (``st_dev`` and ``st_ino``), so the file opened can be matched to the one checked."""
+    filesystem: UnreliableFilesystem | None = None
+    """The filesystem it is on, if its owners and modes can't be relied on. Not read for a symbolic link,
+    which is stored in a directory that is itself checked."""
 
 
 class UnixKeyFileChecks:
@@ -64,9 +68,10 @@ class UnixKeyFileChecks:
     check and the open. The opened file is then matched to the one checked, by device, inode,
     owner and mode, in case something the checks can't see did.
 
-    The checks trust what the filesystem reports. On NFS, SMB, FUSE or removable media, the owner and
-    mode come from another machine, a user-space process or whoever made the medium, and NFSv4 ACLs
-    aren't read at all: keep key files on a local filesystem.
+    Each path must also be on a filesystem whose owners and modes mean what they say here: not a
+    network filesystem or a folder shared by a virtual machine's host, not a macOS volume mounted with
+    ownership ignored, and not a FUSE filesystem or macOS volume that anyone but root or a trusted user
+    mounted. NFSv4 ACLs aren't read. What a removable disk root mounted says is still believed.
     """
 
     MAX_SYMBOLIC_LINKS: Final = 40
@@ -174,6 +179,11 @@ class UnixKeyFileChecks:
 
     @staticmethod
     def _require_trusted(candidate: str, status: UnixFileStatus, trust: KeyFileTrust, path: str, what: str = "Key file") -> None:
+        # First: on these, the owner and mode checked below aren't what decides who can write.
+        why = UnixKeyFileChecks._why_unreliable(status.filesystem, trust)
+        if why is not None:
+            raise UnixKeyFileChecks._untrusted(what, path, f"'{candidate}' is on {why}")
+
         if not UnixKeyFileChecks._is_trusted_user(status.owner_id, trust):
             raise UnixKeyFileChecks._untrusted(what, path, f"'{candidate}' is owned by uid {status.owner_id}, not root or a trusted user")
 
@@ -191,6 +201,21 @@ class UnixKeyFileChecks:
                 remedy = "setfacl -x" if sys.platform.startswith("linux") else "chmod -a"
                 raise UnixKeyFileChecks._untrusted(what, path, f"'{candidate}' has an access control list entry that lets {grant} change it (remove it "
                                                          f"with {remedy})")
+
+    @staticmethod
+    def _why_unreliable(filesystem: UnreliableFilesystem | None, trust: KeyFileTrust) -> str | None:
+        if filesystem is None:
+            return None
+        if filesystem.kind is FilesystemKind.NETWORK:
+            return (f"a network or host-shared filesystem ({filesystem.name}), where another machine decides who may write a file, whatever "
+                    "owner and mode it shows here")
+        if filesystem.kind is FilesystemKind.OWNERS_IGNORED:
+            return f"a volume ({filesystem.name}) mounted with ownership ignored, where whoever asks is treated as each file's owner"
+        user = filesystem.mounted_by
+        if user is not None and UnixKeyFileChecks._is_trusted_user(user, trust):
+            return None
+        return (f"a filesystem ({filesystem.name}) mounted by {'an unknown account' if user is None else f'uid {user}'}, not root or a "
+                "trusted user, and whoever mounts one decides the owners and modes it shows")
 
     @staticmethod
     def _is_trusted_user(uid: int, trust: KeyFileTrust) -> bool:
@@ -243,12 +268,14 @@ def status_or_none(path: str) -> UnixFileStatus | None:
             else UnixFileType.SYMBOLIC_LINK if stat.S_ISLNK(mode) else UnixFileType.OTHER)
     # A symbolic link's own ACL decides nothing: only its owner is checked, then its target.
     grants: tuple[AclWriteGrant, ...] = ()
+    filesystem: UnreliableFilesystem | None = None
     if kind is not UnixFileType.SYMBOLIC_LINK:
         if sys.platform == "darwin":
             grants = _macos_acl.write_grants(path)
         elif sys.platform.startswith("linux"):
             grants = _linux_acl.write_grants(path)
-    return UnixFileStatus(info.st_uid, info.st_gid, stat.S_IMODE(mode), kind, grants, info.st_dev, info.st_ino)
+        filesystem = _filesystem.filesystem_of(path, info.st_dev)
+    return UnixFileStatus(info.st_uid, info.st_gid, stat.S_IMODE(mode), kind, grants, info.st_dev, info.st_ino, filesystem)
 
 
 def same_file(checked: UnixFileStatus, opened: os.stat_result) -> bool:

@@ -23,7 +23,7 @@ Get Secret reads the secret's current version; the application needs only the **
 User** role (`get`), never `list`. Names are 1-127 ASCII letters, digits and hyphens, compared
 ignoring case as Key Vault compares them; any other name, such as the configuration path
 `ConnectionStrings:Admin`, returns 0 without a call, so the cache can go last in a
-`ProtectedCacheCollection` behind other sources. A secret that doesn't exist (404), or is empty,
+`ProtectedCacheCollection` behind other sources. A secret that doesn't exist (Key Vault's own 404, `SecretNotFound`), or is empty,
 returns 0 and is looked up again next time; any other failure raises the Azure SDK's exception
 (`HttpResponseError`, with its `status_code`, `ClientAuthenticationError`, ...).
 
@@ -55,10 +55,14 @@ pipeline, are refused with `ValueError`: `policies`, `generated_client`, `authen
 `verify_challenge_resource`, which turned off lets a `vault_url` that isn't Key Vault's receive the
 bearer token, and `connection_verify`, which turns off or replaces certificate verification. The
 `vault_url` must be the vault's https address alone (`https://my-vault.vault.azure.net/`): no path,
-query, fragment or credentials.
+query, fragment or credentials. The environment's proxy and certificate settings (`HTTPS_PROXY`,
+`REQUESTS_CA_BUNDLE` and the like) are ignored: name a proxy with `proxies`, or pass
+`use_env_settings=True`. `SSLKEYLOGFILE` is ignored either way. A `transport` or `session` of yours, and the credential's own HTTP client, are yours to configure.
 
 An error response is read for `SecretClient`'s error, which quotes up to 2 KiB of it and gets
-logged: any top-level `value` in it is blanked first, and a body that isn't a JSON object is dropped.
+logged. At most 64 KiB is read, and only Key Vault's own error (a single top-level `error` object) is
+passed on; any other body is replaced by an error with the code `ResponseWithheld`, naming only the
+status.
 
 `decrypt_async` and `find_max_decrypted_length_async` run the same synchronous client in a worker
 thread, so they never block the event loop, work from any event loop, and need no asyncio HTTP

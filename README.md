@@ -24,7 +24,7 @@ what a host needs, is in the [release notes](docs/release-notes.md).
 Install individual distributions to use only the components you need; their required dependencies
 are installed automatically. For example, `pip install hkdfguard-cache-awssecretsmanager` installs
 the AWS Secrets Manager cache and its dependencies. Alternatively, `pip install hkdfguard` installs all
-twenty-two distributions, including every cloud integration. The `hkdfguard` metapackage contains no code.
+twenty-three distributions, including every cloud integration. The `hkdfguard` metapackage contains no code.
 
 Each component distribution installs one subpackage of the `hkdfguard` namespace package.
 
@@ -33,6 +33,7 @@ Each component distribution installs one subpackage of the `hkdfguard` namespace
 | `hkdfguard-diagnostics`               | `hkdfguard.diagnostics`                 | HkdfGuard.Diagnostics                | `HkdfGuardTelemetry`, `CacheMetrics`, span/attribute/event/metric names, `HkdfGuardLog` |
 | `hkdfguard-abstractions`              | `hkdfguard.abstractions`                | HkdfGuard.Abstractions               | `CryptoProvider`, `CryptoProviderFactory`, `AeadAlgorithm`, `EphemeralKeyStorage`, `AeadValue`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `BinaryDestination`/`AsyncBinaryDestination`, the process stdin a pipeline writes to; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose`, the exception types; `JsonReader`, the strict JSON reader secrets are parsed with |
 | `hkdfguard-cryptoprovider-managed`  | `hkdfguard.cryptoprovider.managed`    | HkdfGuard.CryptoProvider.Managed   | `InMemoryCryptoProvider`, `ManagedCryptoProviderFactory` (managed ephemeral keys, AES-256-GCM or ChaCha20-Poly1305), `PipelineDataProtector` (the pipeline's, AES-256-GCM or ChaCha20-Poly1305) |
+| `hkdfguard-cryptoprovider-pipelineagent` | `hkdfguard.cryptoprovider.pipelineagent` | (Python and Go only) | `PipelineAgent`: a pipeline's secrets encrypted by the native `hkdfguard-pipeline` agent, so the DEK never enters Python. Linux only |
 | `hkdfguard-native-interop`            | `hkdfguard.native.interop`              | HkdfGuard.Native.Interop             | `HkdfGuardNative` (the native library's functions and constants) and `NativeCapabilities`, the verified loaders of the native library, `NativeStatus` and `describe_status`, `NativeProcessHardening`, `NativeSessionMemory` (Windows: room for the library's locked session memory) |
 | `hkdfguard-native`                    | `hkdfguard.native`                      | HkdfGuard.Native                     | `NativeCryptoProviderFactory`, `NativeCryptoProvider`: key files and native ephemeral keys held in the native library's protected memory; `NativeSecretSource`: certificate passwords protected by `hkdfguard protect` (Linux) |
 | `hkdfguard-securefile`                | `hkdfguard.securefile`                  | HkdfGuard.SecureFile                 | `TrustedFile`, `KeyFileTrust`, `FileTooLargeError`: the native library's file location checks, in Python, for secrets files, certificates and any other file of a bounded size |
@@ -230,11 +231,13 @@ is started from.
   is closed, and whether the copy is wiped then is up to `cryptography`. Process hardening, which
   blocks core dumps and debugger attachment, is what keeps such copies out of reach.
 - **Logging:** a `None` logger means the package's own logger (e.g. `hkdfguard.cache`). The event id
-  travels as the `hkdfguard_event_id` record attribute, a plain `int`; compare it with the members of
+  and name travel as the record attributes `event.id`, a plain `int`, and `event.name`, the same names as
+  the other ports' (read one with `getattr(record, "event.id")`); compare the id with the members of
   `hkdfguard.diagnostics.HkdfGuardEventId` (for example `HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_FAILED`) to
   filter on one entry. .NET's Critical is `logging.CRITICAL`.
 - **Telemetry** goes to OpenTelemetry's global providers, or to those given to
-  `HkdfGuardTelemetry.set_tracer_provider` / `set_meter_provider`.
+  `HkdfGuardTelemetry.set_tracer_provider` / `set_meter_provider`. The counter
+  `hkdfguard.cache.operations` counts cache adds, decrypts and fetches by operation and result.
 
 ## Native access
 
@@ -255,11 +258,16 @@ the package is installed.
 
 On **macOS** the per-user location is used only when there is no system install. Its home folder
 comes from the account database (`pwd.getpwuid`), never `$HOME`, so setting the environment can't
-move it. Either install must be version 0.9.4 or later - the library's `LC_ID_DYLIB` current
+move it. The user's own account can write to it, so it is refused unless the application calls
+`hkdfguard.native.interop.allow_mac_user_install()` before anything loads the library: meant for
+development, never a server. Called after a load that didn't allow it, it raises an error. There is
+no environment variable for it. Either install must be version 0.9.4 or later - the library's `LC_ID_DYLIB` current
 version, which its signature covers - so an older signed release can't be planted in its place.
 No folder above it, nor the file, may carry an extended ACL entry letting anyone else write to it
-(`chmod +a`, which the mode bits don't show); only the install's owners, and the admin groups on
-the shared system folders above an install, may hold one.
+(`chmod +a`, which the mode bits don't show); only the install's owners may hold one, never a group.
+Nor may a group write to any of them, but for `wheel` or `admin` on `/`, `/Library`,
+`/Library/Application Support` and `/Users` when the folder is sticky; if one is refused, run
+`sudo chmod g-w` on it.
 The library and its install folders must also be unchanged from those checks to the moment it is
 loaded, or it is unloaded and refused; a per-user install is still only as safe as the user's own
 account, which can write to it.
@@ -299,6 +307,17 @@ name. Before loading, it requires all of the following:
   service's environment: whatever `LD_PRELOAD` or `LD_AUDIT` loads runs when the process starts,
   before the check, and can hide from it. Protect the service's environment (its unit file,
   container spec or launch configuration) as carefully as its binaries.
+- The library must be version 0.9.4 or later. From 0.9.5 on it states its version in an ELF note, which
+  the loader reads from the file, however it was installed: by a package, from the container overlay
+  image or from the tarball. 0.9.4 has no note, so its installed package's version is used:
+  `libhkdfguard1` in `dpkg`'s status file, or else the package that owns the file, as `rpm` reports it. A
+  library with neither is refused, and so is one without a note whose package is recorded as 0.9.5 or
+  later, since it can't be that package's file.
+- Every folder on the Python executable's `DT_RPATH`, which the linker searches for the library's
+  dependencies when the executable has no `DT_RUNPATH`, must pass the same path checks, with
+  `$ORIGIN` taken as the executable's folder. python-build-standalone's Python, which uv installs,
+  has one (`$ORIGIN/../lib`), so install it as root where only root can write
+  (`UV_PYTHON_INSTALL_DIR=/opt/python`), or use the distribution's Python.
 
 On macOS the loader refuses, before any check loads a framework, while any `DYLD_*` variable but
 the `DYLD_PRINT_*` diagnostics is set - `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`,
@@ -494,9 +513,9 @@ roll one back.
 A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, neither starting nor ending with `.`, and not a Windows device name such as `CON` or `com1.txt`, so it
 can't reach outside the folder. Any other name (for example `ConnectionStrings:Admin`), a missing or
 empty file and a missing folder all return 0, so the cache can sit in a `ProtectedCacheCollection`
-beside other sources - ahead of any remote one; a missing secret isn't remembered, so a file added
-later is found. Names are looked up as the filesystem finds them. A value is bound to its name
-ignoring ASCII case, so `db-password` and `DB-PASSWORD` authenticate as each other: while the folder
+beside other sources - ahead of any remote one. A missing secret isn't remembered, but the folder's
+listing is kept for up to 5 seconds, so a file added under a name in another case can take that long to be found. Names match ignoring ASCII case on every platform, as values are bound:
+`DB-PASSWORD` finds the file `db-password`, on Linux too. The two authenticate as each other, so while the folder
 holds two files whose names differ only in case, as Linux allows, either name raises
 `PermissionError` rather than risk serving one secret as the other. A file over 64 KiB raises `FileTooLargeError` (an
 `OSError`); any other read failure raises the `OSError`, and a file that isn't a formatted value
@@ -519,7 +538,7 @@ and one over 1 MiB (by default) `FileTooLargeError`. See its README.
 Windows store, a macOS keychain, an OpenSSL 3 provider on Linux, or a PKCS#12 or PEM file whose
 password is a secret in a `ProtectedReadOnlyCache` (on Linux, `hkdfguard-native`'s `NativeSecretSource`
 over a file `hkdfguard protect` wrote); `CertificateOptionsLoader.load` validates it and
-opens it, choosing among a store's certificates with the subject named the one valid now that
+opens it, choosing among a store's certificates with the subject or thumbprint named the one valid now that
 expires last:
 
 ```python
@@ -555,7 +574,10 @@ bound to its name, and from then on holds only the ciphertext. Nothing is listed
 A name is a secret's name, optionally followed by `#` and a key: `app-config#api-key` is the
 `api-key` member of the JSON object the secret `app-config` holds, and `app-config` is the whole
 value. One fetch caches the whole value and every key, and concurrent lookups of one secret, from
-threads or event loops, share that fetch. A missing secret reads as 0 bytes and isn't remembered.
+threads or event loops, share that fetch. A missing secret reads as 0 bytes,
+and is remembered as missing for `miss_lifetime` (5 seconds by default, zero to turn it off, at most
+1,024 names at once), so repeated lookups of it don't each call the store and a secret just created can
+take that long to appear; a fetch that fails is never remembered.
 
 The response body is taken out of the SDK's response before the SDK parses it, so the secret never
 becomes a `str`; the SDK parses a copy with the value blanked out. What Python can't zero (the
@@ -603,6 +625,11 @@ key file, at a new key version or replacing a version's key file and every value
 leaves the process only through `write_dek`, `write_dek_async` or `get_key_as_base64`, to the
 `hkdfguard` CLI - never to a secret store, a pipeline variable, an artifact, a cache or a log. These
 hand over the DEK itself, never the ChaCha20-Poly1305 subkey `K_chacha`, which the host derives.
+
+On a Linux runner the DEK can stay out of Python altogether. `hkdfguard-cryptoprovider-pipelineagent`'s
+`PipelineAgent` goes where the protector does, and has the native `hkdfguard-pipeline` tool generate the
+DEK in locked memory, encrypt each value and seal the DEK to the hosts. See
+[Keep the DEK out of the pipeline's process](docs/how-to/deliver-a-dek.md#keep-the-dek-out-of-the-pipelines-process-linux).
 
 ```python
 import subprocess
@@ -726,14 +753,24 @@ uv build --all-packages --build-constraints build-constraints.txt --require-hash
 `.github/workflows/ci.yml` tests every push and pull request on Linux, Windows and macOS with Python
 3.12 to 3.14, lints, and builds and checks the packages. `.github/workflows/release.yml` creates a
 GitHub Release with Sigstore-signed build provenance, then publishes the metapackage and all
-twenty-two component distributions to PyPI using trusted publishing, without a stored PyPI token.
+twenty-three component distributions to PyPI using trusted publishing, without a stored PyPI token.
 
 To release: run `python scripts/set-version.py <version>` (then `uv lock`), which sets the version in
 the root and every `packages/*/pyproject.toml` and pins every dependency on a sibling distribution to
-exactly that version; merge to `main`, then push a tag `v<version>` (for example `v1.0.0`). The
-workflow refuses a tag that is not on `main` or that differs from any package's version, and a build
+exactly that version; merge to `main`, then push a signed tag: `git tag -s v1.0.0 -m v1.0.0`, with
+`gpg.format=ssh` and a key `.github/release-signers` on `main` lists. The
+workflow refuses a tag that is not on `main`, not signed by such a key, or that differs from any package's version, and a build
 in which any sibling dependency is not pinned to the build's version. Running it by hand from the Actions tab builds and checks only.
-Verify a downloaded file with `gh attestation verify <file> --repo runsecure/hkdfguard-python`.
+Every job after the build checks the files' SHA-256 digest against the build's before using them.
+
+Verify a downloaded file against the workflow and tag that made it, since `--repo` alone accepts
+anything any workflow or branch of the repository attested:
+
+```bash
+gh attestation verify <file> --repo runsecure/hkdfguard-python \
+  --signer-workflow runsecure/hkdfguard-python/.github/workflows/release.yml \
+  --source-ref refs/tags/v1.0.0
+```
 
 `python scripts/check-dist.py dist --tag v1.0.0` runs the same checks locally after the `uv build` above: one wheel and
 sdist per distribution, one version, exact sibling pins, each wheel installing only its own subpackage, and each
@@ -751,17 +788,32 @@ In the GitHub repository settings, create the environment `github-release`. Add 
 a pushed tag still waits for a person before the release is created.
 
 Create a GitHub environment named `pypi` and configure its protection rules as needed. For each of the
-twenty-three projects (including `hkdfguard`), configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
+twenty-four projects (including `hkdfguard`), configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
 (or a pending publisher for a new project) with owner `runsecure`, repository `hkdfguard-python`,
 workflow `release.yml`, and environment `pypi`. Every project must authorize this publisher.
-0.9.4 adds three projects that need a pending publisher before its first release:
-`hkdfguard-native-interop`, `hkdfguard-native` and `hkdfguard-cryptoprovider-managed`. The projects
+0.9.4 adds four projects that need a pending publisher before its first release:
+`hkdfguard-native-interop`, `hkdfguard-native`, `hkdfguard-cryptoprovider-managed` and
+`hkdfguard-cryptoprovider-pipelineagent`. The projects
 0.9.4 removed (`hkdfguard-keywrapping-v1`, the four `hkdfguard-keywrapping-*` KMS wrappers and
 `hkdfguard-cryptoprovider-aesgcm256`) stay at 0.9.2 and get no further releases.
 
 PyPI uploads are not atomic: if publishing fails, the GitHub Release and some PyPI files may already
 exist. Inspect the PyPI projects and workflow logs before recovering; existing files cannot be
 overwritten, and rerunning the whole workflow may fail because the GitHub Release already exists.
+
+## Pipeline agent tests
+
+`hkdfguard-cryptoprovider-pipelineagent` is tested end to end against the real `hkdfguard-pipeline`, on
+Linux. The tests need no installed library or provisioned service, only a checkout of
+`hkdfguard-native-linux` and Rust to build it with:
+
+```bash
+scripts/check-pipeline-agent.sh ../hkdfguard-native-linux
+```
+
+`uv run pytest` alone reports them as skipped. CI runs the script against a commit of
+`hkdfguard-native-linux` pinned in `ci.yml`. Nothing moves that commit automatically: when
+`hkdfguard-pipeline` changes, update it there, so that CI tests the agent against the new tool.
 
 ## Native integration tests
 

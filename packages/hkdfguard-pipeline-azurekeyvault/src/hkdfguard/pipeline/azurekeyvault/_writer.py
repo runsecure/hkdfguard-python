@@ -9,8 +9,9 @@ from urllib.parse import urlsplit
 from azure.core.credentials import TokenCredential
 from azure.core.exceptions import HttpResponseError
 from azure.keyvault.secrets import SecretClient
-from hkdfguard.abstractions import CryptographicError, PipelineDataProtector
+from hkdfguard.abstractions import CryptographicError, PipelineValueEncryptor
 from hkdfguard.cache import ResponseBody, SecretJsonBody
+from hkdfguard.cache._azure_key_vault_transport import KeyVaultTransport
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
 
@@ -84,7 +85,8 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
     on secrets (the Key Vault Secrets User role), never ``list``. Key Vault compares names ignoring
     case; so do file names, so two names differing only in case are refused.
 
-    A secret that doesn't exist (HTTP 404) or whose value is empty is reported missing. Any other
+    A secret that doesn't exist (Key Vault's own 404, whose error code is ``SecretNotFound``; any
+    other 404, a proxy's or a gateway's, is a failure) or whose value is empty is reported missing. Any other
     failure (access denied, a disabled secret, the vault unreachable, a credential that can't get a
     token) propagates as the Azure SDK's exception - an ``HttpResponseError`` (``status_code`` says
     which), ``ClientAuthenticationError`` or ``ServiceRequestError`` - and a response body that can't
@@ -106,13 +108,13 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
     MAX_SECRET_NAME_LENGTH: ClassVar[int] = 127
     """The longest name Key Vault accepts for a secret."""
 
-    def __init__(self, vault_url: str, credential: TokenCredential, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+    def __init__(self, vault_url: str, credential: TokenCredential, protector: PipelineValueEncryptor, secret_names: Sequence[str], *,
                  client_options: Mapping[str, Any] | None = None, allow_partial: bool = False) -> None:
         """A writer over the vault at ``vault_url``. No call is made until the secrets are pulled.
 
         :param vault_url: the vault to read secrets from: ``https://{vault}.vault.azure.net/``
         :param credential: authenticates every call to Key Vault, e.g. a managed or workload identity
-        :param protector: encrypts every value read. Owned by the caller: the writer never closes it.
+        :param protector: encrypts every value read: a ``PipelineDataProtector`` or a ``PipelineAgent``. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a secret name with the key to read after
             ``#`` if any. Copied: a later change to the sequence isn't seen.
         :param client_options: (keyword only) keyword arguments for the writer's ``SecretClient`` -
@@ -124,6 +126,12 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
             ``generated_client``, ``authentication_policy``, ``custom_hook_policy``,
             ``raw_response_hook``, ``logging_policy``, ``http_logging_policy``,
             ``verify_challenge_resource`` and ``connection_verify``.
+            The environment's proxy and certificate settings
+            (``HTTPS_PROXY``, ``ALL_PROXY``, ``REQUESTS_CA_BUNDLE``, ``CURL_CA_BUNDLE``) are ignored:
+            name a proxy with ``proxies``, or pass ``use_env_settings=True`` to use them all.
+            ``SSLKEYLOGFILE`` is ignored even then. None of this
+            reaches a ``transport`` or ``session`` given here, or the credential, which has an HTTP client of its
+            own: configure those yourself.
         :param allow_partial: whether the secrets a pull found may be written when it found no value
             for some of them; by default every write refuses an incomplete set
         :raises TypeError: ``vault_url``, ``credential``, ``protector`` or ``secret_names`` is
@@ -146,6 +154,13 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         for name, reason in _REFUSED_OPTIONS.items():
             if name in options:
                 raise ValueError(f"client_options must not set {name}: {reason}.")
+        # Otherwise the environment alone (HTTPS_PROXY, REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE) could route
+        # every secret through another host and choose the certificates that vouch for it. azure-core
+        # reads this only for a transport it creates; a transport given is as its owner made it.
+        options.setdefault("use_env_settings", False)
+        # azure-core would make one of the same options, but log its TLS keys where SSLKEYLOGFILE says.
+        if options.get("transport") is None and options.get("session") is None:
+            options["transport"] = KeyVaultTransport(**options)
 
         per_retry = options.pop("per_retry_policies", None)
         policies: list[Any] = [] if per_retry is None else list(per_retry) if isinstance(per_retry, Iterable) else [per_retry]
@@ -162,7 +177,8 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         self._client.close()
 
     def _read_secret(self, name: str, requests: Sequence[SecretRequest], values: MutableMapping[str, str]) -> None:
-        """:raises azure.core.exceptions.HttpResponseError: any Key Vault failure but 404
+        """:raises azure.core.exceptions.HttpResponseError: any Key Vault failure but its own 404
+            for a secret that doesn't exist
         :raises InvalidSecretDataError: the response isn't Key Vault's JSON, or a JSON object value
             holds a key twice, or a value isn't UTF-8 text
         """
@@ -179,7 +195,7 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         try:
             secret = self._client.get_secret(name, **options)
         except HttpResponseError as error:
-            if error.status_code == 404:
+            if _is_secret_not_found(error):
                 # Missing: nothing handed over.
                 return
             raise
@@ -192,6 +208,12 @@ class AzureKeyVaultSecretPipelineWriter(SecretPipelineWriter):
         if answered is None or answered.lower() != name.lower():
             raise CryptographicError(f"Key Vault answered a request for secret {name!r} with {str(answered or getattr(secret, 'id', None))[:256]!r}.")
         values.update(read)
+
+
+def _is_secret_not_found(error: HttpResponseError) -> bool:
+    # Key Vault saying itself that the secret doesn't exist. Any other 404 - a proxy's page, a gateway's
+    # error, a wrong host - says nothing about the secret.
+    return error.status_code == 404 and getattr(error.error, "code", None) == "SecretNotFound"
 
 
 def _secret_name_of(secret_id: object) -> str | None:

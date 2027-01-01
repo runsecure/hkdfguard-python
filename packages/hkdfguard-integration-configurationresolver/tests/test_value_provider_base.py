@@ -163,3 +163,16 @@ def test_base_sizing_methods_report_the_required_buffer_size() -> None:
     assert provider.find_byte_count("Missing") is None
     assert provider.try_get_value("Key") == (ValueStatus.FOUND, CAFE)
     assert provider.try_get_value("Missing") == (ValueStatus.NOT_FOUND, None)
+
+
+def test_a_value_that_isnt_utf8_is_refused_not_altered() -> None:
+    class Latin1Provider(ScriptedBytesProvider):
+        def try_get_bytes(self, key: str, destination: WritableBuffer) -> tuple[ValueStatus, int]:
+            with memoryview(destination) as view:
+                view[:4] = b"caf\xe9"
+            return ValueStatus.FOUND, 4
+
+    with pytest.raises(ValueError, match="'Name' isn't well-formed UTF-8") as raised:
+        Latin1Provider([4], []).try_get_value("Name")
+    assert "caf" not in str(raised.value)
+    assert raised.value.__context__ is None

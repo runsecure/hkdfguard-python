@@ -24,6 +24,7 @@ and underscores; enums by name, ignoring case, or by .NET's number; an unknown k
 
 ```json
 "Certificate": { "Windows": { "StoreLocation": "LocalMachine", "StoreName": "My", "Subject": "CN=api.example.com" } }
+"Certificate": { "Thumbprint": "3A1F...C9", "Windows": { "StoreLocation": "LocalMachine", "StoreName": "My" } }
 "Certificate": { "MacOS": { "StoreLocation": "LocalMachine", "Subject": "CN=api.example.com" } }
 "Certificate": { "Linux": { "Provider": "pkcs11", "KeyUri": "pkcs11:token=tls;object=api;type=private", "CertificateFile": "/etc/myapp/tls.crt" } }
 "Certificate": { "File": { "Path": "/etc/myapp/tls.pfx", "PasswordSecretName": "tls-pfx-password" } }
@@ -39,13 +40,23 @@ Kubernetes secret or CSI secrets-store volume, a Docker secret) or a short-lived
 writes; elsewhere, for development. `TrustedFile` checks who can write the key, not who can read it:
 give the volume `defaultMode: 0400` and the pod a `runAsUser`, or the file mode `0400`. With `PasswordSecretName` set, a PKCS#12 file
 must be protected by that password: one without an integrity MAC (`openssl pkcs12 -nomac`), or holding
-its key outside encrypted contents (`-keypbe NONE`), is refused rather than loaded unchecked.
+its key outside encrypted contents (`-keypbe NONE`), is refused rather than loaded unchecked. So is
+one read for its certificate alone with no password, unless `AllowUnprotectedPrivateKey` is set. A PEM
+`Path` or a Linux `CertificateFile` with a private key in it is refused too: the key goes in its own file.
 
 A store certificate is found by its subject distinguished name, compared whole and decoded, ignoring
 case - `"CN=api"` never matches `"CN=api.example.com"`. Of the certificates with that subject, the one
 valid now (and with its private key, when one is required) that expires last is chosen, so a renewal
-under the same subject is picked up with no configuration change. Matching by subject trusts whoever
-can write the store: use one only administrators can, such as LocalMachine's My.
+under the same subject is picked up with no configuration change. Matching by subject alone trusts whoever
+can write the store: use one only administrators can, such as LocalMachine's My, or pin the
+certificate by its thumbprint.
+
+`Thumbprint` pins one certificate, whichever source it comes from: its SHA-1 (40 hex digits, as Windows
+and macOS show it) or SHA-256 (64 hex digits) hash, ignoring case, spaces, colons, hyphens and the
+invisible marks Windows' certificate dialog copies along. From a store, only that certificate is chosen,
+and `Subject` becomes optional (with both, both must match); from a file, a certificate with any other
+thumbprint is refused with `ThumbprintMismatchError`. A renewed certificate has a new thumbprint, so
+change this with it.
 
 ```python
 import ssl
@@ -97,7 +108,8 @@ needs `padding.PKCS1v15()` or `padding.PSS(...)`, an ECDSA key none and returns 
 decrypts what an attacker sends and lets them tell a padding failure from success is a Bleichenbacher
 oracle on the key, even one a store never lets out. A server's `create_ssl_context(ssl.Purpose.CLIENT_AUTH)`
 leaves `verify_mode` at `ssl.CERT_NONE`, as `ssl.create_default_context` does: for mutual TLS, set
-`ssl.CERT_REQUIRED` and load the client CAs yourself. `close()` (or `with`)
+`ssl.CERT_REQUIRED` and load the client CAs yourself. Unlike `ssl.create_default_context`'s, its contexts
+ignore `SSLKEYLOGFILE`; to debug, set a context's `keylog_filename` yourself. `close()` (or `with`)
 waits for operations in flight, releases store handles and wipes what it holds; every later use raises
 `ObjectClosedError`. A TLS context keeps its own copy of a file key in OpenSSL and outlives `close()`.
 

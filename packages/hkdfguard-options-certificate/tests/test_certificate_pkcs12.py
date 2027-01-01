@@ -19,13 +19,25 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from collections.abc import Iterator
+from datetime import timedelta
+from pathlib import Path
 
 import pytest
-from certificate_test_support import PASSWORD, ec_key, fixture, fixture_certificate, rsa_key, self_signed
+from certificate_test_support import PASSWORD, ec_key, fixture, fixture_certificate, loader, pfx_options, rsa_key, self_signed
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.serialization import BestAvailableEncryption, PrivateFormat, pkcs12
 from hkdfguard.options.certificate import InvalidCertificateFileError, UnsupportedCertificateError, WrongPasswordError, _der, _files, _pbe, _pkcs12
+from hkdfguard_test_support import trusted_directory
+
+
+@pytest.fixture
+def tmp_path() -> Iterator[Path]:
+    """pytest's tmp_path, overridden: a folder TrustedFile accepts under current_user_trust. On Windows
+    pytest's own has an OWNER RIGHTS entry, which is refused before the file is read."""
+    with trusted_directory() as directory:
+        yield directory
 
 
 def password(text: str = PASSWORD) -> bytearray:
@@ -94,6 +106,26 @@ def test_a_file_without_a_mac_or_a_password_is_still_read_without_one() -> None:
         assert len(contents.keys) == 1
     finally:
         contents.wipe()
+
+
+def test_a_file_without_a_password_is_held_to_the_same_when_protection_is_required() -> None:
+    nopass = fixture("openssl-nopass.pfx").read_bytes()  # a MAC, the key in the clear
+    with pytest.raises(InvalidCertificateFileError, match=r"has no integrity check.*AllowUnprotectedPrivateKey"):
+        _pkcs12.decode(_without_mac(nopass), None, require_protection=True)
+    with pytest.raises(InvalidCertificateFileError, match=r"holds its key in the clear.*AllowUnprotectedPrivateKey"):
+        _pkcs12.decode(nopass, None, require_protection=True)
+    # A MAC and an encrypted key, both under the empty password: protected as far as the file can say.
+    _pkcs12.decode(fixture("dotnet-nopassword.pfx").read_bytes(), None, require_protection=True).wipe()
+
+
+def test_an_unprotected_file_is_refused_for_its_certificate_alone_unless_allowed(tmp_path: Path) -> None:
+    now = fixture_certificate("rsa.crt").not_valid_before_utc + timedelta(hours=1)
+    path = tmp_path / "planted.pfx"
+    path.write_bytes(_without_mac(fixture("openssl-plainkey.pfx").read_bytes()))
+    with pytest.raises(InvalidCertificateFileError, match="has no integrity check"):
+        loader(None, now=now).load(pfx_options(path, None, require_private_key=False))
+    with loader(None, now=now).load(pfx_options(path, None, allow_unprotected=True, require_private_key=False)) as loaded:
+        assert not loaded.has_private_key
 
 
 def test_a_key_in_the_clear_is_refused_when_a_password_is_given() -> None:

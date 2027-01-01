@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -46,8 +47,9 @@ class FakeRemoteSecretCache(RemoteSecretCache):
     unless they are empty or hold a ':'. Every fetch is recorded, and on_fetch or on_fetch_async can
     replace one."""
 
-    def __init__(self, ring: KeyRing, matching: SecretNameMatching = SecretNameMatching.EXACT, logger: logging.Logger | None = None) -> None:
-        super().__init__(ring, matching, logger)
+    def __init__(self, ring: KeyRing, matching: SecretNameMatching = SecretNameMatching.EXACT, logger: logging.Logger | None = None,
+                 **options: Any) -> None:
+        super().__init__(ring, matching, logger, **options)
         self.matching = matching
         self.secrets: dict[str, str] = {}
         # Every name _fetch was called with, in order.
@@ -85,6 +87,19 @@ class FakeRemoteSecretCache(RemoteSecretCache):
             await self.on_fetch_async(name, value)
         else:
             await super()._fetch_async(name, value)
+
+
+class ManualClock:
+    """A clock in seconds that only ``advance`` moves."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, by: timedelta) -> None:
+        self.now += by.total_seconds()
 
 
 class UnreachableError(Exception):
@@ -227,13 +242,76 @@ def test_a_none_name_is_refused(ring: DefaultKeyRing) -> None:
         cache.find_max_decrypted_length(None)  # type: ignore[arg-type]
 
 
-def test_a_fetch_that_sets_nothing_is_missing_and_is_fetched_again_next_time(ring: DefaultKeyRing) -> None:
-    cache = FakeRemoteSecretCache(ring)
+def test_a_fetch_that_sets_nothing_is_missing_is_remembered_for_its_lifetime_then_fetched_again(ring: DefaultKeyRing) -> None:
+    clock = ManualClock()
+    cache = FakeRemoteSecretCache(ring, clock=clock)
 
     assert cache.decrypt("later", bytearray(16)) == 0
     cache.set("later", "now here")
+
+    # Within the lifetime, a lookup is answered missing without calling the store.
+    clock.advance(RemoteSecretCache.DEFAULT_MISS_LIFETIME - timedelta(seconds=1))
+    assert cache.decrypt("later", bytearray(16)) == 0
+    assert cache.find_max_decrypted_length("later") is None
+    assert len(cache.fetches) == 1
+
+    # Past it, the secret created meanwhile is found, and the miss is forgotten.
+    clock.advance(timedelta(seconds=1))
     assert decrypt_string(cache, "later") == "now here"
     assert len(cache.fetches) == 2
+    assert not cache._store._misses
+
+
+def test_a_missing_key_is_remembered_until_a_fetch_finds_it(ring: DefaultKeyRing) -> None:
+    cache = FakeRemoteSecretCache(ring, clock=ManualClock())
+    cache.on_fetch = set_json('{"a":"1"}')
+    assert cache.decrypt("s#b", bytearray(16)) == 0
+    assert cache.decrypt("s#b", bytearray(16)) == 0
+    assert len(cache.fetches) == 1
+
+    # Another missing key fetches the secret again, and finds the remembered one too.
+    cache.on_fetch = set_json('{"a":"1","b":"2"}')
+    assert cache.decrypt("s#c", bytearray(16)) == 0
+    assert decrypt_string(cache, "s#b") == "2"
+    assert len(cache.fetches) == 2
+
+
+def test_a_miss_lifetime_of_zero_remembers_nothing(ring: DefaultKeyRing) -> None:
+    cache = FakeRemoteSecretCache(ring, miss_lifetime=timedelta(0))
+
+    assert cache.decrypt("later", bytearray(16)) == 0
+    assert cache.decrypt("later", bytearray(16)) == 0
+    assert len(cache.fetches) == 2
+    assert not cache._store._misses
+
+
+def test_miss_lifetime_defaults_to_five_seconds_and_accepts_zero_to_an_hour(ring: DefaultKeyRing) -> None:
+    assert FakeRemoteSecretCache(ring).miss_lifetime == timedelta(seconds=5)
+    assert FakeRemoteSecretCache(ring, miss_lifetime=timedelta(hours=1)).miss_lifetime == timedelta(hours=1)
+    for lifetime in (timedelta(microseconds=-1), timedelta(hours=1, microseconds=1)):
+        with pytest.raises(ValueError, match="miss_lifetime"):
+            FakeRemoteSecretCache(ring, miss_lifetime=lifetime)
+    with pytest.raises(TypeError, match="miss_lifetime"):
+        FakeRemoteSecretCache(ring, miss_lifetime=5)
+
+
+def test_remembered_misses_are_bounded_so_chosen_names_cant_grow_memory(ring: DefaultKeyRing) -> None:
+    clock = ManualClock()
+    cache = FakeRemoteSecretCache(ring, clock=clock)
+    bound = RemoteSecretCache.MAX_REMEMBERED_MISSES
+    for i in range(bound + 10):
+        assert cache.decrypt(f"absent-{i}", bytearray(16)) == 0
+    assert len(cache._store._misses) == bound
+
+    # Past the bound, a miss isn't remembered: it is fetched again.
+    fetches = len(cache.fetches)
+    assert cache.decrypt(f"absent-{bound + 5}", bytearray(16)) == 0
+    assert len(cache.fetches) == fetches + 1
+
+    # Once the remembered ones expire, room is made again.
+    clock.advance(RemoteSecretCache.DEFAULT_MISS_LIFETIME)
+    assert cache.decrypt("absent-new", bytearray(16)) == 0
+    assert len(cache._store._misses) == 1
 
 
 def test_an_empty_value_is_missing(ring: DefaultKeyRing) -> None:
@@ -322,7 +400,7 @@ def test_a_sink_kept_past_its_fetch_refuses_every_value(ring: DefaultKeyRing) ->
 
     cache.on_fetch = failing
     with pytest.raises(UnreachableError):
-        cache.decrypt("item", bytearray(16))
+        cache.decrypt("other", bytearray(16))
     with pytest.raises(RuntimeError, match="already returned"):
         kept[-1].set_text("late")
 
@@ -541,7 +619,7 @@ def test_concurrent_misses_on_different_keys_share_one_fetch(ring: DefaultKeyRin
 
 
 def test_a_key_the_secret_doesnt_hold_is_missing_and_fetches_again_without_replacing_what_is_cached(ring: DefaultKeyRing) -> None:
-    cache = FakeRemoteSecretCache(ring)
+    cache = FakeRemoteSecretCache(ring, miss_lifetime=timedelta(0))
     cache.on_fetch = set_json('{"a":"first"}')
     assert decrypt_string(cache, "s#a") == "first"
 
@@ -841,17 +919,22 @@ def test_keys_handed_over_asynchronously_are_cached_from_one_fetch(ring: Default
     assert len(cache.async_fetches) == 1
 
 
-def test_async_a_missing_secret_returns_zero_and_is_fetched_again(ring: DefaultKeyRing) -> None:
-    cache = FakeRemoteSecretCache(ring)
+def test_async_a_missing_secret_returns_zero_is_remembered_for_its_lifetime_then_fetched_again(ring: DefaultKeyRing) -> None:
+    clock = ManualClock()
+    cache = FakeRemoteSecretCache(ring, clock=clock)
 
     async def scenario() -> None:
         assert await cache.decrypt_async("later", bytearray(16)) == 0
         assert await cache.find_max_decrypted_length_async("later") is None
         cache.set("later", "now here")
+        assert await cache.decrypt_async("later", bytearray(16)) == 0
+        assert len(cache.async_fetches) == 1
+
+        clock.advance(RemoteSecretCache.DEFAULT_MISS_LIFETIME)
         assert await decrypt_string_async(cache, "later") == "now here"
 
     run(scenario())
-    assert len(cache.async_fetches) == 3
+    assert len(cache.async_fetches) == 2
 
 
 @pytest.mark.parametrize("name", ["in:valid", "s#bad key", "#key"])

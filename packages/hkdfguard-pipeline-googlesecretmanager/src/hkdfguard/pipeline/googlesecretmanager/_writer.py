@@ -17,7 +17,7 @@ from google.auth.credentials import Credentials
 from google.cloud.secretmanager_v1 import AccessSecretVersionRequest, SecretManagerServiceClient
 from google.cloud.secretmanager_v1.services.secret_manager_service.transports import SecretManagerServiceGrpcTransport
 from google.cloud.secretmanager_v1.services.secret_manager_service.transports.base import DEFAULT_CLIENT_INFO
-from hkdfguard.abstractions import CryptographicError, PipelineDataProtector
+from hkdfguard.abstractions import CryptographicError, PipelineValueEncryptor
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.googlesecretmanager._capture import AccessedSecretVersion, ResponseCapture, crc32c
 
@@ -97,14 +97,14 @@ class GoogleSecretManagerSecretPipelineWriter(SecretPipelineWriter):
     DEFAULT_TIMEOUT: Final = 60.0
     """How long a read may take by default, retries included, in seconds: the client's own default."""
 
-    def __init__(self, client: SecretManagerServiceClient, project_id: str, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+    def __init__(self, client: SecretManagerServiceClient, project_id: str, protector: PipelineValueEncryptor, secret_names: Sequence[str], *,
                  timeout: float = DEFAULT_TIMEOUT, allow_partial: bool = False) -> None:
         """A writer over a client the caller created, and closes. No call is made until the secrets are pulled.
 
         :param client: e.g. ``SecretManagerServiceClient()``. Its transport must be gRPC (the
             default). Only AccessSecretVersion is called.
         :param project_id: the project whose secrets are read: its ID or number
-        :param protector: encrypts every value read. Owned by the caller: the writer never closes it.
+        :param protector: encrypts every value read: a ``PipelineDataProtector`` or a ``PipelineAgent``. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a secret ID with the key to read after ``#``
             if any. Copied: a later change to the sequence isn't seen.
         :param timeout: how long a read may take, retries included, in seconds
@@ -131,13 +131,13 @@ class GoogleSecretManagerSecretPipelineWriter(SecretPipelineWriter):
         self._owns_client = False
 
     @classmethod
-    def create(cls, project_id: str, protector: PipelineDataProtector, secret_names: Sequence[str], *, credentials: Credentials | None = None,
+    def create(cls, project_id: str, protector: PipelineValueEncryptor, secret_names: Sequence[str], *, credentials: Credentials | None = None,
                client_options: ClientOptions | dict[str, Any] | None = None, timeout: float = DEFAULT_TIMEOUT, allow_partial: bool = False) -> Self:
         """A writer reading secrets through a new gRPC client, which :meth:`close` closes: by default
         to the global endpoint, signed in with Application Default Credentials (Workload Identity on GKE).
 
         :param project_id: the project whose secrets are read: its ID or number
-        :param protector: encrypts every value read. Owned by the caller: the writer never closes it.
+        :param protector: encrypts every value read: a ``PipelineDataProtector`` or a ``PipelineAgent``. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a secret ID with the key to read after ``#``
             if any. Copied: a later change to the sequence isn't seen.
         :param credentials: ``None`` for Application Default Credentials

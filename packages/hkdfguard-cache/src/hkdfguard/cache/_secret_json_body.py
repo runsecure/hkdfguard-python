@@ -83,7 +83,8 @@ class SecretJsonBody:
         return SecretJsonBody._read(body, value, object_path, target)
 
     @staticmethod
-    def capture_keys(body: ResponseBody, value: SecretValueReceiver, object_path: Sequence[str]) -> None:
+    def capture_keys(body: ResponseBody, value: SecretValueReceiver, object_path: Sequence[str], *,
+                     required_object: Sequence[str] = ()) -> None:
         """Reads ``body`` to its end and hands each member of the object reached through
         ``object_path``'s property names to ``value`` as a key, as
         :meth:`SecretValueSink.set_bytes_with_json_keys` describes - for a store whose secrets are
@@ -91,13 +92,22 @@ class SecretJsonBody:
         ``{"data":{"data":{"username":"...","password":"..."}}}``. A path that leads to no object
         hands nothing over. A stream is read but not closed.
 
-        :raises TypeError: ``body`` or ``value`` is ``None``
-        :raises ValueError: a name in ``object_path`` is ``None`` or empty
-        :raises InvalidSecretDataError: ``body`` isn't a JSON object, or is :attr:`MAX_BODY_LENGTH`
-            bytes or more; or the object holds a member name more than once
+        :param required_object: the property names leading to an object every success response from
+            the real store has, such as ``["data", "metadata"]`` for Vault's KV version 2: a body
+            without it is refused, rather than read as a secret with no keys. Empty requires nothing
+        :raises TypeError: ``body``, ``value`` or ``required_object`` is ``None``
+        :raises ValueError: a name in ``object_path`` or ``required_object`` is ``None`` or empty
+        :raises InvalidSecretDataError: ``body`` isn't a JSON object, is :attr:`MAX_BODY_LENGTH`
+            bytes or more, or holds no object at ``required_object``; or the object holds a member
+            name more than once
         :raises OSError: reading ``body`` failed
         """
-        SecretJsonBody._read(body, value, object_path, _Target(None, None, value))
+        if required_object is None:
+            raise TypeError("required_object must not be None.")
+        required = tuple(required_object)
+        if not all(required):
+            raise ValueError("A property name in the required object's path is None or empty.")
+        SecretJsonBody._read(body, value, object_path, _Target(None, None, value, required_object=required))
 
     @staticmethod
     def capture_json_keys(json: Buffer, value: SecretValueReceiver) -> None:
@@ -171,6 +181,8 @@ class SecretJsonBody:
         try:
             if not reader.read() or reader.token() is not JsonToken.START_OBJECT:
                 raise InvalidSecretDataError("The response body isn't a JSON object.")
+            if target.required_object and not _has_object(JsonReader(json, length), target.required_object):
+                raise InvalidSecretDataError(f"The response body has no '{'.'.join(target.required_object)}' object.")
             _read_object(reader, path, target)
         except MalformedJsonError as error:
             malformed = error
@@ -191,6 +203,25 @@ class _Target:
     secrets: list[tuple[int, int]] = field(default_factory=list)
     keys: set[str] = field(default_factory=set)
     handed_over: bool = False
+    required_object: tuple[str, ...] = ()
+
+
+def _has_object(reader: JsonReader, path: tuple[str, ...]) -> bool:
+    # Whether the JSON object reader is before the start of holds an object at path's property names.
+    # Reads no values.
+    reader.read()
+    for name in path:
+        found = False
+        while not found and reader.read() and reader.token() is JsonToken.PROPERTY_NAME:
+            is_next = reader.value_text_equals(name)
+            reader.read()
+            if is_next and reader.token() is JsonToken.START_OBJECT:
+                found = True
+            else:
+                reader.skip()
+        if not found:
+            return False
+    return True
 
 
 def _read_object(reader: JsonReader, path: tuple[str, ...], target: _Target) -> None:

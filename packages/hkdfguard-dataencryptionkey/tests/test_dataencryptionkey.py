@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Buffer, Iterator
@@ -1228,3 +1230,62 @@ def test_a_rotation_callback_is_held_weakly() -> None:
         assert ring._rotation_callbacks == []
         with pytest.raises(TypeError):
             ring.add_rotation_callback(None)  # type: ignore[arg-type]
+
+
+# --- Text and forks ---------------------------------------------------------------------------
+
+
+def test_a_protector_refuses_text_with_an_unpaired_surrogate_without_quoting_it() -> None:
+    with KeyRing(DefaultFormatProvider()) as ring:
+        ring.add(1, new_key())
+        with pytest.raises(ValueError, match="unpaired surrogate") as raised:
+            ring.create_protector("orders").encrypt("pass\udc00word")
+        assert "pass" not in str(raised.value)
+
+
+def test_a_ring_in_a_forked_process_refuses_to_encrypt_but_decrypts(monkeypatch: pytest.MonkeyPatch) -> None:
+    with KeyRing(DefaultFormatProvider()) as ring:
+        ring.add(1, new_key())
+        protector = ring.create_protector("orders")
+        encrypted = protector.encrypt("before")
+        pid = os.getpid()
+        monkeypatch.setattr(os, "getpid", lambda: pid + 1)
+        result = bytearray(32)
+        assert result[:protector.decrypt(encrypted, result)] == b"before"
+        with pytest.raises(RuntimeError) as raised:
+            protector.encrypt("after")
+        assert str(raised.value) == (
+            f"This key ring was built in process {pid}, and this is {pid + 1}, a fork of it: its ephemeral key rotation stopped at the fork, and "
+            "each process would count its keys' encryptions separately. Build the ring after forking (in each worker); decryption still works.")
+        monkeypatch.undo()
+        assert protector.encrypt("after").startswith("enc::v1::")
+
+
+FORK_SCRIPT = """
+import os
+from hkdfguard.abstractions import AeadAlgorithm
+from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
+from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider, KeyRing
+ring = KeyRing(DefaultFormatProvider())
+ring.add(1, DataEncryptionKey(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM)))
+protector = ring.create_protector("orders")
+encrypted = protector.encrypt("before")
+pid = os.fork()
+if pid == 0:
+    result = bytearray(32)
+    ok = result[:protector.decrypt(encrypted, result)] == b"before"
+    try:
+        protector.encrypt("after")
+        ok = False
+    except RuntimeError:
+        pass
+    os._exit(0 if ok else 1)
+print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is POSIX's")
+def test_a_real_fork_refuses_to_encrypt_but_decrypts() -> None:
+    # In a process of its own, with one thread: forking the test run's would copy its locks.
+    completed = subprocess.run([sys.executable, "-c", FORK_SCRIPT], capture_output=True, text=True, timeout=60, check=True)
+    assert completed.stdout.strip() == "0"

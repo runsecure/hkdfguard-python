@@ -12,6 +12,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any
 
 import botocore.session
@@ -442,7 +443,16 @@ def test_names_differing_only_in_case_are_different_secrets_and_different_entrie
     assert aws.gets == ["prod/Db", "prod/db", "PROD/DB"]
 
 
-def test_a_missing_secret_returns_zero_and_is_looked_up_again_until_it_exists(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache) -> None:
+def test_a_missing_secret_returns_zero_and_is_remembered_for_a_while(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache) -> None:
+    assert cache.decrypt("later", bytearray(16)) == 0
+    aws.set_string("later", "now here")
+    assert cache.decrypt("later", bytearray(16)) == 0
+    assert len(aws.gets) == 1
+
+
+def test_a_missing_secret_is_looked_up_again_until_it_exists_when_misses_arent_remembered(aws: FakeSecretsManager, client: Any, ring: DefaultKeyRing) -> None:
+    cache = AwsSecretsManagerSecretCache(client, ring, miss_lifetime=timedelta(0))
+
     assert cache.decrypt("later", bytearray(16)) == 0
     assert cache.find_max_decrypted_length("later") is None
 
@@ -725,12 +735,11 @@ def test_the_constructor_refuses_a_none_client_or_ring_or_a_client_without_an_ev
     assert AwsSecretsManagerSecretCache(client, ring, None).decrypt("missing", bytearray(16)) == 0
 
 
-def test_a_store_supplied_name_in_a_refusal_is_quoted_and_bounded(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache) -> None:
+def test_a_store_supplied_name_in_a_refusal_is_not_quoted(aws: FakeSecretsManager, cache: AwsSecretsManagerSecretCache) -> None:
     aws.raw_body = ('{"Name":' + json.dumps("x\r\nERROR forged" + "y" * 10_000) + ',"SecretString":"s3cret","VersionId":"v"}').encode()
-    with pytest.raises(CryptographicError, match="answered a request for secret 'prod/Db' with 'x") as raised:
+    with pytest.raises(CryptographicError, match="answered a request for secret 'prod/Db' with another secret") as raised:
         cache.decrypt("prod/Db", bytearray(64))
-    message = str(raised.value)
-    assert "\n" not in message and "\r" not in message and len(message) < 400
+    assert "forged" not in str(raised.value)
 
 
 @pytest.mark.parametrize("answered", ["prod/other", "Prod/Db", None])
@@ -747,3 +756,20 @@ def test_a_response_for_another_secret_is_refused_and_nothing_is_cached(aws: Fak
     aws.set_string("prod/Db", "right")
     assert decrypt_string(cache, "prod/Db") == "right"
     assert aws.gets == ["prod/Db", "prod/Db"]
+
+
+def test_a_client_that_would_expose_the_secrets_is_refused(ring: DefaultKeyRing) -> None:
+    def made(**settings: Any) -> Any:
+        return botocore.session.get_session().create_client("secretsmanager", region_name="us-east-1", aws_access_key_id="testing",
+                                                            aws_secret_access_key="testing", **settings)
+
+    for endpoint in ("http://user:pw@sm.example:8080", "http://10.0.0.1", "http://localhost.example", "http://127.0.0.1.example"):
+        with pytest.raises(ValueError, match="isn't https") as raised:
+            AwsSecretsManagerSecretCache(made(endpoint_url=endpoint), ring)
+        assert "example" not in str(raised.value) and "pw" not in str(raised.value)
+    for settings in ({"use_ssl": False}, {"verify": False}, {"verify": False, "endpoint_url": "https://sm.example"}):
+        with pytest.raises(ValueError, match="could"):
+            AwsSecretsManagerSecretCache(made(**settings), ring)
+    for endpoint in ("https://sm.example", "http://localhost:4566", "http://127.0.0.1:4566", "http://[::1]:4566"):
+        AwsSecretsManagerSecretCache(made(endpoint_url=endpoint), ring)
+    AwsSecretsManagerSecretCache(made(verify=__file__), ring)

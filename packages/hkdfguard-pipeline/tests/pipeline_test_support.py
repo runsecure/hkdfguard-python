@@ -23,6 +23,10 @@ from hkdfguard.dataencryptionkey import DefaultFormatProvider
 
 KEY_VERSION = 3
 
+# The tests' folders must be ones only their owner can write, or a writer refuses them; mkdir creates
+# them with the umask, which on many Linux systems lets the owner's group write.
+os.umask(0o022)
+
 
 def run[T](coroutine: Coroutine[Any, Any, T]) -> T:
     """Runs a test's coroutine, with a timeout so a hang fails instead of stalling the run."""

@@ -14,6 +14,7 @@ from hkdfguard.abstractions import (
     BinaryDestination,
     EncryptedFormatProvider,
     KeyNotFoundError,
+    KeyVersions,
     ObjectClosedError,
     ProtectedConfigurationPurpose,
     Utf8,
@@ -94,17 +95,19 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
     alongside the DEK, since neither the key file nor an envelope records the algorithm.
 
     close zeroes the DEK, the session's key and the DEK's base64 form; any use afterwards raises
-    :class:`ObjectClosedError`."""
+    :class:`ObjectClosedError`. An encrypt or decrypt already running on another thread completes,
+    and the key it uses is zeroed as it finishes."""
 
     def __init__(self, format_provider: EncryptedFormatProvider, key_version: int,
                  algorithm: AeadAlgorithm = AeadAlgorithm.AES_256_GCM) -> None:
         """:param format_provider: formats/parses the protected values, e.g. DefaultFormatProvider
         :param key_version: the version stamped on every value - the version the host registers this
-            DEK's key file under
+            DEK's key file under: a signed 32-bit integer, or no host could read the values
         :param algorithm: the AEAD every value is sealed with - the algorithm the host registers the
             key file with
-        :raises TypeError: ``format_provider`` is ``None``
-        :raises ValueError: ``algorithm`` isn't an :class:`~hkdfguard.abstractions.AeadAlgorithm`
+        :raises TypeError: ``format_provider`` is ``None``, or ``key_version`` isn't an int
+        :raises ValueError: ``key_version`` is outside the signed 32-bit range, or ``algorithm`` isn't
+            an :class:`~hkdfguard.abstractions.AeadAlgorithm`
         """
         self._start(format_provider, key_version, algorithm, random_key(KEY_LENGTH), EncryptionBudget())
 
@@ -122,6 +125,7 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
         try:
             if format_provider is None:
                 raise TypeError("format_provider must not be None.")
+            KeyVersions.require_valid(key_version, "key_version")
             if not isinstance(algorithm, AeadAlgorithm):
                 raise ValueError(f"{algorithm!r} is not a supported AEAD algorithm.")
             # An AES-256-GCM session is keyed with the DEK itself, so shares its buffer; a
@@ -238,12 +242,12 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
         caller's buffer is only read.
 
         :raises TypeError: ``plaintext`` is neither a ``str`` nor a buffer
-        :raises ValueError: ``secret_identifier`` is empty or not valid UTF-16, or a buffer
-            ``plaintext`` isn't well-formed UTF-8
+        :raises ValueError: ``secret_identifier`` is empty or not valid UTF-16, a ``str``
+            ``plaintext`` holds an unpaired surrogate, or a buffer isn't well-formed UTF-8
         :raises ObjectClosedError: the protector has been closed
         """
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
-        with telemetry.start_span(SpanNames.DataProtection.PROTECTOR_ENCRYPT) as span:
+        with telemetry.start_span(SpanNames.DataProtection.PROTECTOR_ENCRYPT, lambda: [secret_identifier]) as span:
             text = plaintext if isinstance(plaintext, str) else None
             source = None if text is not None else _utf8_view(plaintext)
             if telemetry.sensitive_logging_enabled:
@@ -266,7 +270,7 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
     def decrypt(self, encrypted: str, secret_identifier: str, result: WritableBuffer) -> int:
         """:raises KeyNotFoundError: the value was protected under a different key version"""
         telemetry = HkdfGuardTelemetry.DATA_PROTECTION
-        with telemetry.start_span(SpanNames.DataProtection.PROTECTOR_DECRYPT) as span:
+        with telemetry.start_span(SpanNames.DataProtection.PROTECTOR_DECRYPT, lambda: [secret_identifier]) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.DataProtection.PROTECTOR_DECRYPT,
                                                   {AttributeNames.NAME: str(secret_identifier), AttributeNames.ENCRYPTED_LENGTH: len(encrypted)})
@@ -298,5 +302,8 @@ class PipelineDataProtector(abstractions.PipelineDataProtector):
             if session is None:
                 return
             session.close()
-            ArrayUtility.zero_memory(self._dek)
+            # An AES-256-GCM session is keyed with this very buffer, and zeroes it once no operation
+            # is using it: zeroing it here would do so under one.
+            if self._dek is not session._key_buffer:
+                ArrayUtility.zero_memory(self._dek)
             ArrayUtility.zero_memory(self._base64)

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from datetime import timedelta
 from types import TracebackType
 from typing import Any, ClassVar, Final, Self
 from urllib.parse import urlsplit
@@ -13,6 +14,7 @@ from azure.core.exceptions import HttpResponseError
 from azure.keyvault.secrets import SecretClient
 from hkdfguard.abstractions import CryptographicError, KeyRing
 from hkdfguard.cache import RemoteSecretCache, SecretNameMatching, SecretValueSink
+from hkdfguard.cache._azure_key_vault_transport import KeyVaultTransport
 from hkdfguard.cache.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
 
 _POLICY: Final = SecretCapturePolicy()
@@ -75,7 +77,8 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
     one call (see RemoteSecretCache). Keys are matched exactly, though secret names aren't. The
     secret's content type isn't consulted: any value that isn't one JSON object is cached whole only.
 
-    A secret that doesn't exist (HTTP 404) or whose value is empty is reported missing. Any other
+    A secret that doesn't exist (Key Vault's own 404, whose error code is ``SecretNotFound``; any
+    other 404, a proxy's or a gateway's, is a failure) or whose value is empty is reported missing. Any other
     failure (access denied, a disabled secret, the vault unreachable, a credential that can't get a
     token) propagates as the Azure SDK's exception - an ``HttpResponseError`` (``status_code`` says
     which), ``ClientAuthenticationError`` or ``ServiceRequestError``.
@@ -100,7 +103,8 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
     """The longest name Key Vault accepts for a secret."""
 
     def __init__(self, vault_url: str, credential: TokenCredential, key_ring: KeyRing, logger: logging.Logger | None = None, *,
-                 client_options: Mapping[str, Any] | None = None) -> None:
+                 client_options: Mapping[str, Any] | None = None,
+                 miss_lifetime: timedelta = RemoteSecretCache.DEFAULT_MISS_LIFETIME, clock: Callable[[], float] | None = None) -> None:
         """A cache over the vault at ``vault_url``. No call is made until a secret is requested.
 
         :param vault_url: the vault to read secrets from: ``https://{vault}.vault.azure.net/``
@@ -117,15 +121,23 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
             policy never sees a captured body (see ``SecretCapturePolicy``). Options that would put a
             policy of the application's closer to the network than the capture policy, or replace the
             pipeline, are refused: ``policies``, ``generated_client``, ``authentication_policy``,
-            ``custom_hook_policy``, ``raw_response_hook``, ``logging_policy`` and
-            ``http_logging_policy``.
+            ``custom_hook_policy``, ``raw_response_hook``, ``logging_policy``,
+            ``http_logging_policy``, ``verify_challenge_resource`` and ``connection_verify``.
+            The environment's proxy and certificate settings
+            (``HTTPS_PROXY``, ``ALL_PROXY``, ``REQUESTS_CA_BUNDLE``, ``CURL_CA_BUNDLE``) are ignored:
+            name a proxy with ``proxies``, or pass ``use_env_settings=True`` to use them all.
+            ``SSLKEYLOGFILE`` is ignored even then. None of this
+            reaches a ``transport`` or ``session`` given here, or the credential, which has an HTTP client of its
+            own: configure those yourself.
+        :param miss_lifetime: how long a missing secret is remembered, 5 seconds by default; see
+            :class:`~hkdfguard.cache.RemoteSecretCache`, as for ``clock``
         :raises TypeError: ``vault_url``, ``credential`` or ``key_ring`` is ``None``, or
             ``client_options`` isn't a mapping
         :raises ValueError: ``vault_url`` isn't a vault's https address alone (see
             :func:`check_vault_url`), or ``client_options`` names an option the cache
             refuses
         """
-        super().__init__(key_ring, SecretNameMatching.IGNORE_ASCII_CASE, logger)
+        super().__init__(key_ring, SecretNameMatching.IGNORE_ASCII_CASE, logger, miss_lifetime=miss_lifetime, clock=clock)
         if vault_url is None:
             raise TypeError("vault_url must not be None.")
         if credential is None:
@@ -138,6 +150,13 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
         for name, reason in _REFUSED_OPTIONS.items():
             if name in options:
                 raise ValueError(f"client_options must not set {name}: {reason}.")
+        # Otherwise the environment alone (HTTPS_PROXY, REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE) could route
+        # every secret through another host and choose the certificates that vouch for it. azure-core
+        # reads this only for a transport it creates; a transport given is as its owner made it.
+        options.setdefault("use_env_settings", False)
+        # azure-core would make one of the same options, but log its TLS keys where SSLKEYLOGFILE says.
+        if options.get("transport") is None and options.get("session") is None:
+            options["transport"] = KeyVaultTransport(**options)
 
         per_retry = options.pop("per_retry_policies", None)
         policies: list[Any] = [] if per_retry is None else list(per_retry) if isinstance(per_retry, Iterable) else [per_retry]
@@ -160,7 +179,7 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
         try:
             secret = self._client.get_secret(name, **options)
         except HttpResponseError as error:
-            if error.status_code == 404:
+            if _is_secret_not_found(error):
                 return
             raise
 
@@ -171,7 +190,7 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
         # it returns.
         answered = _secret_name_of(getattr(secret, "id", None))
         if answered is None or answered.lower() != name.lower():
-            raise CryptographicError(f"Key Vault answered a request for secret {name!r} with {str(answered or getattr(secret, 'id', None))[:256]!r}.")
+            raise CryptographicError(f"Key Vault answered a request for secret {name!r} with another secret.")
 
     def close(self) -> None:
         """Closes the cache's Key Vault client and its HTTP session. Values already cached stay readable."""
@@ -182,6 +201,12 @@ class AzureKeyVaultSecretCache(RemoteSecretCache):
 
     def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None) -> None:
         self.close()
+
+
+def _is_secret_not_found(error: HttpResponseError) -> bool:
+    # Key Vault saying itself that the secret doesn't exist. Any other 404 - a proxy's page, a gateway's
+    # error, a wrong host - says nothing about the secret.
+    return error.status_code == 404 and getattr(error.error, "code", None) == "SecretNotFound"
 
 
 def _secret_name_of(secret_id: object) -> str | None:

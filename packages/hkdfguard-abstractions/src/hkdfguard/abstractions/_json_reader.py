@@ -22,6 +22,8 @@ _SIMPLE_ESCAPES: Final = {ord(k): v for k, v in {'"': 0x22, "\\": 0x5C, "/": 0x2
 _STRING_SPECIAL: Final = re.compile(rb'["\\\x00-\x1f]')
 _ESCAPE: Final = re.compile(rb"\\")
 
+_CHECKPOINT_BYTES: Final = 4096
+
 
 class JsonToken(Enum):
     START_OBJECT = auto()
@@ -56,7 +58,8 @@ class JsonReader:
     Duplicate property names are reported as they are, for the caller to decide about. Malformed
     JSON raises :class:`MalformedJsonError`, which says where but never quotes it.
 
-    The reader reads ``json`` in place through a ``memoryview`` and never copies it.
+    The reader reads ``json`` in place through a ``memoryview`` and never copies it. A subclass may
+    override :meth:`_checkpoint` to stop a read that takes too long.
     """
 
     MAX_DEPTH: Final = 64
@@ -116,6 +119,7 @@ class JsonReader:
         :raises MalformedJsonError: the input isn't JSON, or holds anything but whitespace after the
             root value
         """
+        self._checkpoint()
         self._skip_whitespace()
         if self._position >= self._end:
             if self._token is not None and not self._root_done:
@@ -131,6 +135,11 @@ class JsonReader:
         else:
             self._read_in_array()
         return True
+
+    def _checkpoint(self) -> None:
+        """Called at least once for every token, every escape checked or copied, and every
+        :data:`_CHECKPOINT_BYTES` bytes of whitespace or digits: whatever a hostile document can make
+        slow. Does nothing here; a subclass may raise to stop reading."""
 
     def _read_in_object(self) -> None:
         if self._token is JsonToken.PROPERTY_NAME:
@@ -201,6 +210,7 @@ class JsonReader:
             if match is None:
                 break
 
+            self._checkpoint()
             escaped = json[plain_end + 1]
             i = plain_end + 2
             if escaped != ord("u"):
@@ -298,6 +308,7 @@ class JsonReader:
 
     def _check_escape(self, i: int) -> int:
         # Checks the escape whose character is at i; returns the index just past it.
+        self._checkpoint()
         if i >= self._end:
             raise self._malformed(i)
 
@@ -386,6 +397,8 @@ class JsonReader:
             raise self._malformed(i)
         while i < self._end and self._json[i] in _DIGITS:
             i += 1
+            if i % _CHECKPOINT_BYTES == 0:
+                self._checkpoint()
         return i
 
     def _check_delimiter(self) -> None:
@@ -407,6 +420,8 @@ class JsonReader:
                 self._line += 1
                 self._line_start = self._position + 1
             self._position += 1
+            if self._position % _CHECKPOINT_BYTES == 0:
+                self._checkpoint()
 
     def _malformed(self, at: int) -> MalformedJsonError:
         return MalformedJsonError(at - self._line_start, self._line)

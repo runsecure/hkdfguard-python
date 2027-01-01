@@ -44,7 +44,7 @@ class Pkcs12Contents:
         self.keys.clear()
 
 
-def decode(data: bytes | bytearray, password: bytearray | None) -> Pkcs12Contents:
+def decode(data: bytes | bytearray, password: bytearray | None, *, require_protection: bool = False) -> Pkcs12Contents:
     """Reads a PKCS#12 file with a UTF-8 password - ``None`` for a file without one, which is tried as
     both the empty password and no password, as tools write either.
 
@@ -52,10 +52,11 @@ def decode(data: bytes | bytearray, password: bytearray | None) -> Pkcs12Content
     the integrity MAC - the only thing that proves the password, and without which its encrypted
     contents could be probed for their padding - and every key outside encrypted contents must be in
     a shrouded (password-encrypted) bag. A file that isn't is refused, so a configuration naming a
-    password never silently loads a key held in the clear.
+    password never silently loads a key held in the clear. ``require_protection`` holds a file without
+    a password to the same.
 
     :raises WrongPasswordError: the file's MAC doesn't verify, or its contents don't decrypt
-    :raises InvalidCertificateFileError: it isn't a PKCS#12 file, or a password was given and the file
+    :raises InvalidCertificateFileError: it isn't a PKCS#12 file, or it must be protected and
         has no MAC or holds a key in the clear
     :raises UnsupportedCertificateError: legacy RC2/RC4, PBMAC1, or public-key (enveloped) contents
     """
@@ -72,13 +73,13 @@ def decode(data: bytes | bytearray, password: bytearray | None) -> Pkcs12Content
         raise InvalidCertificateFileError(f"Not a PKCS#12 file: {error}") from None
 
     try:
-        protected = bool(password)
+        protected = bool(password) or require_protection
         # The passwords to try: the one given; for none, the empty BMPString (00 00) and no bytes at all.
         candidates: list[bytearray | None] = [password] if password else [None, bytearray()]
         if len(pfx) == 3:
             candidates = [_verify_mac(pfx[2], auth_safe, candidates, budget)]
         elif protected:
-            raise InvalidCertificateFileError(_UNPROTECTED.format(what="has no integrity check (MAC) to prove the password by"))
+            raise InvalidCertificateFileError(_UNPROTECTED.format(what="has no integrity check (MAC)"))
 
         failure: WrongPasswordError | None = None
         for candidate in candidates:
@@ -93,8 +94,8 @@ def decode(data: bytes | bytearray, password: bytearray | None) -> Pkcs12Content
         _pbe.wipe(auth_safe)
 
 
-_UNPROTECTED: Final = ("The PKCS#12 file {what}, but File.PasswordSecretName names a password for it; re-export it protected by that "
-                       "password, or leave PasswordSecretName unset and set AllowUnprotectedPrivateKey.")
+_UNPROTECTED: Final = ("The PKCS#12 file {what}, so no password protects it; re-export it protected by one, or leave "
+                       "File.PasswordSecretName unset and set File.AllowUnprotectedPrivateKey.")
 
 
 def _content_info(element: Element) -> tuple[str, Element | None]:

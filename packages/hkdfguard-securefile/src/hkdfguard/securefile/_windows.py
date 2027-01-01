@@ -145,6 +145,10 @@ class WindowsKeyFileChecks:
     encrypting - is its modification time, which no one but a trusted principal may move. A folder's
     timestamps decide nothing, so the folders above are held to :attr:`GUARDED_RIGHTS`."""
 
+    GUARDED_PARENT_RIGHTS: Final = DELETE | DELETE_SUBDIRECTORIES_AND_FILES | CHANGE_PERMISSIONS | TAKE_OWNERSHIP | GENERIC_ALL
+    """On a folder above one being written into, what lets a principal delete or rename that folder, or
+    an entry in it, or take over the ACL to grant it."""
+
     GUARDED_ROOT_RIGHTS: Final = DELETE_SUBDIRECTORIES_AND_FILES | CHANGE_PERMISSIONS | TAKE_OWNERSHIP | GENERIC_ALL
     """On the drive root, only what lets a principal rename or delete an entry directly beneath it."""
 
@@ -229,13 +233,22 @@ class WindowsKeyFileChecks:
 
         :raises PermissionError: the owner is untrusted, or an untrusted principal holds a guarded right
         """
+        why = WindowsKeyFileChecks.why_untrusted(security, item, guarded_rights, trusted, account_name=account_name,
+                                                 owners="SYSTEM, Administrators, TrustedInstaller or a trusted deployer")
+        if why is not None:
+            raise WindowsKeyFileChecks._untrusted(full_path, why)
+
+    @staticmethod
+    def why_untrusted(security: SecurityDescriptorInfo, item: str, guarded_rights: int, trusted: tuple[str, ...], *, account_name: AccountName,
+                      owners: str) -> str | None:
+        """Why ``item`` fails :meth:`verify_trusted_only`'s rules, or ``None`` if it passes; ``owners``
+        names who may own it."""
         owner = security.owner_sid
         if owner is None or owner not in trusted:
-            raise WindowsKeyFileChecks._untrusted(full_path, f"'{item}' is owned by {WindowsKeyFileChecks._describe(owner, account_name)}, not SYSTEM, "
-                                                             "Administrators, TrustedInstaller or a trusted deployer")
+            return f"'{item}' is owned by {WindowsKeyFileChecks._describe(owner, account_name)}, not {owners}"
 
         if security.grants_everyone_full:
-            raise WindowsKeyFileChecks._untrusted(full_path, f"'{item}' has no DACL, which grants every user full control")
+            return f"'{item}' has no DACL, which grants every user full control"
 
         for ace in security.aces:
             if ace.flags & _win32.INHERIT_ONLY_ACE:
@@ -246,11 +259,11 @@ class WindowsKeyFileChecks:
                 continue  # can only remove access
             if ace.type in (_win32.ACCESS_ALLOWED_ACE_TYPE, _win32.ACCESS_ALLOWED_CALLBACK_ACE_TYPE):
                 if ace.mask & guarded_rights and ace.sid not in trusted:
-                    raise WindowsKeyFileChecks._untrusted(full_path, f"'{item}' grants {WindowsKeyFileChecks.describe_rights(ace.mask)} to "
-                                                                     f"{WindowsKeyFileChecks._describe(ace.sid, account_name)}")
+                    return (f"'{item}' grants {WindowsKeyFileChecks.describe_rights(ace.mask)} to "
+                            f"{WindowsKeyFileChecks._describe(ace.sid, account_name)}")
                 continue
-            raise WindowsKeyFileChecks._untrusted(full_path, f"'{item}' has an access control entry of type 0x{ace.type:02X}, which this check "
-                                                             "can't evaluate")
+            return f"'{item}' has an access control entry of type 0x{ace.type:02X}, which this check can't evaluate"
+        return None
 
     @staticmethod
     def describe_rights(mask: int) -> str:

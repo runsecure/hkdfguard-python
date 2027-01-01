@@ -29,12 +29,16 @@ class CertificateError(Exception):
 
 
 class CertificateNotFoundError(CertificateError, LookupError):
-    """A store holds no certificate with the subject named that is valid now (and has its private
+    """A store holds no certificate with the subject and thumbprint configured that is valid now (and has its private
     key, when one is required) - .NET's ``InvalidOperationException`` from a store."""
 
 
 class CertificateNotValidNowError(CertificateError):
     """The certificate is expired or not yet valid."""
+
+
+class ThumbprintMismatchError(CertificateError, CryptographicError):
+    """The certificate opened isn't the one ``Thumbprint`` pins - .NET's ``CryptographicException``."""
 
 
 class NoPrivateKeyError(CertificateError):
