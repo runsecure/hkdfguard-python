@@ -125,6 +125,9 @@ name it: `CertificateOptionsLoader(passwords, file_trust=KeyFileTrust(unix_user_
 (`KeyFileTrust` from `hkdfguard.securefile`; `windows_principals=[sid]` on Windows). Each file may be
 at most 1 MiB.
 
+A PEM `Path`, or a Linux provider's `CertificateFile`, must hold certificates only. One with a private
+key in it, encrypted or not, is refused: put the key in its own file, named by `KeyPath`.
+
 ## A container: a secret the orchestrator mounts
 
 A Kubernetes TLS secret, a CSI secrets-store volume or a Docker secret arrives as a plain PEM key the

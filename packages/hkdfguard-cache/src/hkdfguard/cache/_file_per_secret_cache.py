@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import timedelta
 from typing import Final
 
 from hkdfguard.abstractions import (
@@ -52,7 +55,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     when it is loaded, rather than decrypting as that name's value. A file that fails is not cached,
     so it is read again on the next lookup. The binding ignores ASCII case, as every HkdfGuard cache's
     does - ``db-password`` and ``DB-PASSWORD`` authenticate as each other - so on a filesystem that
-    tells them apart, a name is refused with a ``PermissionError`` while the folder holds another file
+    tells the two files apart, a name is refused with a ``PermissionError`` while the folder holds another file
     whose name differs from it only in case: a copy of one secret under the other's name would
     otherwise be served as that secret.
 
@@ -60,10 +63,12 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     not starting with ``.`` (see :meth:`is_valid_name`), so it can never reach outside the folder. Any
     other name, a missing file, a missing folder and an empty file are all reported missing - decrypt
     returns 0 - so the cache can sit in a :class:`ProtectedCacheCollection
-    <hkdfguard.cache.ProtectedCacheCollection>` beside sources with other naming rules. A missing
-    secret isn't remembered: its file is looked for again on the next lookup. Names are looked up as
-    the filesystem finds them: exactly on Linux, ignoring case on Windows and, by default, macOS; on
-    those two, each spelling of a name reads the one file. A file longer than
+    <hkdfguard.cache.ProtectedCacheCollection>` beside sources with other naming rules. The folder's
+    listing is kept for :attr:`LISTING_LIFETIME`, so repeated lookups of names it doesn't hold don't list
+    it each time. A file added since is found at once by the name it is spelled with, and within that
+    time by any other spelling. Names match ignoring
+    ASCII case on every platform, as the binding does: ``DB-PASSWORD`` finds the file
+    ``db-password``, on Linux too, and every spelling shares one cached value. A file longer than
     :attr:`MAX_FILE_LENGTH` bytes is refused with a
     :class:`FileTooLargeError <hkdfguard.securefile.FileTooLargeError>` (an ``OSError``), reading no
     more than one byte past that; any other failure to read or parse it propagates, and nothing is
@@ -90,6 +95,9 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
 
     MAX_FILE_LENGTH: Final = 64 * 1024
     """The longest file, in bytes, that is read: room for a formatted secret of about 48 KB."""
+
+    LISTING_LIFETIME: Final = timedelta(seconds=5)
+    """How long the folder's listing is used before it is listed again."""
 
     def __init__(self, folder_path: str | os.PathLike[str], trust: KeyFileTrust, key_ring: KeyRing, format_provider: EncryptedFormatProvider,
                  logger: logging.Logger | None = None) -> None:
@@ -127,9 +135,15 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         self._format_provider = format_provider
         self._logger = logger if logger is not None else _DEFAULT_LOGGER
         # Each loaded secret's value as its file held it: encrypted, bound to its name. Keyed by the
-        # name as asked for: each spelling is loaded - and its folder checked for case twins - once.
+        # name in lower case, as the binding ignores ASCII case: one entry for a file, however its
+        # name is spelled.
         self._values: dict[str, KeyTrackingValue] = {}
         self._lock = threading.Lock()
+        # The folder's entries by their name in lower case, and when they were listed.
+        self._listing: dict[str, list[str]] | None = None
+        self._listed_at = 0.0
+        self._listing_lock = threading.Lock()
+        self._clock = time.monotonic  # tests move it
 
     @property
     def folder_path(self) -> str:
@@ -194,7 +208,7 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     def _decrypt_span(self, name: str) -> Iterator[None]:
         # Current across an await too: OpenTelemetry's context lives in contextvars, which follow the task.
         telemetry = HkdfGuardTelemetry.CACHE
-        with telemetry.start_span(SpanNames.Cache.DECRYPT) as span:
+        with telemetry.start_span(SpanNames.Cache.DECRYPT, lambda: [name]) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.DECRYPT, {AttributeNames.NAME: str(name)})
             yield
@@ -205,8 +219,10 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
     def _cached(self, name: str) -> KeyTrackingValue | None:
         if name is None:
             raise TypeError("name must not be None.")
+        if not isinstance(name, str):
+            return None
         with self._lock:
-            return self._values.get(name)
+            return self._values.get(_ascii_lower(name))
 
     def _get_value(self, name: str) -> KeyTrackingValue | None:
         # The cached value for name, loading it from its file on a miss; None if name can't be a file
@@ -229,45 +245,62 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         # Concurrent misses may each load the file; the first stored is kept.
         telemetry = HkdfGuardTelemetry.CACHE
         # The span records the exception as it escapes.
-        with telemetry.start_span(SpanNames.Cache.POPULATE) as span:
+        with telemetry.start_span(SpanNames.Cache.POPULATE, lambda: [name]) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.POPULATE, {AttributeNames.NAME: name})
-                HkdfGuardLog.sensitive_operation_logged(self._logger, SpanNames.Cache.POPULATE, name)
 
             try:
                 encrypted = self._read(name)
-                # Checked on a miss too: a spelling with no file of its own still matches twins, and
-                # is refused as they are rather than reported missing.
-                self._refuse_case_twins(name)
                 if encrypted is None:
+                    self._log_populated(name)
                     _record_operation("not_found")
                     return None
 
                 value = self._format_provider.parse(encrypted)
                 self._authenticate(name, value)
                 with self._lock:
-                    stored = self._values.setdefault(name, value)
+                    stored = self._values.setdefault(_ascii_lower(name), value)
+                self._log_populated(name)
                 _record_operation("success")
                 return stored
             except Exception as exception:
-                HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, exception)
+                HkdfGuardLog.operation_failed(self._logger, SpanNames.Cache.POPULATE, telemetry.logged_error(exception, name))
                 _record_operation("error")
                 raise
 
-    def _refuse_case_twins(self, name: str) -> None:
-        # The AAD ignores ASCII case, so two files whose names differ only in case authenticate as
-        # each other. Listed after the trusted read; only names are listed, nothing is read. On a
-        # filesystem that ignores case the folder can't hold two, and the one entry may be spelled
-        # otherwise than name. A missing folder holds no twins.
+    def _log_populated(self, name: str) -> None:
+        # Only once the file has been read: a record that says "completed" must not precede the outcome.
+        if HkdfGuardTelemetry.CACHE.sensitive_logging_enabled:
+            HkdfGuardLog.sensitive_operation_logged(self._logger, SpanNames.Cache.POPULATE, name)
+
+    def _file_for(self, name: str) -> str | None:
+        # The name, as the folder spells it, of the one entry whose name is name ignoring ASCII case;
+        # None if there is none, or no folder. Two such files, which a filesystem that matches names
+        # exactly can hold, authenticate as each other, so neither is read. Only names are listed
+        # here; whether the file is trusted is for the read to decide.
         folded = _ascii_lower(name)
-        try:
-            entries = os.listdir(self._folder_path)
-        except FileNotFoundError:
-            return
-        twins = sorted(entry for entry in entries if _ascii_lower(entry) == folded)
-        if len(twins) > 1:
-            raise PermissionError(f"The secrets folder holds {len(twins)} files named {name!r} ignoring case ({', '.join(map(repr, twins))}): "
+        matches = self._list().get(folded, [])
+        if len(matches) > 1 or (name not in matches and os.path.lexists(os.path.join(self._folder_path, name))):
+            # Added since the folder was listed; or two files, of which one may have been removed since.
+            matches = self._list(refresh=True).get(folded, [])
+        if len(matches) > 1:
+            raise PermissionError(f"The secrets folder holds {len(matches)} files named {name!r} ignoring case ({', '.join(map(repr, matches))}): "
                                   "names differing only in case authenticate as each other, so none of them is read. Remove all but one.")
+        return matches[0] if matches else None
+
+    def _list(self, *, refresh: bool = False) -> dict[str, list[str]]:
+        # The folder's entries, each spelling of a name under that name in lower case; listed again once
+        # LISTING_LIFETIME has passed. Listed under the lock, so misses arriving together list it once.
+        with self._listing_lock:
+            now = self._clock()
+            if refresh or self._listing is None or now - self._listed_at >= self.LISTING_LIFETIME.total_seconds():
+                listing: dict[str, list[str]] = {}
+                with contextlib.suppress(FileNotFoundError):  # no folder holds no files
+                    for entry in sorted(os.listdir(self._folder_path)):
+                        listing.setdefault(_ascii_lower(entry), []).append(entry)
+                self._listing = listing
+                self._listed_at = now
+            return self._listing
 
     def _authenticate(self, name: str, value: KeyTrackingValue) -> None:
         # Decrypts value once into a buffer that is zeroed at once, so only a value that authenticates
@@ -283,8 +316,11 @@ class FilePerSecretCache(ProtectedReadOnlyCache):
         # The secret's formatted value from its trusted file, trimmed; None if the file or folder
         # doesn't exist, or the file is empty. The contents are a value encrypted elsewhere, not a
         # secret, but the buffer is zeroed all the same.
+        file = self._file_for(name)
+        if file is None:
+            return None
         try:
-            contents = TrustedFile.read(os.path.join(self._folder_path, name), self._trust, self.MAX_FILE_LENGTH)
+            contents = TrustedFile.read(os.path.join(self._folder_path, file), self._trust, self.MAX_FILE_LENGTH)
         except FileNotFoundError:
             return None
 
@@ -301,8 +337,9 @@ def _record_operation(result: str) -> None:
 
 
 def _ascii_lower(name: str) -> str:
-    # ASCII A-Z lowered, nothing else changed: the case the AAD ignores.
-    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in name)
+    # name with ASCII case ignored, as the AAD ignores it. A name that isn't ASCII is no secret's, so
+    # it is left alone: lower() would turn the Kelvin sign into 'k'.
+    return name.lower() if name.isascii() else name
 
 
 def _is_reserved_device_name(name: str) -> bool:

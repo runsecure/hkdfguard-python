@@ -93,13 +93,17 @@ def windows_test_environment(default_service: str) -> tuple[str | None, str]:
 
 
 def macos_installed_library() -> str | None:
-    """The macOS install the loader would choose, or ``None`` when there is none."""
-    from hkdfguard.native.interop import NativeLibraryNotFoundError
+    """The macOS install the loader would choose, or ``None`` when there is none. A test host is a
+    developer machine, so its library may be the per-user install."""
+    from hkdfguard.native.interop import NativeLibraryNotFoundError, allow_mac_user_install
     from hkdfguard.native.interop._macos import MacOsNativeLibraryLoader
     from hkdfguard.native.interop._unix import probe
 
     try:
-        return MacOsNativeLibraryLoader.choose_path(probe, os.path.expanduser("~")).path
+        choice = MacOsNativeLibraryLoader.choose_path(probe, os.path.expanduser("~"), True)
+        if not choice.is_system:
+            allow_mac_user_install()
+        return choice.path
     except NativeLibraryNotFoundError:
         return None
 

@@ -1,19 +1,34 @@
 """Reads the DT_NEEDED entries of an ELF shared object - the libraries it asks the dynamic linker to
-load - and the PT_INTERP path of an ELF executable - the dynamic linker it runs under."""
+load - its DT_RPATH and DT_RUNPATH, the PT_INTERP path of an ELF executable - the dynamic linker it
+runs under - and the version the native library states in a note."""
 
 from __future__ import annotations
 
 import os
 import struct
 from collections.abc import Callable
-from typing import Final
+from typing import Final, NamedTuple
+
+
+class SearchPaths(NamedTuple):
+    """An ELF object's own library search paths, each ``None`` if it has none."""
+
+    rpath: str | None
+    runpath: str | None
+
+
+class _Dynamic(NamedTuple):
+    needed: list[bytes]
+    rpath: bytes | None
+    runpath: bytes | None
 
 
 class ElfDependencies:
     """Reads the DT_NEEDED entries - the shared libraries an ELF object asks the dynamic linker to
-    load - and the PT_INTERP path - the dynamic linker an executable names - from a 64-bit
+    load - its DT_RPATH and DT_RUNPATH, the PT_INTERP path - the dynamic linker an executable names - and
+    the version the native library states in a note, from a 64-bit
     little-endian ELF file (x86-64 and arm64 Linux). Only the ELF header, the program headers, the
-    interpreter path, the dynamic segment and its string table are read, each bounded. Anything
+    interpreter path, the notes, the dynamic segment and its string table are read, each bounded. Anything
     malformed is refused with ``PermissionError``: the caller is deciding whether to trust what the
     file pulled into the process."""
 
@@ -26,6 +41,12 @@ class ElfDependencies:
     PT_LOAD: Final = 1
     PT_DYNAMIC: Final = 2
     PT_INTERP: Final = 3
+    PT_NOTE: Final = 4
+
+    NOTE_HEADER_SIZE: Final = 12
+    # The owner and type of the note holding the native library's version.
+    VERSION_NOTE_NAME: Final = b"HKDFGuard\0"
+    VERSION_NOTE_TYPE: Final = 1
 
     MAX_INTERPRETER_BYTES: Final = 4096
     """Bounds PT_INTERP, a path: PATH_MAX."""
@@ -34,6 +55,8 @@ class ElfDependencies:
     DT_NEEDED: Final = 1
     DT_STRTAB: Final = 5
     DT_STRSZ: Final = 10
+    DT_RPATH: Final = 15
+    DT_RUNPATH: Final = 29
 
     _MAX_OFFSET: Final = (1 << 63) - 1
 
@@ -47,6 +70,15 @@ class ElfDependencies:
         return cls._read_file(path, cls.read_needed_from)
 
     @classmethod
+    def read_search_paths(cls, path: str) -> SearchPaths:
+        """The DT_RPATH and DT_RUNPATH of the ELF file at ``path``.
+
+        :raises PermissionError: the file is not a well-formed 64-bit little-endian ELF object
+        :raises OSError: the file could not be read
+        """
+        return cls._read_file(path, cls.read_search_paths_from)
+
+    @classmethod
     def read_interpreter(cls, path: str) -> str | None:
         """The PT_INTERP path of the ELF file at ``path`` - for an executable, the dynamic linker the
         kernel started it with - or ``None`` if it has none.
@@ -55,6 +87,17 @@ class ElfDependencies:
         :raises OSError: the file could not be read
         """
         return cls._read_file(path, cls.read_interpreter_from)
+
+    @classmethod
+    def read_version_note(cls, path: str) -> str | None:
+        """The version the native library at ``path`` states in its own note, or ``None`` for a file
+        without one, as every release before 0.9.5 is.
+
+        :raises PermissionError: the file is not a well-formed 64-bit little-endian ELF object, or states
+            two versions
+        :raises OSError: the file could not be read
+        """
+        return cls._read_file(path, cls.read_version_note_from)
 
     @staticmethod
     def _read_file[T](path: str, parse: Callable[[str, Callable[[int, int], bytes | None]], T]) -> T:
@@ -93,10 +136,69 @@ class ElfDependencies:
         return None
 
     @classmethod
-    def read_needed_from(cls, path: str, read: Callable[[int, int], bytes | None]) -> list[str]:  # noqa: PLR0912 - one pass, as in .NET
+    def read_version_note_from(cls, path: str, read: Callable[[int, int], bytes | None]) -> str | None:
+        """The version note among the PT_NOTE segments: owner "HKDFGuard", type 1, the version as text
+        (hkdfguard-native-linux, src/version_note.rs). ``None`` if there is none. Malformed notes, or two
+        version notes, are refused.
+
+        :param path: the file's name, for messages
+        :param read: reads exactly ``count`` bytes at ``offset``, or returns ``None`` if the file is shorter
+        """
+        program_headers, program_header_size, program_header_count = cls._read_program_headers(path, read)
+        versions: list[bytes] = []
+        for index in range(program_header_count):
+            entry = index * program_header_size
+            if struct.unpack_from("<I", program_headers, entry)[0] != cls.PT_NOTE:
+                continue
+            offset = cls._to_offset(path, struct.unpack_from("<Q", program_headers, entry + 8)[0])
+            size = cls._to_size(path, struct.unpack_from("<Q", program_headers, entry + 32)[0], "note segment")
+            # A note's name and contents are each padded to the segment's alignment, 4 or 8.
+            alignment = 8 if struct.unpack_from("<Q", program_headers, entry + 48)[0] == 8 else 4
+            notes = cls._read(path, read, offset, size, "note segment")
+            at = 0
+            while at < size:
+                if size - at < cls.NOTE_HEADER_SIZE:
+                    raise cls._malformed(path, "a note is cut short")
+                name_size, contents_size, note_type = struct.unpack_from("<III", notes, at)
+                name_at = at + cls.NOTE_HEADER_SIZE
+                contents_at = at + (cls.NOTE_HEADER_SIZE + name_size + alignment - 1) // alignment * alignment
+                end = contents_at + contents_size
+                if end > size:
+                    raise cls._malformed(path, "a note runs past its segment")
+                if note_type == cls.VERSION_NOTE_TYPE and notes[name_at:name_at + name_size] == cls.VERSION_NOTE_NAME:
+                    versions.append(notes[contents_at:end])
+                at = (end + alignment - 1) // alignment * alignment
+        if len(versions) > 1:
+            raise cls._malformed(path, "it states its version twice")
+        # Latin-1: any bytes decode, and none but ASCII's own become a version's characters.
+        return versions[0].decode("latin-1") if versions else None
+
+    @classmethod
+    def read_needed_from(cls, path: str, read: Callable[[int, int], bytes | None]) -> list[str]:
         """:param path: the file's name, for messages
         :param read: reads exactly ``count`` bytes at ``offset``, or returns ``None`` if the file is shorter
         """
+        # As the file system would decode it, so a name round-trips to dlopen unchanged.
+        return [os.fsdecode(name) for name in cls._read_dynamic(path, read).needed]
+
+    @classmethod
+    def read_search_paths_from(cls, path: str, read: Callable[[int, int], bytes | None]) -> SearchPaths:
+        """:param path: the file's name, for messages
+        :param read: reads exactly ``count`` bytes at ``offset``, or returns ``None`` if the file is shorter
+        """
+        dynamic = cls._read_dynamic(path, read)
+
+        def decode(value: bytes | None, what: str) -> str | None:
+            try:
+                return None if value is None else value.decode("utf-8")
+            except UnicodeDecodeError:
+                raise cls._malformed(path, f"{what} isn't valid UTF-8") from None
+
+        return SearchPaths(decode(dynamic.rpath, "its DT_RPATH"), decode(dynamic.runpath, "its DT_RUNPATH"))
+
+    @classmethod
+    def _read_dynamic(cls, path: str, read: Callable[[int, int], bytes | None]) -> _Dynamic:  # noqa: PLR0912 - one pass, as in .NET
+        """The dynamic segment's DT_NEEDED names, in file order, and its DT_RPATH and DT_RUNPATH."""
         program_headers, program_header_size, program_header_count = cls._read_program_headers(path, read)
         loads: list[tuple[int, int, int]] = []  # (virtual address, file size, file offset)
         dynamic: tuple[int, int] | None = None  # (file offset, size)
@@ -113,9 +215,11 @@ class ElfDependencies:
                 dynamic = (offset, cls._to_size(path, file_size, "dynamic segment"))
 
         if dynamic is None:
-            return []
+            return _Dynamic([], None, None)
 
         needed_offsets: list[int] = []
+        rpath_offset: int | None = None
+        runpath_offset: int | None = None
         string_table_address: int | None = None
         string_table_size: int | None = None
         dynamic_offset, dynamic_size = dynamic
@@ -126,15 +230,19 @@ class ElfDependencies:
                 break
             if tag == cls.DT_NEEDED:
                 needed_offsets.append(value)
+            elif tag == cls.DT_RPATH:
+                rpath_offset = value
+            elif tag == cls.DT_RUNPATH:
+                runpath_offset = value
             elif tag == cls.DT_STRTAB:
                 string_table_address = value
             elif tag == cls.DT_STRSZ:
                 string_table_size = value
 
-        if not needed_offsets:
-            return []
+        if not needed_offsets and rpath_offset is None and runpath_offset is None:
+            return _Dynamic([], None, None)
         if string_table_address is None or string_table_size is None:
-            raise cls._malformed(path, "it names dependencies but has no string table")
+            raise cls._malformed(path, "it names dependencies or search paths but has no string table")
 
         # DT_STRTAB is a virtual address; the PT_LOAD segment containing it maps it to the file.
         address = string_table_address
@@ -142,16 +250,18 @@ class ElfDependencies:
         if containing is None:
             raise cls._malformed(path, "its string table lies outside every loaded segment")
 
-        strings = cls._read(path, read, containing[2] + (address - containing[0]), cls._to_size(path, string_table_size, "string table"),
-                            "string table")
-        names: list[str] = []
-        for offset in needed_offsets:
+        strings = cls._read(path, read, cls._to_offset(path, containing[2] + (address - containing[0])),
+                            cls._to_size(path, string_table_size, "string table"), "string table")
+
+        def string(offset: int, what: str) -> bytes:
             end = strings.find(b"\0", offset) if offset < len(strings) else -1
             if end < 0:
-                raise cls._malformed(path, "a dependency name runs past its string table")
-            # As the file system would decode it, so a name round-trips to dlopen unchanged.
-            names.append(os.fsdecode(strings[offset:end]))
-        return names
+                raise cls._malformed(path, f"{what} runs past its string table")
+            return strings[offset:end]
+
+        return _Dynamic([string(offset, "a dependency name") for offset in needed_offsets],
+                        None if rpath_offset is None else string(rpath_offset, "its DT_RPATH"),
+                        None if runpath_offset is None else string(runpath_offset, "its DT_RUNPATH"))
 
     @classmethod
     def _read_program_headers(cls, path: str, read: Callable[[int, int], bytes | None]) -> tuple[bytes, int, int]:

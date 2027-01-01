@@ -12,7 +12,8 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Final
 
-from hkdfguard.native.interop._elf import ElfDependencies
+from hkdfguard.native.interop import _linux_version
+from hkdfguard.native.interop._elf import ElfDependencies, SearchPaths
 from hkdfguard.native.interop._native import BoundNativeLibrary, CpuArchitecture, LoadedLibrary, NativeLibraryNotFoundError, loaded_library
 from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType, probe
 
@@ -41,7 +42,12 @@ class LinuxNativeLibraryLoader:
        LD_PRELOAD or LD_AUDIT object must pass the same path checks, and none may be relative, empty
        (the working directory) or use $ORIGIN-style substitutions. Both the environment the process
        started with (/proc/self/environ, what the dynamic linker read) and the current one
-       (``os.environ``) are checked.
+       (``os.environ``) are checked. So is the executable's own DT_RPATH, which the linker searches
+       before LD_LIBRARY_PATH for a dlopen'ed library's dependencies when the executable has no
+       DT_RUNPATH: every folder on it must pass the same checks ($ORIGIN taken as the executable's
+       folder). python-build-standalone's Python, which uv installs, has one ($ORIGIN/../lib), so it
+       must be installed where only root can write; the distributions' and python.org's images'
+       Pythons don't.
     4. **What would be loaded.** Before dlopen, the process's own dynamic linker (PT_INTERP of
        /proc/self/exe, which must pass the path checks) is asked, in list mode (``ld.so --list``,
        the mechanism ldd uses), where it would find every object the library pulls in, under the
@@ -56,6 +62,12 @@ class LinuxNativeLibraryLoader:
        loaded. On failure the library is unloaded - though, as on macOS, any initializer an
        impostor had has already run; the checks before it exist so that it never gets that far in
        practice.
+
+    6. **Which release.** The library must be 0.9.4 or later, by the version it states in its own ELF
+       note, or, for a release before 0.9.5, which has none, by its installed package's: dpkg's status
+       file, or, where dpkg has none, rpm, asked which package owns the file (``/usr/bin/rpm``, run
+       only if it passes the path checks, with an environment of its own). A library with neither is
+       refused. Checked before anything is loaded.
 
     The file is not content-pinned: a release's authenticity is verified with Sigstore/cosign when
     the package is installed, so path integrity is what this loader enforces.
@@ -89,10 +101,26 @@ class LinuxNativeLibraryLoader:
     """The kernel's own limit on symbolic links followed in one lookup."""
 
     SELF_EXECUTABLE: Final = "/proc/self/exe"
-    """This process's executable, whose PT_INTERP names the dynamic linker it runs under."""
+    """This process's executable, whose PT_INTERP names the dynamic linker it runs under, and whose
+    DT_RPATH that linker searches."""
 
     LISTING_TIMEOUT_SECONDS: Final = 30
     """Bounds the dynamic linker's list run: it only maps files and reads headers."""
+
+    PACKAGE_STATUS_PATH: Final = "/var/lib/dpkg/status"
+    """dpkg's record of every package and its installed version."""
+
+    PACKAGE_STATUS_LIMIT: Final = 256 << 20
+    """The most of that file that is read. A desktop install's is a few megabytes."""
+
+    RPM_PATH: Final = "/usr/bin/rpm"
+    """rpm, asked which package owns the library where dpkg has no record of it."""
+
+    RPM_TIMEOUT_SECONDS: Final = 30
+    """Bounds rpm's answer: it reads its own database."""
+
+    RPM_OUTPUT_LIMIT: Final = 64 << 10
+    """The most rpm may print; a real answer is one short line."""
 
     _lock: ClassVar = threading.Lock()
     _library: ClassVar[Any] = None
@@ -119,11 +147,16 @@ class LinuxNativeLibraryLoader:
                 return resolved
 
             candidates = cls.candidate_paths(CpuArchitecture.current())
-            path = trusted(cls.choose_path(candidates, probe))
+            chosen = cls.choose_path(candidates, probe)
+            path = trusted(chosen)
+            cls.require_minimum_version(path, chosen, _linux_version.package_architecture(CpuArchitecture.current()),
+                                        ElfDependencies.read_version_note, read_package_status, rpm_version=rpm_owner_version)
 
             initial_environment = cls.require_initial_environment(read_initial_environment())
             environment = cls.read_environment(os.environ.get, initial_environment)
             cls.verify_environment(environment, lambda p, kind: cls.resolve_trusted(p, kind, get_status_or_none, read_link, allow_missing=True))
+            cls.verify_executable_search_path(cls.executable_path(), cls.read_executable_search_paths(),
+                                              lambda p, kind: cls.resolve_trusted(p, kind, get_status_or_none, read_link, allow_missing=True))
             cls.verify_before_loading(path, initial_environment, ElfDependencies.read_interpreter, trusted, list_dependencies)
 
             try:
@@ -141,6 +174,36 @@ class LinuxNativeLibraryLoader:
                 raise
             cls._library = library
             return library
+
+    @classmethod
+    def require_minimum_version(cls, path: str, chosen: str, architecture: str, read_version_note: Callable[[str], str | None],
+                                read_status: Callable[[], bytes], *, rpm_version: Callable[[Sequence[str]], str | None]) -> None:
+        """Refuses the library unless it is
+        :data:`~hkdfguard.native.interop._linux_version.MINIMUM_LIBRARY_VERSION` or later: by the version
+        it states itself, or, for a release too old to, by its package's.
+
+        :param path: the library's resolved path
+        :param chosen: the path it was found at, which rpm may know it by instead
+        :param architecture: dpkg's name for this process's architecture
+        :param read_version_note: the version the library at a path states, or ``None`` if it states none
+        :param read_status: dpkg's status file, empty on a host without one
+        :param rpm_version: the version of the library's package that owns one of the paths given, asked only
+            when dpkg has no record of it
+        :raises PermissionError: the version is older, unreadable, or not recorded
+        """
+        try:
+            stated = read_version_note(path)
+        except PermissionError:
+            raise
+        except OSError as error:
+            raise PermissionError(f"Could not read the version '{path}' states: {error}") from error
+        if stated is not None:
+            _linux_version.require_stated_version(path, stated)
+            return
+        version = _linux_version.installed_package_version(read_status(), _linux_version.PACKAGE_NAME, architecture)
+        if version is None:
+            version = rpm_version([path] if chosen == path else [path, chosen])
+        _linux_version.require_package_version(path, architecture, version)
 
     @classmethod
     def candidate_paths(cls, architecture: CpuArchitecture) -> list[str]:
@@ -377,6 +440,68 @@ class LinuxNativeLibraryLoader:
             raise PermissionError(f"{variable} ('{value}') names '{entry}', which the dynamic linker could load the HkdfGuard native library's "
                                   f"dependencies from: {error} Remove it from {variable}, or make it a location only root can modify.") from error
 
+    @classmethod
+    def executable_path(cls) -> str:
+        """The running executable, as the dynamic linker finds its $ORIGIN: /proc/self/exe's target.
+
+        :raises PermissionError: it can't be read
+        """
+        executable = read_link(cls.SELF_EXECUTABLE)
+        if executable is None:
+            raise PermissionError(f"Could not read which executable this process runs ({cls.SELF_EXECUTABLE}).")
+        return executable
+
+    @classmethod
+    def read_executable_search_paths(cls) -> SearchPaths:
+        """The running executable's DT_RPATH and DT_RUNPATH.
+
+        :raises PermissionError: the executable can't be read, or isn't a well-formed ELF file
+        """
+        try:
+            return ElfDependencies.read_search_paths(cls.SELF_EXECUTABLE)
+        except OSError as error:  # PermissionError (malformed) is an OSError too
+            raise PermissionError(f"Could not read this process's executable's library search path: {error}") from error
+
+    @staticmethod
+    def verify_executable_search_path(executable: str, search_paths: SearchPaths,
+                                      resolve_trusted: Callable[[str, UnixFileType], str | None]) -> None:
+        """Requires every folder on the executable's DT_RPATH to pass the path checks. When it has no
+        DT_RUNPATH, the dynamic linker searches its DT_RPATH for the dependencies of every object
+        without a DT_RUNPATH of its own - a library dlopen loads, and what that pulls in, included -
+        before LD_LIBRARY_PATH; list mode, which runs the library as its own program, never sees it.
+        $ORIGIN is the executable's folder; any other token, a relative folder or an empty entry (the
+        working directory) is refused.
+
+        :param executable: the executable's real path (/proc/self/exe's target)
+        :param search_paths: its DT_RPATH and DT_RUNPATH
+        :param resolve_trusted: :meth:`resolve_trusted` with missing paths allowed: raises if the
+            path is untrusted, returns ``None`` if nothing is there
+        :raises PermissionError: a folder on it isn't trusted
+        """
+        rpath, runpath = search_paths
+        # A DT_RUNPATH makes the linker ignore the object's DT_RPATH, for everything it loads.
+        if runpath is not None or not rpath:
+            return
+        origin = executable.rpartition("/")[0] or "/"
+        subject = f"The executable '{executable}' has a library search path (DT_RPATH '{rpath}')"
+        for raw in rpath.split(":"):
+            entry = raw.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
+            problem = None
+            if not entry:
+                problem = "an empty entry, which means the working directory"
+            elif "$" in entry:
+                problem = f"'{raw}', which uses a dynamic string token ($LIB or $PLATFORM) that can't be checked in advance"
+            elif not entry.startswith("/"):
+                problem = f"'{raw}', which is relative to the working directory"
+            if problem is not None:
+                raise PermissionError(f"{subject} with {problem}; the dynamic linker could load the HkdfGuard native library's dependencies from "
+                                      "there. Refusing to load it.")
+            try:
+                resolve_trusted(entry, UnixFileType.DIRECTORY)
+            except OSError as error:  # PermissionError (untrusted) is an OSError too
+                raise PermissionError(f"{subject} naming '{entry}', which the dynamic linker could load the HkdfGuard native library's "
+                                      f"dependencies from: {error} Make it a location only root can modify.") from error
+
     @staticmethod
     def _untrusted(variable: str, value: str, what: str) -> PermissionError:
         return PermissionError(f"{variable} ('{value}') contains {what}; the dynamic linker could load the HkdfGuard native library's "
@@ -584,7 +709,7 @@ def list_dependencies(interpreter: str, library: str, environment: Mapping[str, 
     """Runs ``interpreter --list library`` - the dynamic linker's list mode - with exactly
     ``environment``, and returns what it printed.
 
-    This is the package's one child process, a deliberate and narrow exception: only the dynamic
+    A child process is a deliberate and narrow exception (this, and :func:`rpm_owner_version`): only the dynamic
     linker itself can say where dlopen would find each dependency (RUNPATH, ld.so.cache, hwcaps
     subdirectories, its own compiled-in defaults), and list mode answers without running any of the
     libraries' code, which dlopen would. So it runs a verified absolute path, never through a shell,
@@ -608,6 +733,55 @@ def list_dependencies(interpreter: str, library: str, environment: Mapping[str, 
         raise PermissionError(f"The dynamic linker could not say what '{library}' would load ({stderr}): exit status {completed.returncode}; "
                               "refusing to load it.")
     return os.fsdecode(completed.stdout)
+
+
+def read_package_status() -> bytes:
+    """dpkg's status file, which says which release the installed library is and so must pass the same
+    path checks as the library itself; empty on a host with no dpkg database.
+
+    :raises PermissionError: it isn't trusted, can't be read, or is far too large
+    """
+    loader = LinuxNativeLibraryLoader
+    resolved = loader.resolve_trusted(loader.PACKAGE_STATUS_PATH, UnixFileType.REGULAR_FILE, get_status_or_none, read_link, allow_missing=True)
+    if resolved is None:
+        return b""
+    what = f"to find the installed {_linux_version.PACKAGE_NAME} package's version"
+    try:
+        with open(resolved, "rb") as file:
+            status = file.read(loader.PACKAGE_STATUS_LIMIT + 1)
+    except OSError as error:
+        raise PermissionError(f"Could not read '{resolved}' {what}: {error}") from error
+    if len(status) > loader.PACKAGE_STATUS_LIMIT:
+        raise PermissionError(f"'{resolved}' is larger than {loader.PACKAGE_STATUS_LIMIT} bytes; refusing to read it {what}.")
+    return status
+
+
+def rpm_owner_version(paths: Sequence[str], rpm: str = LinuxNativeLibraryLoader.RPM_PATH) -> str | None:
+    """Asks rpm which package owns each of ``paths``: the version of the first owned by one of the
+    library's packages. ``None`` on a host with no rpm, or when rpm fails, doesn't answer in time, or no
+    such package owns any of them. rpm runs as :func:`list_dependencies` runs the dynamic linker: a
+    verified absolute path, never through a shell, with an environment of its own (no PATH, no HOME, so
+    no ``~/.rpmmacros``) and nothing on its standard input.
+
+    :raises PermissionError: rpm fails the path checks
+    """
+    loader = LinuxNativeLibraryLoader
+    resolved = loader.resolve_trusted(rpm, UnixFileType.REGULAR_FILE, get_status_or_none, read_link, allow_missing=True)
+    if resolved is None:
+        return None
+    for path in paths:
+        try:
+            completed = subprocess.run([resolved, "--query", "--file", "--queryformat", _linux_version.RPM_QUERY_FORMAT, "--", path],  # noqa: S603 - see above
+                                       shell=False, env={"LC_ALL": "C"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, timeout=loader.RPM_TIMEOUT_SECONDS, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if completed.returncode != 0 or len(completed.stdout) > loader.RPM_OUTPUT_LIMIT:
+            continue
+        version = _linux_version.rpm_owner_version(completed.stdout.decode("utf-8", "replace"))
+        if version is not None:
+            return version
+    return None
 
 
 def _libc() -> Any:
@@ -679,5 +853,5 @@ class LinuxNativeLibrary(BoundNativeLibrary):
     PLATFORM = "linux"
 
     def _load(self) -> LoadedLibrary:
-        # Linux libraries carry no version the loader can read: the export probe is the check.
+        # The loader checked the version, the file's own or its package's (_linux_version).
         return loaded_library(LinuxNativeLibraryLoader.load(), None)

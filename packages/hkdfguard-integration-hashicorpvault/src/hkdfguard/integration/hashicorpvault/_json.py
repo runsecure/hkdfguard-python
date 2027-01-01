@@ -178,14 +178,16 @@ class JsonValue:
         return JsonValue(JsonKind.STRING, value)
 
     @staticmethod
-    def parse(json: str | Buffer, length: int | None = None) -> JsonValue:
+    def parse(json: str | Buffer, length: int | None = None, *, reader: JsonReader | None = None) -> JsonValue:
         """``json`` - ``[0, length)`` of a buffer - which must be one JSON value (RFC 8259) and nothing else.
 
+        :param reader: an unread reader over ``json``, to read it with; ``None`` for one of its own
         :raises VaultJsonError: it isn't JSON
         """
         data: Buffer = json.encode("utf-8", "surrogatepass") if isinstance(json, str) else json
         try:
-            reader = JsonReader(data, length)
+            if reader is None:
+                reader = JsonReader(data, length)
             if not reader.read():
                 raise VaultJsonError("Expected JSON, found nothing.")
             value = JsonValue.read_from(reader, JsonBudget())

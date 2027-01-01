@@ -34,6 +34,40 @@ jobs:
       # reported as passed.
       - run: uv run --locked --no-build pytest
 
+  pipeline-agent:
+    # The tests the jobs above skip for want of hkdfguard-pipeline: builds the real tool and runs them.
+    name: pipeline agent, with the native tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A commit, not a branch, so that a change there can't fail (or alter) a build here, a release's
+      # included. Nothing moves it by itself: Dependabot doesn't. Move it when hkdfguard-pipeline
+      # changes, and to the release's commit once a release has the tool.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: runsecure/hkdfguard-native-linux
+          ref: 53667edaa6f2be69254e6da71a3cddf22e902a15 # 0.9.5, before its release
+          path: native-linux
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - run: uv sync --locked --no-build
+      - name: Install the Rust toolchain hkdfguard-native-linux pins
+        working-directory: native-linux
+        run: rustup toolchain install
+      # The agent accepts only a folder that nobody but this user or root can change, all the way up.
+      # One beneath / is that whatever the runner's home folder allows.
+      - name: Make a private folder for the tests
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /hkdfguard-tests
+      - name: Test the agent against the native tools
+        env:
+          HKDFGUARD_TEST_TMPDIR: /hkdfguard-tests
+        run: |
+          echo "RLIMIT_MEMLOCK: $(ulimit -l) KiB (the agent needs 4096)"
+          scripts/check-pipeline-agent.sh native-linux
+
   lint:
     runs-on: ubuntu-latest
     steps:

@@ -119,6 +119,21 @@ def decode_body(block: PemBlock) -> bytearray:
         raise InvalidCertificateFileError(f"A PEM {block.label} block isn't base64: {error}") from None
 
 
+def holds_private_key(data: bytearray) -> bool:
+    """Whether any PEM block in ``data`` is a private key: ``PRIVATE KEY``, ``ENCRYPTED PRIVATE KEY``,
+    ``RSA PRIVATE KEY``, ``TSS2 PRIVATE KEY`` or any other label ending so."""
+    position = 0
+    while (begin := data.find(b"-----BEGIN ", position)) >= 0:
+        start = begin + len(b"-----BEGIN ")
+        end = data.find(b"-----", start)
+        if end < 0:
+            return False
+        if data.endswith(b"PRIVATE KEY", start, end):
+            return True
+        position = end
+    return False
+
+
 def parse_certificates(data: bytearray, path: str) -> list[x509.Certificate]:
     """Every certificate in a PEM file, in file order, or the one DER certificate a file holds.
 

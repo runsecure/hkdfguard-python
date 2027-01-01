@@ -16,6 +16,7 @@ from hkdfguard.options.certificate._errors import (
     NoPasswordSourceError,
     NoPrivateKeyError,
     PasswordNotFoundError,
+    ThumbprintMismatchError,
     UnsupportedCertificateError,
     WrongPasswordError,
 )
@@ -55,6 +56,7 @@ __all__ = [
     "StoreLocation",
     "StoreName",
     "StoreReader",
+    "ThumbprintMismatchError",
     "UnsupportedCertificateError",
     "WrongPasswordError",
 ]

@@ -9,7 +9,7 @@ from enum import Enum, auto
 from typing import Final, Self
 
 from hkdfguard.abstractions import ArrayUtility, KeyRing, KeyTrackingValue, ProtectedCacheBase, ProtectedReadOnlyCache, WritableBuffer
-from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames
+from hkdfguard.diagnostics import AttributeNames, HkdfGuardTelemetry, SpanNames, logged_names, quotes_names
 from hkdfguard.integration.configurationresolver._errors import DestinationTooSmallError
 from hkdfguard.integration.configurationresolver._protected_cache_value_provider import ProtectedCacheValueProvider
 from hkdfguard.integration.configurationresolver._reader import ConfigurationItemReader
@@ -43,7 +43,7 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
     any value in any source, so whoever can write a template can have any secret put into it. Only
     a value from a source added with ``add(source, templates=True)`` is read as a template; a value
     from any other source is answered as it is, ``${...}`` and all, and is never asked which other
-    values to reveal. (The .NET collection reads every source's values as templates.) Keep templates
+    values to reveal. (.NET's ``AddTemplateSource`` and ``Add``.) Keep templates
     where only the application's own configuration is written - a ``FilePerSecretCache`` or
     ``JsonSecretsFileReadOnlyCache`` the deployment wrote - and the secrets they name wherever they
     live. Items are resolved one level deep: an item
@@ -61,7 +61,9 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
     remembered too, and forgotten the same way. Add every source and provider before the first
     lookup. A resolved value is encrypted under the ring's current key; when the ring retires that
     key, the next lookup drops the value and resolves the template again, as after invalidate, so it
-    reads the current values of its items.
+    reads the current values of its items. Names match exactly, so ``conn`` and ``CONN`` are kept
+    apart, though most sources answer both with one value: at most :attr:`MAX_CACHED_SPELLINGS`
+    spellings of a name that differ only in ASCII case are kept, the oldest forgotten first.
 
     A source that raises fails the lookup, as in ``ProtectedCacheCollection``, and the same advice
     holds: add local sources before remote ones. decrypt_async and find_max_decrypted_length_async
@@ -72,6 +74,10 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
 
     DEFAULT_MAX_RESOLVED_LENGTH: Final = 1 << 20
     """The default :attr:`max_resolved_length`: 1 MiB."""
+
+    MAX_CACHED_SPELLINGS: Final = 8
+    """How many spellings of one name, differing only in ASCII case, are remembered at once; a new one
+    past that makes the oldest be looked up again."""
 
     def __init__(
         self,
@@ -100,6 +106,8 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         self._template_sources: tuple[ProtectedReadOnlyCache, ...] = ()
         self._value_providers: tuple[ValueProvider, ...] = ()
         self._plain: dict[str, ProtectedReadOnlyCache] = {}
+        # The names remembered, resolved or plain, by the name in ASCII lower case, oldest first.
+        self._spellings: dict[str, list[str]] = {}
         self._gate = threading.Lock()
         self._generation = 0
 
@@ -161,14 +169,26 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         """
         if name is None:
             raise TypeError("name must not be None.")
-        folded = _ascii_lower(name)
         with self._gate:
             self._generation += 1
-            resolved = self._resolved.remove_spellings_of(folded)
-            spellings = [known for known in self._plain if _ascii_lower(known) == folded]
-            for known in spellings:
-                del self._plain[known]
-            return bool(spellings) or resolved
+            forgot = [self._forget(spelling) for spelling in self._spellings.pop(_ascii_lower(name), [])]
+            return any(forgot)
+
+    def _forget(self, name: str) -> bool:
+        # Drops what is remembered for name, in this spelling alone. The caller holds the gate.
+        resolved = self._resolved.remove(_store_key(name))
+        return self._plain.pop(name, None) is not None or resolved
+
+    def _remembered(self, name: str) -> None:
+        # Records that something was stored for name, forgetting the oldest of its spellings when that
+        # makes more than MAX_CACHED_SPELLINGS: whoever chooses the names looked up could otherwise
+        # have one value cached once for every way of writing its name. The caller holds the gate.
+        spellings = self._spellings.setdefault(_ascii_lower(name), [])
+        if name in spellings:
+            return
+        if len(spellings) >= self.MAX_CACHED_SPELLINGS:
+            self._forget(spellings.pop(0))
+        spellings.append(name)
 
     def clear(self) -> None:
         """Forgets every resolved value, and every source a value was found in."""
@@ -176,6 +196,7 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
             self._generation += 1
             self._resolved.clear()
             self._plain.clear()
+            self._spellings.clear()
 
     def decrypt(self, name: str, result: WritableBuffer) -> int:
         """:raises ConfigurationKeyError: ``name``'s value is a template naming a value nothing has
@@ -262,6 +283,10 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
                 if holder is not None:
                     found[key] = holder, key_length
             return self._resolve(name, template, reader, found=found, generation=generation, value_providers=value_providers), None
+        except Exception as error:
+            # The failure may be about reading one of the template's items, not name.
+            quotes_names(error, *_names_of_items(reader, sources))
+            raise
         finally:
             ArrayUtility.zero_memory(template)
 
@@ -292,6 +317,10 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
                 if holder is not None:
                     found[key] = holder, key_length
             return self._resolve(name, template, reader, found=found, generation=generation, value_providers=value_providers), None
+        except Exception as error:
+            # The failure may be about reading one of the template's items, not name.
+            quotes_names(error, *_names_of_items(reader, sources))
+            raise
         finally:
             ArrayUtility.zero_memory(template)
 
@@ -341,6 +370,7 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
         with self._gate:
             if generation == self._generation:
                 self._plain[name] = source
+                self._remembered(name)
         return _Location.SOURCE
 
     def _resolve(
@@ -382,15 +412,22 @@ class ResolvingProtectedCacheCollection(ProtectedReadOnlyCache):
                     if generation == self._generation:
                         with memoryview(resolved) as view:
                             self._resolved.set(_store_key(name), view[:written])
+                        self._remembered(name)
                     return _Location.RESOLVED
             finally:
                 ArrayUtility.zero_memory(resolved)
+
+    def logged_names(self, name: str) -> list[str]:
+        """Every name a failure looking ``name`` up in this collection could quote: ``name``, and what
+        each source derives from it (:class:`hkdfguard.diagnostics.NameDeriver`). A failure about an
+        item in ``name``'s template carries that item's names itself."""
+        return logged_names(name, *self._sources)
 
     @contextmanager
     def _decrypt_span(self, name: str) -> Iterator[None]:
         # Current across an await too: OpenTelemetry's context lives in contextvars, which follow the task.
         telemetry = HkdfGuardTelemetry.CACHE
-        with telemetry.start_span(SpanNames.Cache.DECRYPT) as span:
+        with telemetry.start_span(SpanNames.Cache.DECRYPT, lambda: self.logged_names(name)) as span:
             if telemetry.sensitive_logging_enabled:
                 telemetry.log_sensitive_operation(span, SpanNames.Cache.DECRYPT, {AttributeNames.NAME: str(name)})
             yield
@@ -411,26 +448,14 @@ class _FoundValueProvider(ValueProvider):
         raise RuntimeError("A source's value isn't returned as a string.")
 
 
+def _names_of_items(reader: ConfigurationItemReader, sources: tuple[ProtectedReadOnlyCache, ...]) -> list[str]:
+    """Every name a failure reading the items ``reader`` read could quote."""
+    return [name for key in dict.fromkeys(reader.keys()) for name in logged_names(key, *sources)]
+
+
 def _ascii_lower(name: str) -> str:
     """``name`` with ASCII A-Z lowered and nothing else changed, as the caches match names."""
     return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in name)
-
-
-def _name_of(key: str) -> str:
-    """The name :func:`_store_key` turned into ``key``."""
-    if "!" not in key:
-        return key
-    out: list[str] = []
-    marked = False
-    for c in key:
-        if marked:
-            out.append("!" if c == "!" else c.upper())
-            marked = False
-        elif c == "!":
-            marked = True
-        else:
-            out.append(c)
-    return "".join(out)
 
 
 def _store_key(name: str) -> str:
@@ -448,21 +473,14 @@ def _store_key(name: str) -> str:
 class _ResolvedStore(ProtectedCacheBase):
     """The resolved values, encrypted and bound to their (store-key) names."""
 
+    _counts_decrypts = False  # a collection's lookups aren't counted, only its sources'
+
     def set(self, key: str, plaintext: memoryview) -> None:
         """Encrypts ``plaintext`` under ``key``, replacing any value there; ``plaintext`` is zeroed."""
         self._put_entry(key, self._encrypt(key, plaintext))
 
     def remove(self, key: str) -> bool:
         return self._remove_entry(key)
-
-    def remove_spellings_of(self, folded: str) -> bool:
-        """Removes the value of every name whose ASCII-lowered spelling is ``folded``. The base keeps
-        each store key upper-cased; a store key holds no upper-case ASCII, so lowering it restores it."""
-        with self._lock:
-            keys = [key for key in self._data if _ascii_lower(_name_of(_ascii_lower(key))) == folded]
-            for key in keys:
-                del self._data[key]
-            return bool(keys)
 
     def _try_evict_retired(self, name: str, entry: KeyTrackingValue) -> bool:
         # A resolved value under a retired key is resolved again: dropping it makes the lookup a miss

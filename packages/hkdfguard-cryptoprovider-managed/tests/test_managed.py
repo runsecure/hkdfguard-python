@@ -284,6 +284,84 @@ def test_session_concurrent_operations_each_round_trip_under_their_own_nonce() -
     assert len(nonces) == 2400
 
 
+class PausedCipher:
+    """A cipher that keeps the caller's key buffer rather than a copy, as ``cryptography`` may, and
+    stops inside each operation until told to go on, noting what the key then holds."""
+
+    def __init__(self, key: bytearray) -> None:
+        self._key = key
+        self.entered = threading.Event()
+        self.go_on = threading.Event()
+        self.key_used: bytes | None = None
+
+    def encrypt_into(self, _nonce: bytes, _data: memoryview, _aad: memoryview, _output: memoryview) -> None:
+        self.entered.set()
+        assert self.go_on.wait(10)
+        self.key_used = bytes(self._key)
+
+    decrypt_into = encrypt_into
+
+
+@pytest.mark.parametrize("operation", ["encrypt", "decrypt"])
+def test_session_close_zeroes_the_key_only_once_no_operation_is_using_it(operation: str) -> None:
+    dek = os.urandom(32)
+    cipher = AesGcmCryptoSession(bytearray(dek))
+    paused = PausedCipher(cipher._key_buffer)
+    cipher._aes = paused  # type: ignore[assignment]
+
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(cipher.encrypt, bytearray(4), bytearray(32)) if operation == "encrypt" else pool.submit(cipher.decrypt, bytes(32), bytearray(4))
+        try:
+            assert paused.entered.wait(10)
+            cipher.close()  # returns without waiting
+            assert cipher.closed
+            assert cipher.try_encrypt(bytearray(4), bytearray(32)) is None
+            assert cipher._key_buffer == dek
+        finally:
+            paused.go_on.set()
+        running.result(10)
+
+    assert paused.key_used == dek
+    assert cipher._key_buffer == bytearray(32)
+
+
+@pytest.mark.parametrize("algorithm", list(AeadAlgorithm))
+def test_pipeline_close_leaves_a_running_encrypts_key_until_it_finishes(algorithm: AeadAlgorithm) -> None:
+    protector = PipelineDataProtector(TestFormatProvider(), 1, algorithm)
+    session = protector._session
+    assert session is not None
+    key = bytes(session._key_buffer)
+    paused = PausedCipher(session._key_buffer)
+    session._aes = paused  # type: ignore[assignment]
+
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(protector.encrypt, "value", "name")
+        try:
+            assert paused.entered.wait(10)
+            protector.close()
+        finally:
+            paused.go_on.set()
+        running.result(10)
+
+    assert paused.key_used == key
+    assert session._key_buffer == bytearray(32)
+    assert protector._key_buffer == bytearray(32)
+
+
+def test_session_failed_operations_dont_keep_the_key_past_close() -> None:
+    cipher = session()
+    with pytest.raises(ValueError, match="too small"):
+        cipher.encrypt(bytearray(4), bytearray(4))
+    with pytest.raises(ValueError, match="too short"):
+        cipher.decrypt(bytes(4), bytearray(4))
+    with pytest.raises(AuthenticationTagMismatchError):
+        cipher.decrypt(bytes(40), bytearray(12))
+
+    cipher.close()
+
+    assert cipher._key_buffer == bytearray(32)
+
+
 # --- InMemoryCryptoProvider -------------------------------------------------------------------
 
 
@@ -359,6 +437,17 @@ def test_in_memory_provider_encrypt_past_the_keys_limit_fails_while_decrypt_stil
         result = bytearray(8)
         assert provider.decrypt(value, b"", result) == 5
         assert result[:5] == b"value"
+
+
+@pytest.mark.parametrize(("algorithm", "name"), [(AeadAlgorithm.AES_256_GCM, "Aes256Gcm"), (AeadAlgorithm.CHACHA20_POLY1305, "ChaCha20Poly1305")])
+def test_spans_name_the_algorithm(spans: InMemorySpanExporter, algorithm: AeadAlgorithm, name: str) -> None:
+    session = create_session(algorithm, bytearray(range(1, 33)))
+    sealed = bytearray(64)
+    written = session.encrypt(bytearray(b"secret"), sealed)
+    session.decrypt(sealed[:written], bytearray(64))
+    for span_name in (SpanNames.CryptoProviderManaged.ENCRYPT, SpanNames.CryptoProviderManaged.DECRYPT):
+        (span,) = finished(spans, span_name)
+        assert span.attributes is not None and span.attributes[AttributeNames.ALGORITHM] == name
 
 
 def test_crossing_the_warning_threshold_raises_one_event_and_one_log_entry(spans: InMemorySpanExporter) -> None:
@@ -870,6 +959,36 @@ def test_pipeline_close_zeroes_the_dek_the_session_key_and_the_base64_and_refuse
         protector.get_key_as_base64()
 
 
+def test_budget_refuses_a_forked_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    budget = EncryptionBudget()
+    pid = os.getpid()
+    monkeypatch.setattr(os, "getpid", lambda: pid + 1)
+    with pytest.raises(RuntimeError, match=f"made in process {pid}, and this is {pid + 1}, a fork of it"):
+        budget.consume()
+    monkeypatch.undo()
+    assert budget.count == 0
+    budget.consume()
+
+
+@pytest.mark.parametrize(("version", "error"), [(2**31, ValueError), (-(2**31) - 1, ValueError), ("1", TypeError), (1.0, TypeError), (None, TypeError),
+                                                (True, TypeError)])
+def test_pipeline_refuses_a_key_version_no_host_could_read_and_zeroes_the_dek(version: object, error: type[Exception]) -> None:
+    with pytest.raises(error, match="key_version must be"):
+        PipelineDataProtector(TestFormatProvider(), version)  # type: ignore[arg-type]
+    dek = bytearray(os.urandom(32))
+    with pytest.raises(error, match="key_version must be"):
+        PipelineDataProtector._with_dek(TestFormatProvider(), version, dek)  # type: ignore[arg-type]
+    assert dek == bytearray(32)
+
+
+def test_pipeline_refuses_text_with_an_unpaired_surrogate_without_quoting_it() -> None:
+    with pipeline() as protector:
+        with pytest.raises(ValueError, match="unpaired surrogate") as raised:
+            protector.encrypt("pass\ud800word", ID)
+        assert "pass" not in str(raised.value)
+        assert protector.encryption_count == 0
+
+
 def test_pipeline_requires_a_format_provider() -> None:
     with pytest.raises(TypeError):
         PipelineDataProtector(None, VERSION)  # type: ignore[arg-type]
@@ -1035,3 +1154,20 @@ def test_a_decrypt_that_fails_other_than_by_its_tag_still_zeroes_the_result(algo
     with pytest.raises(MemoryError):
         session.decrypt(bytes(12 + 16 + 16), result)
     assert result == bytearray(16)
+
+
+def test_pipeline_failures_are_traced_without_the_secret_identifier(spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(name: str) -> bytes:
+        raise ValueError(f"{name!r} is refused")
+
+    with pipeline() as protector:
+        monkeypatch.setattr("hkdfguard.cryptoprovider.managed._pipeline.ProtectedConfigurationPurpose.aad_for", refuse)
+        with pytest.raises(ValueError, match="Orders:Db"):
+            protector.encrypt("x", "Orders:Db")
+        with pytest.raises(ValueError, match="Orders:Db"):
+            protector.decrypt("enc::v1::AAAA", "Orders:Db", bytearray(8))
+
+    for name in (SpanNames.DataProtection.PROTECTOR_ENCRYPT, SpanNames.DataProtection.PROTECTOR_DECRYPT):
+        (span,) = finished(spans, name)
+        assert span.status.description == "'[redacted]' is refused"
+        assert "Orders:Db" not in span.to_json()

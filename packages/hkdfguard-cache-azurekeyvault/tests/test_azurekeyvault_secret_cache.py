@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -19,7 +20,7 @@ import pytest
 import requests
 import urllib3
 from azure.core.credentials import AccessToken
-from azure.core.exceptions import ClientAuthenticationError, HttpResponseError
+from azure.core.exceptions import ClientAuthenticationError, HttpResponseError, ServiceRequestError
 from azure.core.pipeline import Pipeline, PipelineRequest, PipelineResponse
 from azure.core.pipeline.policies import RetryPolicy, SansIOHTTPPolicy
 from azure.core.pipeline.transport import RequestsTransport
@@ -29,7 +30,7 @@ from azure.keyvault.secrets import KeyVaultSecret, SecretClient
 from hkdfguard.abstractions import AeadAlgorithm, CryptographicError, KeyRing, ProtectedReadOnlyCache
 from hkdfguard.cache import InvalidSecretDataError, ProtectedCache, ProtectedCacheCollection, RemoteSecretCache, SecretNameMatching, SecretValueSink
 from hkdfguard.cache.azurekeyvault import AzureKeyVaultSecretCache
-from hkdfguard.cache.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
+from hkdfguard.cache.azurekeyvault._capture import CAPTURE_OPTION, MAX_ERROR_BODY_LENGTH, Capture, SecretCapturePolicy
 from hkdfguard.cryptoprovider.managed import InMemoryCryptoProvider
 from hkdfguard.dataencryptionkey import DataEncryptionKey, DefaultFormatProvider
 from hkdfguard.dataencryptionkey import KeyRing as DefaultKeyRing
@@ -40,7 +41,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from requests.adapters import BaseAdapter
+from requests.adapters import BaseAdapter, HTTPAdapter
 
 VAULT = "https://hkdfguard-test.vault.azure.net"
 TOKEN = "stub-token"
@@ -89,6 +90,17 @@ class Credential:
         return AccessToken(TOKEN, int(time.time()) + 3600)
 
 
+class CountingBody(io.BytesIO):
+    """A response body that counts the bytes read from it."""
+
+    taken = 0
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        data = super().read(size)
+        self.taken += len(data)
+        return data
+
+
 class SecretsHttpStub(BaseAdapter):
     """Key Vault's secrets endpoint over HTTP, as the Azure SDK's requests transport reaches it, behind
     a real SecretClient with no network: a request without a bearer token gets Key Vault's 401
@@ -122,6 +134,8 @@ class SecretsHttpStub(BaseAdapter):
         self.raw_body: str | None = None
         # The status raw_body is answered with.
         self.raw_status = 200
+        # The body of the last response, which counts what was read of it.
+        self.last_body = CountingBody()
         # Runs inside every authorized Get Secret before it answers, e.g. to hold it open.
         self.on_get: Callable[[str], None] | None = None
         # Hands every body over already read, whatever the request asks.
@@ -200,7 +214,8 @@ class SecretsHttpStub(BaseAdapter):
         response.status_code = status
         response.reason = "Stub"
         response.headers.update(all_headers)
-        response.raw = urllib3.HTTPResponse(body=io.BytesIO(content), headers=all_headers, status=status, preload_content=False, decode_content=False)
+        self.last_body = CountingBody(content)
+        response.raw = urllib3.HTTPResponse(body=self.last_body, headers=all_headers, status=status, preload_content=False, decode_content=False)
         if not stream or self.always_buffer:
             # As requests does without stream: the body read (and decompressed) into content.
             response._content = response.raw.read(decode_content=True)
@@ -461,8 +476,17 @@ def test_names_differing_in_case_are_one_entry_and_one_fetch(vault: SecretsHttpS
     assert vault.gets == ["db-password"]
 
 
-def test_a_missing_secret_returns_zero_and_is_looked_up_again_until_it_exists(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
+def test_a_missing_secret_returns_zero_and_is_remembered_for_a_while(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
     cache = create(vault, ring)
+
+    assert cache.decrypt("later", bytearray(16)) == 0
+    vault.set("later", "now here")
+    assert cache.decrypt("later", bytearray(16)) == 0
+    assert len(vault.gets) == 1
+
+
+def test_a_missing_secret_is_looked_up_again_until_it_exists_when_misses_arent_remembered(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
+    cache = AzureKeyVaultSecretCache(VAULT, Credential(), ring, client_options=vault.client_options(), miss_lifetime=timedelta(0))
 
     assert cache.decrypt("later", bytearray(16)) == 0
     assert cache.find_max_decrypted_length("later") is None
@@ -533,16 +557,20 @@ def test_a_retried_attempt_is_captured_once_it_succeeds(vault: SecretsHttpStub, 
     assert '"value": ""' in body
 
 
-@pytest.mark.parametrize(("status", "body", "kept"), [
+@pytest.mark.parametrize(("status", "body"), [
     # A hostile endpoint's success that isn't 200, carrying the secret.
-    (203, '{"value":"s3cret-leak","id":"x"}', '"value":""'),
-    (500, '{"value":"s3cret-leak","error":{"code":"Boom","message":"broken"}}', "broken"),
-    # Not a JSON object, so it can't be redacted: dropped whole.
-    (500, "s3cret-leak in plain text", ""),
-    (502, '{"value":"s3cret-leak","value":"again"}', ""),
+    (203, '{"value":"s3cret-leak","id":"x"}'),
+    # Anything but Key Vault's error alone, however it is dressed.
+    (500, '{"value":"s3cret-leak","error":{"code":"Boom","message":"broken"}}'),
+    (500, '{"error":{"code":"Boom"},"nested":{"value":"s3cret-leak"}}'),
+    (500, '{"error":"s3cret-leak"}'),
+    (500, '{"error":{"code":"s3cret-leak"}} trailing'),
+    (500, '["s3cret-leak"]'),
+    (500, "s3cret-leak in plain text"),
+    (502, '{"value":"s3cret-leak","value":"again"}'),
 ])
 def test_a_refusal_carrying_a_value_never_puts_it_in_the_error(vault: SecretsHttpStub, ring: DefaultKeyRing, caplog: pytest.LogCaptureFixture,
-                                                              status: int, body: str, kept: str) -> None:
+                                                              status: int, body: str) -> None:
     # azure-core's HttpResponseError quotes the body, and the cache logs the error.
     cache = create(vault, ring)
     vault.raw_body = body
@@ -550,8 +578,54 @@ def test_a_refusal_carrying_a_value_never_puts_it_in_the_error(vault: SecretsHtt
     with caplog.at_level(logging.DEBUG), pytest.raises(HttpResponseError) as raised:
         cache.decrypt("item", bytearray(16))
     assert "s3cret-leak" not in str(raised.value)
-    assert kept in str(raised.value)
+    assert raised.value.error is not None and raised.value.error.code == "ResponseWithheld"
+    assert f"this {status} response" in str(raised.value)
     assert not any("s3cret-leak" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("body", [
+    "<html><body><h1>404 Not Found</h1></body></html>", "", '{"message":"SecretNotFound"}',
+    '{"error":{"code":"ResourceNotFound","message":"No such host."}}'])
+def test_a_404_that_isnt_key_vaults_propagates(vault: SecretsHttpStub, ring: DefaultKeyRing, body: str) -> None:
+    cache = create(vault, ring)
+    vault.set("item", "value")
+    vault.raw_status, vault.raw_body = 404, body
+
+    with pytest.raises(HttpResponseError) as raised:
+        cache.decrypt("item", bytearray(16))
+    assert raised.value.status_code == 404
+
+    vault.raw_body = None
+    assert decrypt_string(cache, "item") == "value"
+
+
+def key_vault_error(length: int) -> str:
+    """A Key Vault error of exactly length bytes."""
+    empty = '{"error":{"code":"Boom","message":""}}'
+    return empty.replace('""', f'"{"m" * (length - len(empty))}"')
+
+
+def test_an_error_body_is_read_no_further_than_the_limit(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
+    cache = create(vault, ring)
+    vault.raw_status, vault.raw_body = 500, key_vault_error(8 * 1024 * 1024)
+    with pytest.raises(HttpResponseError) as raised:
+        cache.decrypt("item", bytearray(16))
+
+    assert raised.value.error is not None and raised.value.error.code == "ResponseWithheld"
+    # The transport reads in blocks, so up to one more of those.
+    assert MAX_ERROR_BODY_LENGTH < vault.last_body.taken <= 2 * MAX_ERROR_BODY_LENGTH
+
+
+@pytest.mark.parametrize("always_buffer", [False, True])
+@pytest.mark.parametrize(("extra", "code"), [(0, "Boom"), (1, "ResponseWithheld")])
+def test_an_error_body_up_to_the_limit_is_left_for_the_client(vault: SecretsHttpStub, ring: DefaultKeyRing, always_buffer: bool,
+                                                             extra: int, code: str) -> None:
+    cache = create(vault, ring)
+    vault.always_buffer = always_buffer
+    vault.raw_status, vault.raw_body = 500, key_vault_error(MAX_ERROR_BODY_LENGTH + extra)
+    with pytest.raises(HttpResponseError) as raised:
+        cache.decrypt("item", bytearray(16))
+    assert raised.value.error is not None and raised.value.error.code == code
 
 
 def test_key_vaults_own_error_is_left_for_the_client(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:
@@ -758,6 +832,27 @@ def test_client_options_that_would_reach_a_body_before_the_capture_or_bypass_it_
                                                                                            option: str) -> None:
     with pytest.raises(ValueError, match=f"must not set {option}"):
         AzureKeyVaultSecretCache(VAULT, Credential(), ring, client_options=vault.client_options(**{option: object()}))
+
+
+def test_the_environments_proxy_and_certificates_are_used_only_when_asked_for(ring: DefaultKeyRing, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Whoever sets the environment could otherwise put their own host between the process and the vault.
+    for variable in ("HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(variable, "http://proxy.example:3128")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", __file__)
+    for variable in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(variable, raising=False)
+    sent: list[tuple[str | None, object]] = []
+
+    def send(adapter: HTTPAdapter, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        sent.append((kwargs["proxies"].get("https"), kwargs["verify"]))
+        raise requests.ConnectionError("not sent")
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    for options in ({}, {"use_env_settings": True}, {"proxies": {"https": "http://chosen.example:3128"}}):
+        with (AzureKeyVaultSecretCache(VAULT, Credential(), ring, client_options={"retry_total": 0, **options}) as cache,
+              pytest.raises(ServiceRequestError)):
+            cache.decrypt("item", bytearray(16))
+    assert sent == [(None, True), ("http://proxy.example:3128", __file__), ("http://chosen.example:3128", True)]
 
 
 def test_a_per_retry_policy_of_the_applications_sees_only_the_redacted_body(vault: SecretsHttpStub, ring: DefaultKeyRing) -> None:

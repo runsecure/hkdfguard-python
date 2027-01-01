@@ -309,7 +309,7 @@ def test_a_failed_write_logs_operation_failed_with_the_exception(ring: DefaultKe
     assert len(errors) == 4
     for error in errors:
         assert getattr(error, HkdfGuardLog.EVENT_ID_KEY) == HkdfGuardEventId.OPERATION_FAILED
-        assert error.exc_info is not None and isinstance(error.exc_info[1], ValueError)
+        assert error.exc_info is not None and error.exc_info[0] is not None and error.exc_info[0].__name__ == "ValueError"
 
 
 def test_writes_count_toward_the_operations_counter_tagged_with_operation_and_result(ring: DefaultKeyRing) -> None:

@@ -1,7 +1,9 @@
 """Files only this account can read, for the moment Python's ``ssl`` module needs a path: a new
 directory under the temporary folder - mode 0700 on Unix, an owner-only protected DACL on Windows -
 holding files written 0600, all deleted when the block ends, however it ends. Only ciphertext and
-what isn't secret is ever written into one: a key is encrypted before it is written."""
+what isn't secret is ever written into one: a key is encrypted before it is written. The temporary
+folder comes from the environment (``TMPDIR``, ``TEMP``), so it is checked first: in one that others
+could change, they could swap the files for their own between the write and ``ssl``'s read."""
 
 from __future__ import annotations
 
@@ -11,6 +13,8 @@ import secrets
 import sys
 import tempfile
 from collections.abc import Buffer, Iterator
+
+from hkdfguard.securefile import verify_private_parent
 
 _created: list[str] = []  # the directories made and not yet removed, for the tests to check none is left behind
 
@@ -49,8 +53,17 @@ class PrivateDirectory:
 
 @contextlib.contextmanager
 def private_directory() -> Iterator[PrivateDirectory]:
-    """A new directory only this account can open, removed with everything in it at the end."""
+    """A new directory only this account can open, removed with everything in it at the end.
+
+    :raises PermissionError: someone else could rename or remove what is in the temporary folder, as in
+        a world-writable one without the sticky bit
+    """
     parent = tempfile.gettempdir()
+    try:
+        verify_private_parent(os.path.join(parent, "hkdfguard"))
+    except PermissionError as error:
+        raise PermissionError(f"The temporary folder can't be used: {error} Set TMPDIR (TEMP on Windows) to a folder only this user can "
+                              "change.") from error
     if sys.platform == "win32":
         from hkdfguard.options.certificate import _win32  # noqa: PLC0415
 

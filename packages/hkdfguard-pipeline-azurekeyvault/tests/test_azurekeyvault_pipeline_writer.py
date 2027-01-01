@@ -17,7 +17,7 @@ import pytest
 import requests
 import urllib3
 from azure.core.credentials import AccessToken
-from azure.core.exceptions import HttpResponseError
+from azure.core.exceptions import HttpResponseError, ServiceRequestError
 from azure.core.pipeline import PipelineRequest, PipelineResponse
 from azure.core.pipeline.policies import SansIOHTTPPolicy
 from azure.core.pipeline.transport import RequestsTransport
@@ -27,9 +27,9 @@ from hkdfguard import abstractions
 from hkdfguard.abstractions import CryptographicError, KeyNotFoundError, PipelineDataProtector
 from hkdfguard.cache import InvalidSecretDataError
 from hkdfguard.pipeline.azurekeyvault import AzureKeyVaultSecretPipelineWriter
-from hkdfguard.pipeline.azurekeyvault._capture import CAPTURE_OPTION
+from hkdfguard.pipeline.azurekeyvault._capture import CAPTURE_OPTION, MAX_ERROR_BODY_LENGTH
 from pipeline_test_support import SecretPipelineWriterContract
-from requests.adapters import BaseAdapter
+from requests.adapters import BaseAdapter, HTTPAdapter
 
 VAULT = "https://hkdfguard-test.vault.azure.net"
 TOKEN = "stub-token"
@@ -42,6 +42,17 @@ class Credential:
 
     def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
         return AccessToken(TOKEN, int(time.time()) + 3600)
+
+
+class CountingBody(io.BytesIO):
+    """A response body that counts the bytes read from it."""
+
+    taken = 0
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        data = super().read(size)
+        self.taken += len(data)
+        return data
 
 
 class SecretsHttpStub(BaseAdapter):
@@ -75,6 +86,8 @@ class SecretsHttpStub(BaseAdapter):
         self.raw_body: str | None = None
         # The status raw_body is answered with.
         self.raw_status = 200
+        # The body of the last response, which counts what was read of it.
+        self.last_body = CountingBody()
         # Compresses every 200 body with gzip, when the request accepts it.
         self.gzip = False
         self._lock = threading.Lock()
@@ -140,7 +153,8 @@ class SecretsHttpStub(BaseAdapter):
         response.status_code = status
         response.reason = "Stub"
         response.headers.update(all_headers)
-        response.raw = urllib3.HTTPResponse(body=io.BytesIO(content), headers=all_headers, status=status, preload_content=False, decode_content=False)
+        self.last_body = CountingBody(content)
+        response.raw = urllib3.HTTPResponse(body=self.last_body, headers=all_headers, status=status, preload_content=False, decode_content=False)
         if not stream:
             # As requests does without stream: the body read (and decompressed) into content.
             response._content = response.raw.read(decode_content=True)
@@ -285,6 +299,26 @@ class TestAzureKeyVaultSecretPipelineWriter(SecretPipelineWriterContract):
         assert not writer.is_valid_secret_name("")
         assert not writer.is_valid_secret_name(None)
 
+    def test_the_environments_proxy_and_certificates_are_used_only_when_asked_for(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Whoever sets the environment could otherwise put their own host between the pipeline and the vault.
+        for variable in ("HTTPS_PROXY", "https_proxy"):
+            monkeypatch.setenv(variable, "http://proxy.example:3128")
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", __file__)
+        for variable in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(variable, raising=False)
+        sent: list[tuple[str | None, object]] = []
+
+        def send(adapter: HTTPAdapter, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+            sent.append((kwargs["proxies"].get("https"), kwargs["verify"]))
+            raise requests.ConnectionError("not sent")
+
+        monkeypatch.setattr(HTTPAdapter, "send", send)
+        for options in ({}, {"use_env_settings": True}, {"proxies": {"https": "http://chosen.example:3128"}}):
+            with (AzureKeyVaultSecretPipelineWriter(VAULT, Credential(), self.protector, ["Item"], client_options={"retry_total": 0, **options}) as writer,
+                  pytest.raises(ServiceRequestError)):
+                writer.pull_secrets()
+        assert sent == [(None, True), ("http://proxy.example:3128", __file__), ("http://chosen.example:3128", True)]
+
     def test_the_constructor_checks_the_vault_credential_and_options(self) -> None:
         with pytest.raises(TypeError):
             AzureKeyVaultSecretPipelineWriter(None, Credential(), self.protector, ["Item"])  # type: ignore[arg-type]
@@ -306,21 +340,49 @@ class TestAzureKeyVaultSecretPipelineWriter(SecretPipelineWriterContract):
         with AzureKeyVaultSecretPipelineWriter(VAULT, Credential(), self.protector, ["Item"]):
             pass
 
-    @pytest.mark.parametrize(("status", "body", "kept"), [
+    @pytest.mark.parametrize(("status", "body"), [
         # A hostile endpoint's success that isn't 200, carrying the secret.
-        (203, '{"value":"s3cret-leak","id":"x"}', '"value":""'),
-        (500, '{"value":"s3cret-leak","error":{"code":"Boom","message":"broken"}}', "broken"),
-        # Not a JSON object, so it can't be redacted: dropped whole.
-        (500, "s3cret-leak in plain text", ""),
-        (502, '{"value":"s3cret-leak","value":"again"}', ""),
+        (203, '{"value":"s3cret-leak","id":"x"}'),
+        # Anything but Key Vault's error alone, however it is dressed.
+        (500, '{"value":"s3cret-leak","error":{"code":"Boom","message":"broken"}}'),
+        (500, '{"error":{"code":"Boom"},"nested":{"value":"s3cret-leak"}}'),
+        (500, '{"error":"s3cret-leak"}'),
+        (500, '{"error":{"code":"s3cret-leak"}} trailing'),
+        (500, '["s3cret-leak"]'),
+        (500, "s3cret-leak in plain text"),
+        (502, '{"value":"s3cret-leak","value":"again"}'),
     ])
-    def test_a_refusal_carrying_a_value_never_puts_it_in_the_error(self, status: int, body: str, kept: str) -> None:
+    def test_a_refusal_carrying_a_value_never_puts_it_in_the_error(self, status: int, body: str) -> None:
         self.vault.raw_body = body
         self.vault.raw_status = status
         with self.create(self.protector, ["Item"]) as writer, pytest.raises(HttpResponseError) as raised:
             writer.pull_secrets()
         assert "s3cret-leak" not in str(raised.value)
-        assert kept in str(raised.value)
+        assert raised.value.error is not None and raised.value.error.code == "ResponseWithheld"
+        assert f"this {status} response" in str(raised.value)
+
+    def test_an_error_body_is_read_no_further_than_the_limit(self) -> None:
+        self.vault.raw_body = json.dumps({"error": {"code": "Boom", "message": "m" * (8 * 1024 * 1024)}})
+        self.vault.raw_status = 500
+        with self.create(self.protector, ["Item"]) as writer, pytest.raises(HttpResponseError) as raised:
+            writer.pull_secrets()
+        assert raised.value.error is not None and raised.value.error.code == "ResponseWithheld"
+        # The transport reads in blocks, so up to one more of those.
+        assert MAX_ERROR_BODY_LENGTH < self.vault.last_body.taken <= 2 * MAX_ERROR_BODY_LENGTH
+
+    def test_key_vaults_own_error_is_left_for_the_client(self) -> None:
+        self.vault.fail_with = 403
+        with self.create(self.protector, ["Item"]) as writer, pytest.raises(HttpResponseError, match="Forbidden from the stub vault"):
+            writer.pull_secrets()
+
+    @pytest.mark.parametrize("body", [
+        "<html><body><h1>404 Not Found</h1></body></html>", "", '{"message":"SecretNotFound"}',
+        '{"error":{"code":"ResourceNotFound","message":"No such host."}}'])
+    def test_a_404_that_isnt_key_vaults_is_a_failure(self, body: str) -> None:
+        self.vault.raw_status, self.vault.raw_body = 404, body
+        with self.create(self.protector, ["Item"]) as writer, pytest.raises(HttpResponseError) as raised:
+            writer.pull_secrets()
+        assert raised.value.status_code == 404
 
     def test_the_applications_per_retry_policies_see_only_the_redacted_body(self) -> None:
         seen: list[str] = []

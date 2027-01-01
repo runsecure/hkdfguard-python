@@ -259,7 +259,7 @@ def test_set_remaining_raises_once_the_deadline_has_passed() -> None:
 def test_an_http_address_connects_in_the_clear_and_https_over_the_default_context() -> None:
     plain = VaultConnector(False, "127.0.0.1", 8200, timedelta(seconds=3))
     connection = plain.connect()
-    assert type(connection) is http.client.HTTPConnection
+    assert isinstance(connection, http.client.HTTPConnection) and not isinstance(connection, http.client.HTTPSConnection)
     assert connection.timeout == 3
     assert plain.ssl_context is None
 

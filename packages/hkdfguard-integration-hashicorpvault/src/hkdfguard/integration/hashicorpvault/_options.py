@@ -13,9 +13,10 @@ from email.message import Message
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
-from hkdfguard.abstractions import DataProtector
+from hkdfguard.abstractions import DataProtector, KeyRing
 from hkdfguard.integration.hashicorpvault._connection import is_valid_token
 from hkdfguard.integration.hashicorpvault._duration import parse_go_duration
+from hkdfguard.integration.hashicorpvault._log import certificate_authorities_from_environment
 from hkdfguard.integration.hashicorpvault._replication import ReplicationForwardingMode
 from hkdfguard.integration.hashicorpvault._retry import VaultRateLimiter, VaultRetryOptions
 from hkdfguard.integration.hashicorpvault._token_provider import StaticVaultToken, VaultTokenProvider
@@ -94,9 +95,14 @@ class VaultClientOptions:
     allow_unencrypted_http: bool = False
     """Allows an http address that isn't loopback, and redirects to one. Off: the token would cross
     the network in the clear."""
+    require_https: bool = False
+    """Refuses an http address, and redirects to one, even on loopback. Can't be combined with
+    :attr:`allow_unencrypted_http`."""
     ssl_context: ssl.SSLContext | None = None
     """The TLS settings to connect with, e.g. a context of your own; can't be combined with
-    :attr:`tls`. ``None`` (the default) for one :attr:`tls` makes - or ``ssl.create_default_context()``.
+    :attr:`tls`. ``None`` (the default) for one :attr:`tls` makes, or one trusting the system's roots.
+    Refused if it logs its keys (``keylog_filename``, which ``ssl.create_default_context`` sets from
+    SSLKEYLOGFILE): whoever reads that file can decrypt every token and secret.
     Used as given, not copied: each request connects with it, so a later change to it applies to the
     next request."""
     request_timeout: timedelta = timedelta(seconds=60)
@@ -134,7 +140,8 @@ class VaultClientOptions:
 
     @staticmethod
     def from_environment(token_protector: DataProtector | None = None, environ: Mapping[str, str] | None = None,  # noqa: PLR0912, PLR0915 - one per variable
-                         *, tls_file_trust: KeyFileTrust | None = None) -> VaultClientOptions:
+                         *, tls_file_trust: KeyFileTrust | None = None, key_ring: KeyRing | None = None,
+                         allow_insecure_from_environment: bool = False, allow_ca_from_environment: bool = False) -> VaultClientOptions:
         """Options from the environment variables vault-client-go reads, over the defaults:
 
         - VAULT_ADDR, VAULT_AGENT_ADDR - :attr:`address` (VAULT_AGENT_ADDR wins if both are set)
@@ -144,7 +151,11 @@ class VaultClientOptions:
         - VAULT_TOKEN - :attr:`token`, protected with ``token_protector``; ignored without one
         - VAULT_NAMESPACE - :attr:`namespace`
         - VAULT_SKIP_VERIFY, VAULT_CACERT, VAULT_CACERT_BYTES, VAULT_CAPATH, VAULT_CLIENT_CERT,
-          VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - :attr:`tls`
+          VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - :attr:`tls`. VAULT_SKIP_VERIFY turning
+          verification off is refused unless ``allow_insecure_from_environment`` is true: unlike
+          vault-client-go, a variable alone never turns off the check that the server is Vault. Nor
+          does one decide who signs Vault's certificate: VAULT_CACERT, VAULT_CACERT_BYTES and
+          VAULT_CAPATH are refused unless ``allow_ca_from_environment`` is true
         - VAULT_RETRY_WAIT_MIN, VAULT_RETRY_WAIT_MAX, VAULT_MAX_RETRIES - :attr:`retry`
 
         :param token_protector: the protector the client will be given, to protect VAULT_TOKEN with;
@@ -153,9 +164,23 @@ class VaultClientOptions:
         :param tls_file_trust: who besides administrators may have written the files VAULT_CACERT,
             VAULT_CAPATH, VAULT_CLIENT_CERT and VAULT_CLIENT_KEY name (:attr:`VaultTlsOptions.file_trust`);
             ``None`` for administrators only
-        :raises ValueError: a variable is set to a value that isn't one
-        :raises TypeError: ``tls_file_trust`` isn't a KeyFileTrust
+        :param key_ring: the ring ``token_protector`` is on, to keep VAULT_TOKEN encrypted under its
+            current key as it rotates (:meth:`StaticVaultToken.keep_current`); ``None`` to protect it
+            once, which with a ring that retires keys lasts only as long as the current key
+        :param allow_insecure_from_environment: ``True`` to let VAULT_SKIP_VERIFY turn TLS certificate
+            verification off - for development only
+        :param allow_ca_from_environment: ``True`` to let VAULT_CACERT, VAULT_CACERT_BYTES and
+            VAULT_CAPATH choose the certificates Vault's must chain to, and SSL_CERT_FILE and
+            SSL_CERT_DIR replace the system's (:attr:`VaultTlsOptions.allow_environment_trust_store`);
+            each one used is logged
+        :raises ValueError: a variable is set to a value that isn't one, VAULT_SKIP_VERIFY is true
+            without ``allow_insecure_from_environment``, or VAULT_CACERT, VAULT_CACERT_BYTES or
+            VAULT_CAPATH is set without ``allow_ca_from_environment``
+        :raises TypeError: ``tls_file_trust`` isn't a KeyFileTrust, or ``key_ring`` is given without
+            ``token_protector``
         """
+        if key_ring is not None and token_protector is None:
+            raise TypeError("token_protector must not be None when key_ring is given.")
         if tls_file_trust is not None and not isinstance(tls_file_trust, KeyFileTrust):
             raise TypeError("tls_file_trust must be a KeyFileTrust.")
         variables = os.environ if environ is None else environ
@@ -188,12 +213,25 @@ class VaultClientOptions:
         if token is not None:
             if not is_valid_token(token.encode("utf-8", "surrogatepass")):
                 raise ValueError("VAULT_TOKEN isn't a token: printable ASCII, with no spaces.")
-            settings["token"] = StaticVaultToken.protect(token_protector, token)  # type: ignore[arg-type]  # checked above
+            settings["token"] = StaticVaultToken.protect(token_protector, token, key_ring)  # type: ignore[arg-type]  # checked above
 
         tls: dict[str, Any] = {}
         skip_verify = value("VAULT_SKIP_VERIFY")
         if skip_verify is not None:
             tls["insecure_skip_verify"] = _parse("VAULT_SKIP_VERIFY", skip_verify, parse_go_bool)
+            if tls["insecure_skip_verify"] and allow_insecure_from_environment is not True:
+                raise ValueError("VAULT_SKIP_VERIFY turns off the check that the server is Vault, and is taken from the environment only with "
+                                 "from_environment's allow_insecure_from_environment argument - for development only. Unset it, or set it to "
+                                 "false.")
+        ca_variables = [name for name in ("VAULT_CACERT", "VAULT_CACERT_BYTES", "VAULT_CAPATH") if value(name) is not None]
+        if ca_variables and allow_ca_from_environment is not True:
+            raise ValueError(f"{', '.join(ca_variables)} would replace the certificate authorities trusted to say a server is Vault, and is taken "
+                             "from the environment only with from_environment's allow_ca_from_environment argument. Unset it, or give the "
+                             "certificates in VaultTlsOptions.")
+        if ca_variables:
+            certificate_authorities_from_environment(ca_variables)
+        if allow_ca_from_environment is True and any(value(name) is not None for name in ("SSL_CERT_FILE", "SSL_CERT_DIR")):
+            tls["allow_environment_trust_store"] = True
         for variable, option in (("VAULT_CACERT", "server_certificate_file"), ("VAULT_CAPATH", "server_certificate_directory"),
                                  ("VAULT_CLIENT_CERT", "client_certificate_file"), ("VAULT_CLIENT_KEY", "client_certificate_key_file")):
             path = value(variable)
@@ -254,6 +292,11 @@ class VaultRequestOptions:
     mount_path: str | None = None
     """Where the auth method or secrets engine is mounted, instead of its default - for the
     generated methods; leading and trailing '/' are ignored."""
+    allow_reserved_mount_segments: bool = False
+    """Whether a secrets engine's :attr:`mount_path` may hold ``sys``, ``auth`` or ``identity`` after its
+    first segment, as in ``"team/sys"``: for an engine really mounted there. Off, since under Vault
+    Enterprise and HCP Vault ``"admin/sys"`` is namespace admin's sys API. A first segment of ``sys``,
+    ``auth`` or ``identity`` is still refused regardless. It also lets a KV version 1 path hold one."""
     query_parameters: Sequence[tuple[str, str]] = ()
     """Query parameters to add to the request; meant for the generic read, read_raw, list and delete."""
     replication_forwarding_mode: ReplicationForwardingMode = ReplicationForwardingMode.NONE

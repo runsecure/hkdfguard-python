@@ -174,12 +174,23 @@ def test_an_operation_overrides_a_path_parameter_and_its_first_2xx_response_type
     assert "VaultResponse[ThingReadResponse]" in api and "ThingReadResponse.from_json" in api
     # Long, the expression is wrapped: compare it without its layout.
     flat = " ".join(api.split()).replace("( ", "(").replace(" )", ")")
-    assert ('request_path = ("/v1/" + _client.escape_path_segment(_client.mount_path_or(options, "secret")) + "/things/" + '
+    assert ('request_path = ("/v1/" + _client.escape_path_segment(_client.secrets_mount_path_or(options, "secret")) + "/things/" + '
             "_client.escape_path_segment(name))") in flat
     schema = files["schema.py"]
     assert "when: datetime | None = None" in schema and "tags: list[str] | None = None" in schema
     assert "extra: dict[str, JsonValue] | None = None" in schema
     assert 'when=json.member("when").read_datetime()' in schema and 'tags=json.member("tags").read_list(JsonValue.read_str)' in schema
+
+
+def test_a_path_straight_after_an_engines_mount_path_is_checked_and_an_auth_methods_mount_isnt() -> None:
+    parameter = {"name": "path", "in": "path", "schema": {"type": "string"}}
+    files = generator.generate(spec({
+        "/{kv_mount_path}/{path}": {"parameters": [_MOUNT, parameter], "get": operation("kv-read")},
+        "/auth/{kv_mount_path}/{path}": {"parameters": [_MOUNT, parameter], "post": operation("app-login", tag="auth")},
+    }, {}), None)
+    secrets, auth = (" ".join(files[name].split()).replace("( ", "(") for name in ("_secrets_api.py", "_auth_api.py"))
+    assert '_client.secrets_mount_path_or(options, "secret")' in secrets and "_client.escape_secret_path(path, options)" in secrets
+    assert '_client.mount_path_or(options, "secret")' in auth and "_client.escape_path_segment(path)" in auth
 
 
 def test_names_are_python_and_kept_clear_of_each_other() -> None:

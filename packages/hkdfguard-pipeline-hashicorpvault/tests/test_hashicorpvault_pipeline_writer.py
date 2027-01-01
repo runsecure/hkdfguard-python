@@ -247,7 +247,7 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
                                                options=HashiCorpVaultPipelineOptions(tls=VaultTlsOptions(insecure_skip_verify=True))).close()
         warnings = [record for record in caplog.records if "isn't verified" in record.getMessage()]
         assert len(warnings) == 1
-        assert getattr(warnings[0], "event_id", None) == 3
+        assert getattr(warnings[0], "event.id", None) == 3
 
     def test_every_read_sends_the_token_and_no_namespace(self) -> None:
         self.vault.set_data("myapp/db", {"username": "app"})
@@ -265,7 +265,7 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
             writer.pull_secrets()
         assert self.vault.namespaces == ["team-a/prod"]
 
-    def test_a_deleted_latest_version_or_a_body_without_data_is_missing(self) -> None:
+    def test_a_deleted_latest_version_or_metadata_without_data_is_missing(self) -> None:
         self.vault.set_deleted("gone")
         with self.create(self.protector, ["gone"]) as writer:
             with pytest.raises(KeyNotFoundError):
@@ -329,13 +329,23 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
             writer.pull_secrets()
         assert len(self.vault.reads) == 1 + HashiCorpVaultPipelineOptions.MIN_RETRY_COUNT
 
-    @pytest.mark.parametrize("body", ["[]", "", '{"data":'])
+    @pytest.mark.parametrize("body", ["[]", "", '{"data":', "{}", '{"data":null}', '{"data":{"data":{"value":"v"}}}'])
     def test_a_success_that_isnt_vaults_json_is_refused(self, body: str) -> None:
         self.vault.answer = Answer(200, body)
         with self.create(self.protector, ["item"]) as writer:
             with pytest.raises(InvalidSecretDataError):
                 writer.pull_secrets()
             assert len(writer.protected_secrets) == 0
+
+    def test_a_kv_version_1_success_without_data_is_refused(self) -> None:
+        vault = FakeVault(kv_version=VaultKvVersion.V1)
+        try:
+            vault.answer = Answer(200, '{"data":null}')
+            with self.create(self.protector, ["item"], HashiCorpVaultPipelineOptions(kv_version=VaultKvVersion.V1), vault) as writer:
+                with pytest.raises(InvalidSecretDataError, match="has no 'data' object"):
+                    writer.pull_secrets()
+        finally:
+            vault.close()
 
     @pytest.mark.parametrize("token", [b"", b"has space", b"\x01"])
     def test_a_token_source_supplying_no_token_fails_the_pull_without_a_read(self, token: bytes) -> None:
@@ -392,6 +402,25 @@ class TestHashiCorpVaultSecretPipelineWriter(SecretPipelineWriterContract):
         assert writer.is_valid_secret_name("a" * writer.MAX_SECRET_NAME_LENGTH)
         assert not writer.is_valid_secret_name("a" * (writer.MAX_SECRET_NAME_LENGTH + 1))
         assert not writer.is_valid_secret_name(None)
+
+    def test_loopback_http_is_refused_when_https_is_required(self) -> None:
+        with pytest.raises(ValueError, match="https"):
+            self.create(self.protector, ["item"], HashiCorpVaultPipelineOptions(require_https=True))
+
+    def test_a_path_that_could_be_vaults_own_api_is_refused(self) -> None:
+        for mount_path in ("sys", "auth/token", "identity"):
+            with pytest.raises(ValueError, match="Vault's own API"):
+                self.create(self.protector, ["item"], HashiCorpVaultPipelineOptions(mount_path=mount_path, allow_reserved_mount_segments=True))
+        with pytest.raises(ValueError, match="allow_reserved_mount_segments"):
+            self.create(self.protector, ["item"], HashiCorpVaultPipelineOptions(mount_path="team/sys"))
+
+        # Version 1 puts a secret's path straight after the mount path; version 2 has "data" between them.
+        first = HashiCorpVaultPipelineOptions(kv_version=VaultKvVersion.V1, mount_path="team")
+        for name in ("sys/config", "app/auth/x#key"):
+            with pytest.raises(ValueError, match="allow_reserved_mount_segments"):
+                self.create(self.protector, ["item", name], first)
+            self.create(self.protector, ["item", name], replace(first, allow_reserved_mount_segments=True)).close()
+            self.create(self.protector, ["item", name], replace(first, kv_version=VaultKvVersion.V2)).close()
 
     def test_the_constructor_checks_the_address_token_source_and_options(self) -> None:
         with pytest.raises(TypeError):

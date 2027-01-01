@@ -12,6 +12,7 @@ import dataclasses
 import errno
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from collections.abc import Mapping
 
 import pytest
 from hkdfguard.native.interop import NativeLibraryNotFoundError, _linux
-from hkdfguard.native.interop._elf import ElfDependencies
+from hkdfguard.native.interop._elf import ElfDependencies, SearchPaths
 from hkdfguard.native.interop._linux import LinuxNativeLibrary, LinuxNativeLibraryLoader
 from hkdfguard.native.interop._native import CpuArchitecture
 from hkdfguard.native.interop._unix import UnixFileStatus, UnixFileType, probe
@@ -376,6 +377,65 @@ def test_a_library_path_that_cant_be_checked_in_advance_is_refused(value: str, r
         verify_environment(standard_host(), "LD_LIBRARY_PATH", value)
 
 
+# --- The executable's DT_RPATH --------------------------------------------------------------------
+
+
+def verify_executable(executable: str, rpath: str | None, runpath: str | None = None) -> None:
+    Loader.verify_executable_search_path(executable, SearchPaths(rpath, runpath),
+                                         lambda p, kind: standard_host().resolve(p, kind, allow_missing=True))
+
+
+@pytest.mark.parametrize(("rpath", "runpath"), [
+    (None, None),
+    ("", None),
+    ("/usr/lib:/opt/missing", None),        # missing, but only root could create it
+    ("$ORIGIN/../lib", None),               # python-build-standalone's
+    ("${ORIGIN}/../lib64", None),
+    ("/home/dev/lib", "/usr/lib"),          # a DT_RUNPATH makes the linker ignore it
+    ("/home/dev/lib", ""),
+])
+def test_an_executable_search_path_of_root_controlled_folders_passes(rpath: str | None, runpath: str | None) -> None:
+    verify_executable("/usr/lib/python3", rpath, runpath)
+
+
+@pytest.mark.parametrize(("executable", "rpath", "named"), [
+    ("/usr/lib/python3", "/home/dev/lib", "/home/dev/lib"),
+    ("/usr/lib/python3", "/usr/lib:/tmp", "/tmp"),
+    ("/home/dev/python3", "$ORIGIN", "/home/dev"),
+    ("/home/dev/lib/python3", "$ORIGIN/../lib", "/home/dev/lib/../lib"),  # uv's Python, in a user's home
+])
+def test_an_executable_search_path_with_a_folder_others_can_write_is_refused(executable: str, rpath: str, named: str) -> None:
+    with pytest.raises(PermissionError, match="DT_RPATH") as error:
+        verify_executable(executable, rpath)
+    assert f"naming '{named}'" in str(error.value)
+
+
+@pytest.mark.parametrize(("rpath", "reason"), [
+    (":/usr/lib", "working directory"),
+    ("/usr/lib::/usr/lib64", "working directory"),
+    ("lib", "relative"),
+    ("/usr/$LIB", "dynamic string token"),
+    ("/usr/${PLATFORM}/lib", "dynamic string token"),
+])
+def test_an_executable_search_path_that_cant_be_checked_in_advance_is_refused(rpath: str, reason: str) -> None:
+    with pytest.raises(PermissionError, match=reason):
+        verify_executable("/usr/lib/python3", rpath)
+
+
+def test_the_origin_of_an_executable_in_the_root_folder_is_the_root_folder() -> None:
+    asked: list[str] = []
+    Loader.verify_executable_search_path("/python3", SearchPaths("$ORIGIN", None), lambda p, _: asked.append(p))
+    assert asked == ["/"]
+
+
+def test_an_executable_that_cannot_be_read_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Loader, "SELF_EXECUTABLE", "/nonexistent/exe")
+    with pytest.raises(PermissionError, match="library search path"):
+        Loader.read_executable_search_paths()
+    with pytest.raises(PermissionError, match="which executable"):
+        Loader.executable_path()
+
+
 def test_every_value_the_variable_has_had_is_checked() -> None:
     # A clean current value must not hide what the process started with.
     with pytest.raises(PermissionError):
@@ -543,7 +603,8 @@ LOAD_ADDRESS = 0x40_0000
 
 
 def elf(needed: list[str], *, with_dynamic: bool = True, with_string_table: bool = True, string_table_address_override: int | None = None,
-        needed_offset_override: int | None = None, string_table_size_adjustment: int = 0, with_string_table_size: bool = True) -> bytearray:
+        needed_offset_override: int | None = None, string_table_size_adjustment: int = 0, with_string_table_size: bool = True,
+        rpath: bytes | None = None, runpath: bytes | None = None) -> bytearray:
     """A minimal 64-bit little-endian ELF image: one PT_LOAD mapping the whole file at
     LOAD_ADDRESS, one PT_DYNAMIC, and a string table holding the given names."""
     header, phdrs = 64, 2 * 56
@@ -554,7 +615,11 @@ def elf(needed: list[str], *, with_dynamic: bool = True, with_string_table: bool
         strings += name.encode("utf-8") + b"\0"
 
     dynamic_entries: list[tuple[int, int]] = [(1, offset) for offset in offsets]
-    string_table_offset = header + phdrs + (len(needed) + 3) * 16
+    for tag, search_path in ((15, rpath), (29, runpath)):
+        if search_path is not None:
+            dynamic_entries.append((tag, needed_offset_override if needed_offset_override is not None else len(strings)))
+            strings += search_path + b"\0"
+    string_table_offset = header + phdrs + (len(dynamic_entries) + 3) * 16
     if with_string_table:
         dynamic_entries.append((5, string_table_address_override if string_table_address_override is not None
                                 else LOAD_ADDRESS + string_table_offset))
@@ -598,6 +663,38 @@ def test_an_object_with_no_dependencies_has_none() -> None:
     assert parse(elf([])) == []
     assert parse(elf([], with_string_table=False)) == []
     assert parse(elf(["ignored.so"], with_dynamic=False)) == []
+
+
+def parse_search_paths(image: bytes | bytearray) -> SearchPaths:
+    return ElfDependencies.read_search_paths_from(
+        "test.so", lambda offset, count: bytes(image[offset:offset + count]) if offset + count <= len(image) else None)
+
+
+def test_reads_the_search_paths_with_or_without_dependencies() -> None:
+    assert parse_search_paths(elf(["libc.so.6"])) == (None, None)
+    assert parse_search_paths(elf([])) == (None, None)
+    assert parse_search_paths(elf([], rpath=b"$ORIGIN/../lib")) == ("$ORIGIN/../lib", None)
+    assert parse_search_paths(elf(["libc.so.6"], rpath=b"/a", runpath=b"/b:/c")) == ("/a", "/b:/c")
+    assert parse_search_paths(elf([], runpath=b"")) == (None, "")
+    assert parse(elf(["libc.so.6"], rpath=b"/a", runpath=b"/b")) == ["libc.so.6"]
+
+
+@pytest.mark.parametrize(("reason", "image"), [
+    ("no string table", elf([], rpath=b"/a", with_string_table=False)),
+    ("its DT_RPATH runs past its string table", elf([], rpath=b"/a", needed_offset_override=4096)),
+    ("its DT_RUNPATH runs past its string table", elf([], runpath=b"/a", needed_offset_override=4096)),
+    ("its DT_RPATH isn't valid UTF-8", elf([], rpath=b"/\xff")),
+])
+def test_malformed_search_paths_are_refused(reason: str, image: bytes) -> None:
+    with pytest.raises(PermissionError, match=reason):
+        parse_search_paths(image)
+
+
+def test_a_string_table_past_a_file_offsets_range_is_refused_not_an_overflow() -> None:
+    image = elf(["x.so"], string_table_address_override=(1 << 64) - 1)
+    struct.pack_into("<Q", image, 64 + 32, (1 << 64) - 1)  # the PT_LOAD claims almost the whole address space
+    with pytest.raises(PermissionError, match="out of range"):
+        parse(image)
 
 
 def malformed_images() -> list[tuple[str, bytes | bytearray]]:
@@ -1101,6 +1198,22 @@ def test_this_processs_interpreter_is_trusted() -> None:
 
 
 @linux_only
+def test_this_processs_search_path_is_what_readelf_says_and_is_checked() -> None:
+    executable, search_paths = Loader.executable_path(), Loader.read_executable_search_paths()
+    assert os.path.samefile(executable, sys.executable)
+    if shutil.which("readelf") is not None:
+        dynamic = subprocess.run(["readelf", "-dW", executable], capture_output=True, text=True, check=True).stdout
+        for tag, value in (("RPATH", search_paths.rpath), ("RUNPATH", search_paths.runpath)):
+            said = re.search(rf"\({tag}\).*\[(.*)\]", dynamic)
+            assert (said.group(1) if said else None) == value
+
+    if search_paths.runpath is None and search_paths.rpath:
+        pytest.skip(f"this interpreter has a DT_RPATH ({search_paths.rpath}): whether it is trusted depends on where it is installed")
+    Loader.verify_executable_search_path(executable, search_paths,
+                                         lambda p, kind: Loader.resolve_trusted(p, kind, _linux.get_status_or_none, _linux.read_link, True))
+
+
+@linux_only
 def test_the_listing_of_a_system_binary_names_libc_and_passes_the_path_checks() -> None:
     paths = listing_for("/bin/sh")
 
@@ -1151,3 +1264,17 @@ def test_this_process_passes_the_check_before_loading_for_its_own_libc() -> None
     Loader.verify_before_loading(libc_in_listing(), _linux.read_initial_environment(), ElfDependencies.read_interpreter, trusted_file,
                                  _linux.list_dependencies)
 
+
+
+@linux_only
+def test_loading_refuses_a_library_that_states_an_older_version_before_mapping_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    def mapped(*_: object, **__: object) -> object:
+        raise AssertionError("the library was mapped")
+
+    monkeypatch.setattr(Loader, "_library", None)
+    monkeypatch.setattr(Loader, "choose_path", staticmethod(lambda *_: LIBRARY))
+    monkeypatch.setattr(Loader, "resolve_trusted", staticmethod(lambda path, *_, **__: path))
+    monkeypatch.setattr(ElfDependencies, "read_version_note", staticmethod(lambda _: "0.9.3"))
+    monkeypatch.setattr(ctypes, "CDLL", mapped)
+    with pytest.raises(PermissionError, match="older than the minimum"):
+        Loader.load()

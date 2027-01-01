@@ -50,7 +50,9 @@ package only reads.
   backoff), all within `timeout` (60 seconds). `pull_secrets_async` reads through a future on the
   same channel, blocking neither the event loop nor a thread; cancelling it cancels the call.
   `client_options` can point the client at any `api_endpoint`, which then receives the credentials
-  and is trusted for every secret: take it only from configuration you control.
+  and is trusted for every secret: take it only from configuration you control. google-auth fetches its
+  access tokens over connections whose TLS session keys are written to the file `SSLKEYLOGFILE` names,
+  with which captured traffic can be decrypted: never set it in production.
 
 **The payload never becomes `bytes`.** As `hkdfguard-cache-googlesecretmanager` does, the writer
 makes `AccessSecretVersion` on the client's channel with a response deserializer of its own, which

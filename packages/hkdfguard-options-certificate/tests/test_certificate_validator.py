@@ -75,7 +75,40 @@ def test_a_store_takes_a_subject_distinguished_name(subject: str) -> None:
 @pytest.mark.parametrize("subject", [None, "", "  "])
 def test_a_store_needs_a_subject(subject: str | None) -> None:
     assert valid("windows", CertificateOptions(windows=store(subject))) == [
-        'Windows.Subject is required: the certificate\'s subject distinguished name, e.g. "CN=api.example.com".']
+        'Windows.Subject is required unless Thumbprint is set: the certificate\'s subject distinguished name, e.g. "CN=api.example.com".']
+
+
+SHA1 = "A9993E364706816ABA3E25717850C26C9CD0D89D"
+
+
+@pytest.mark.parametrize("thumbprint", [
+    SHA1,
+    "a9 99 3e 36 47 06 81 6a ba 3e 25 71 78 50 c2 6c 9c d0 d8 9d",
+    "\u200eA9:99:3E:36:47:06:81:6A:BA:3E:25:71:78:50:C2:6C:9C:D0:D8:9D\u200f",
+    "\ufeffA9993E36-4706816A\tBA3E25717850C26C9CD0D89D",
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    SHA1 + " " * (256 - 40),
+])
+def test_a_thumbprint_stands_in_for_a_stores_subject_however_it_is_written(thumbprint: str) -> None:
+    assert valid("windows", CertificateOptions(windows=store(None), thumbprint=thumbprint)) == []
+    assert valid("macos", CertificateOptions(mac_os=store(None), thumbprint=thumbprint)) == []
+    assert valid("linux", CertificateOptions(file=CertificateFileOptions(path=ABSOLUTE, password_secret_name="pw"), thumbprint=thumbprint)) == []
+
+
+@pytest.mark.parametrize("thumbprint", ["", " ", "A9993E", SHA1[:-1], "G" + SHA1[1:], SHA1 + "00", "\uff21" + SHA1[1:], SHA1 + " " * (257 - 40)])
+def test_a_thumbprint_that_isnt_one_is_refused(thumbprint: str) -> None:
+    options = CertificateOptions(file=CertificateFileOptions(path=ABSOLUTE, password_secret_name="pw"), thumbprint=thumbprint)
+    assert valid("linux", options) == [
+        f"Thumbprint must be a certificate's SHA-1 (40 hex digits) or SHA-256 (64 hex digits) thumbprint, not '{thumbprint}'."]
+
+
+def test_a_blank_subject_is_refused_even_with_a_thumbprint() -> None:
+    failures = valid("windows", CertificateOptions(windows=store(" "), thumbprint=SHA1))
+    assert len(failures) == 1 and failures[0].startswith("Windows.Subject is required unless Thumbprint is set")
+
+
+def test_a_thumbprint_is_read_from_configuration() -> None:
+    assert CertificateOptions.from_mapping({"Thumbprint": "AB CD", "Windows": {}}).thumbprint == "AB CD"
 
 
 @pytest.mark.parametrize("subject", ["api.example.com", "XX=api", 'CN="unclosed', 'CN="a" b', "CN=a\\"])

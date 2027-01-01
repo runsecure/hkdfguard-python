@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import time
+import traceback
 from collections.abc import Iterator
 
 import pytest
@@ -14,6 +16,8 @@ from hkdfguard.diagnostics import (
     HkdfGuardTelemetry,
     MetricNames,
     SpanNames,
+    logged_names,
+    quotes_names,
     record_exception,
 )
 from opentelemetry.sdk.metrics import MeterProvider
@@ -188,13 +192,13 @@ def test_event_ids_match_every_port() -> None:
         "EPHEMERAL_KEY_RETIRED": 8,
         "EPHEMERAL_KEY_RETIREMENT_FAILED": 9,
         "ENCRYPTION_BUDGET_WARNING": 10,
-        "BACKGROUND_TASK_TERMINATED": 13,
         "EPHEMERAL_KEY_ROTATION_STARTED": 14,
         "NATIVE_KEY_ACCESS_SUSPENDED": 15,
         "NATIVE_KEY_ACCESS_RESUMED": 16,
         "NATIVE_ENCRYPTION_LIMIT_REACHED": 17,
         "NATIVE_KEY_ROTATION_REQUIRED": 18,
         "NATIVE_PAYLOAD_EXPIRED": 19,
+        "BACKGROUND_TASK_TERMINATED": 22,
     }
 
 
@@ -206,7 +210,8 @@ def test_background_task_terminated_writes_a_critical_entry_carrying_the_excepti
 
     record = _single(handler)
     assert record.levelno == logging.CRITICAL
-    assert _event_id(record) == 13
+    assert _event_id(record) == 22
+    assert getattr(record, "event.name") == "BackgroundTaskTerminated"
     assert record.getMessage() == ("The ephemeral key rotation stopped unexpectedly and will not run again until the process restarts. "
                                    "The current ephemeral key stays in use.")
     assert record.exc_info is not None and record.exc_info[1] is failure
@@ -225,6 +230,8 @@ def test_a_record_carries_its_event_id_as_a_plain_int() -> None:
     event_id = getattr(_single(handler), HkdfGuardLog.EVENT_ID_KEY)
     assert type(event_id) is int
     assert event_id == HkdfGuardEventId.NATIVE_KEY_ACCESS_RESUMED
+    assert getattr(_single(handler), "event.id") == 16
+    assert getattr(_single(handler), "event.name") == "NativeKeyAccessResumed"
 
 
 def test_sensitive_operation_logged_writes_a_debug_entry() -> None:
@@ -292,3 +299,111 @@ def test_entries_below_the_loggers_level_and_a_none_logger_write_nothing() -> No
     HkdfGuardLog.native_key_access_suspended(None, "K")
 
     assert handler.records == []
+
+
+# --- Redacted names -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("name", "message", "expected"), [
+    ("db-password", "Can't read DB-Password", "Can't read [redacted]"),
+    ("db-password", "arn:aws:secretsmanager:us-east-1:1:secret:db-password-AbCdEf", "arn:aws:secretsmanager:us-east-1:1:secret:[redacted]-AbCdEf"),
+    ("prod/db:x y", "GET /v1/prod%2Fdb%3Ax%20y failed", "GET /v1/[redacted] failed"),
+    ("prod/db:x y", "GET /v1/prod%2fdb:x%20y failed", "GET /v1/[redacted] failed"),
+    ("prod/db:x y", "GET /v1/prod/db%3Ax%20y failed", "GET /v1/[redacted] failed"),
+    ("prod/db:x y", "?name=prod%2Fdb%3Ax+y", "?name=[redacted]"),
+    ("prod/db", r'{"name":"prod\/db"}', '{"name":"[redacted]"}'),
+    ("a-b/c", r'{"name":"a\u002db\u002Fc"}', '{"name":"[redacted]"}'),
+    ("caf\u00e9", r'{"name":"caf\u00e9"}', '{"name":"[redacted]"}'),
+    ("key\U0001f511", r'{"name":"key\ud83d\udd11"}', '{"name":"[redacted]"}'),
+    ("a<b>&c", r'{"name":"a\u003cb\u003e\u0026c"}', '{"name":"[redacted]"}'),
+    ("a\nb\\c", f"name {'a' + chr(10) + 'b' + chr(92) + 'c'!r} is taken", "name '[redacted]' is taken"),
+    ("it's", repr("it's \"it's\""), "'[redacted] \"[redacted]\"'"),
+    ("caf\u00e9", ascii("caf\u00e9"), "'[redacted]'"),
+    ("a\x01b\x07", r'no secret "a\x01b\a"', 'no secret "[redacted]"'),
+    # Percent-encoded twice, or every character; nested quoting; HTML; other languages' escapes; mixtures.
+    ("prod/db", "GET /v1/prod%252Fdb", "GET /v1/[redacted]"),
+    ("prod/db", "GET /v1/%70%72%6f%64%2f%64%62", "GET /v1/[redacted]"),
+    ("prod/db", r'{"error":"{\"name\":\"prod\\/db\"}"}', r'{"error":"{\"name\":\"[redacted]\"}"}'),
+    ("a<b>&'c'", "<p>a&lt;b&gt;&amp;&#39;c&#x27;</p>", "<p>[redacted]</p>"),
+    ("caf\u00e9", "caf&#233; caf&#xE9; caf%C3%A9", "[redacted] [redacted] [redacted]"),
+    ("caf\u00e9", repr("caf\u00e9".encode()), "b'[redacted]'"),
+    ("caf\u00e9", r"caf\303\251 caf\u{e9} caf\U000000E9", "[redacted] [redacted] [redacted]"),
+    ("caf\u00e9", "cafe\u0301", "[redacted]"),
+    ("a b\\c", r"a%20b\\c a+b%5Cc", "[redacted] [redacted]"),
+    # Whole, in base64 with and without padding, and in hexadecimal.
+    ("db-password", "key ZGItcGFzc3dvcmQ= not found", "key [redacted]= not found"),
+    ("db-password", "key 64622D70617373776F7264 not found", "key [redacted] not found"),
+    # Nothing else goes: other escapes, and a name's characters apart.
+    ("prod/db", "prod%2Fd b%2F &#47; \\u002f", "prod%2Fd b%2F &#47; \\u002f"),
+    # One or two bytes: only as a whole token.
+    ("db", "db: no db-password, adbc or (db)", "[redacted]: no db-password, adbc or ([redacted])"),
+    ("", "nothing", "nothing"),
+])
+def test_logged_error_removes_a_name_however_it_is_quoted(name: str, message: str, expected: str) -> None:
+    assert str(HkdfGuardTelemetry.CACHE.logged_error(ValueError(message), name)) == expected
+
+
+def test_logged_error_replaces_longer_names_first() -> None:
+    assert str(HkdfGuardTelemetry.CACHE.logged_error(ValueError("app-config#key"), "app", "app-config")) == "[redacted]#key"
+
+
+def test_logged_error_shows_the_type_but_leads_back_to_nothing() -> None:
+    try:
+        try:
+            raise KeyError("secret-name")
+        except KeyError as inner:
+            raise ValueError("no secret-name") from inner
+    except ValueError as caught:
+        error = caught
+    error.add_note("secret-name")
+
+    logged = HkdfGuardTelemetry.CACHE.logged_error(error, "secret-name")
+
+    assert type(logged).__name__ == "ValueError"
+    assert logged.__cause__ is None and logged.__context__ is None and logged.__traceback__ is None
+    assert "secret-name" not in "".join(traceback.format_exception(logged))
+    assert str(error) == "no secret-name"
+
+
+@pytest.mark.usefixtures("sensitive")
+def test_logged_error_is_the_error_itself_only_while_its_own_components_sensitive_logging_is_on() -> None:
+    error = ValueError("secret-name")
+    HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.sensitive_logging_enabled = True
+    assert HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.logged_error(error, "secret-name") is error
+    assert str(HkdfGuardTelemetry.CACHE.logged_error(error, "secret-name")) == "[redacted]"
+
+    HkdfGuardTelemetry.ROOT.sensitive_logging_enabled = True
+    assert HkdfGuardTelemetry.CACHE.logged_error(error, "secret-name") is error
+
+
+def test_names_an_error_carries_are_removed_from_every_span_it_escapes(spans: InMemorySpanExporter) -> None:
+    error = quotes_names(quotes_names(ValueError("member-a, member-b, name-c"), "member-a"), "member-b")
+    with pytest.raises(ValueError, match="member-a, member-b, name-c"), HkdfGuardTelemetry.CACHE.start_span("outer"):
+        with HkdfGuardTelemetry.CACHE.start_span("inner", lambda: ["name-c"]):
+            raise error
+
+    inner, outer = spans.get_finished_spans()
+    assert inner.status.description == "[redacted], [redacted], [redacted]"
+    assert outer.status.description == "[redacted], [redacted], name-c"
+    for span in (inner, outer):
+        (event,) = span.events
+        assert event.attributes is not None and "member" not in str(dict(event.attributes))
+        assert event.attributes["exception.type"] == "ValueError"
+
+
+def test_logged_names_are_the_name_and_what_each_source_derives_from_it() -> None:
+    class Prefixing:
+        def logged_names(self, name: str) -> list[str]:
+            return [name, "prod/" + name]
+
+    assert logged_names("db", object(), Prefixing(), Prefixing()) == ["db", "prod/db"]
+
+
+@pytest.mark.parametrize("name", ["/" * 200, "a\\b" * 50, "\\" * 100, "%25" * 60])
+@pytest.mark.parametrize("filler", ["\\", "%25", "&#", "/"])
+def test_redacting_takes_no_time_to_speak_of_whatever_the_message_holds(name: str, filler: str) -> None:
+    # A message is the remote service's to choose: one that made the pattern backtrack would hold the thread.
+    message = filler * 20_000
+    started = time.perf_counter()
+    HkdfGuardTelemetry.CACHE.logged_error(ValueError(message), name)
+    assert time.perf_counter() - started < 5

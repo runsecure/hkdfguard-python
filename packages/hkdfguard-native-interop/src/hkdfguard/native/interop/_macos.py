@@ -65,15 +65,21 @@ class MacOsNativeLibraryLoader:
     """Loads the macOS native library from one of its two install locations and nowhere else.
 
     1. **Location.** The system install, :attr:`SYSTEM_DIRECTORY`, whenever it exists; the per-user
-       install, ``~/.hkdfguard/v1``, only when there is no system install - and never as a fallback
-       when the system install fails a check or merely can't be examined. The home folder comes from
+       install, ``~/.hkdfguard/v1``, only when there is no system install and the process has called
+       :func:`~hkdfguard.native.interop.allow_mac_user_install` - and never as a fallback when the
+       system install fails a check or merely can't be examined. Anything running as the user can
+       replace a file in their home folder between the checks and the load, or put a genuine but
+       older release there, so a process has to ask for it. The home folder comes from
        the account database (``getpwuid``), never ``$HOME``, so whoever sets the process's environment
        can't choose where the library is loaded from.
     2. **Path integrity.** No component from the file up to / may be a symbolic link, or writable by
        anyone but its owner - except the system directories above an install, which may also be
-       writable by wheel or admin when root owns them. A system install is root-owned throughout; a
-       user install root- or user-owned. An extended ACL entry letting anyone else write is refused
-       too: the mode bits don't show one.
+       writable by wheel or admin when root owns them and they are sticky. Without the sticky bit a
+       member of admin could, with no password, rename the install's folder aside between these checks
+       and ``dlopen``. A system install is root-owned throughout; a user install root- or user-owned. An
+       extended ACL entry letting anyone else write is refused too, as the mode bits don't show one, and
+       one for a group always is: it can grant deleting what is in a folder, which the sticky bit
+       doesn't stop.
     3. **Code signature.** Valid, and satisfying :attr:`CODE_REQUIREMENT` - signed by the HkdfGuard team.
        Then checked again with revocation enforced: a signing certificate or notarization macOS
        reports revoked is refused, while any other result (offline, say) lets the load continue
@@ -121,7 +127,7 @@ class MacOsNativeLibraryLoader:
     """How much of the file is read to find its version."""
     PROBE_EXPORT: Final = "hkdfguard_wrap_dek"
 
-    # wheel and admin may write to root-owned system directories - only these, above an install.
+    # wheel and admin may write to root-owned, sticky system directories - only these, above an install.
     _ADMINISTRATIVE_GROUPS: Final = frozenset({0, 80})
     _SHARED_SYSTEM_DIRECTORIES: Final = frozenset({"/", "/Library", "/Library/Application Support", "/Users"})
     # The library (0) and the install's own two folders - v1 (1) and HkdfGuard or .hkdfguard (2) -
@@ -130,6 +136,22 @@ class MacOsNativeLibraryLoader:
 
     _lock: ClassVar = threading.Lock()
     _library: ClassVar[Any] = None
+    _user_install_allowed: ClassVar[bool] = False
+
+    @classmethod
+    def allow_user_install(cls) -> None:
+        """Lets :meth:`load` use the per-user install when there is no system-wide one: see
+        :func:`~hkdfguard.native.interop.allow_mac_user_install`.
+
+        :raises RuntimeError: the library is already loaded, and this wasn't called before
+        """
+        with cls._lock:
+            if cls._user_install_allowed:
+                return
+            if cls._library is not None:
+                raise RuntimeError("The HkdfGuard native library is already loaded: call allow_mac_user_install() before the library is first "
+                                   "used (the first key opened, or NativeProcessHardening).")
+            cls._user_install_allowed = True
 
     @classmethod
     def system_path(cls) -> str:
@@ -153,7 +175,7 @@ class MacOsNativeLibraryLoader:
             cls.require_supported_platform(CpuArchitecture.current(), platform.mac_ver()[0])
             # First: the signature check below loads CoreFoundation and Security.
             cls.refuse_dyld_variables(os.environ)
-            choice = cls.choose_path(probe, cls.home_from_account(_account_home()))
+            choice = cls.choose_path(probe, cls.home_from_account(_account_home()), cls._user_install_allowed)
             owners = [0] if choice.is_system else [0, os.geteuid()]  # type: ignore[attr-defined,unused-ignore]
             verified = cls.verify_location(choice.path, UnixFileStatus.of, owners)
             cls.verify_signature(choice.path, _check_code_signature)
@@ -368,11 +390,12 @@ class MacOsNativeLibraryLoader:
                                          f"this is macOS {os_version}.")
 
     @classmethod
-    def choose_path(cls, probe: Callable[[str], int], home_directory: str) -> PathChoice:
-        """The system install if it exists, otherwise the user install. ``probe`` returns lstat's
+    def choose_path(cls, probe: Callable[[str], int], home_directory: str, allow_user_install: bool) -> PathChoice:
+        """The system install if it exists, otherwise - only with ``allow_user_install`` - the user
+        install if that does. ``probe`` returns lstat's
         errno for a path (0 if it exists), so "can't look" is never mistaken for "not there".
 
-        :raises NativeLibraryNotFoundError: neither exists
+        :raises NativeLibraryNotFoundError: neither exists, or only the user install does and it isn't allowed
         :raises PermissionError: an install location could not be examined
         """
         if cls._is_present(cls.system_path(), probe, "system-wide"):
@@ -380,11 +403,24 @@ class MacOsNativeLibraryLoader:
 
         user = cls.user_path(home_directory)
         # Only an absolute home: a relative one would resolve against the working directory.
-        if home_directory.startswith("/") and cls._is_present(user, probe, "per-user"):
+        has_home = home_directory.startswith("/")
+        if not allow_user_install:
+            # Looked at only to say why it isn't used; whatever the probe reports, it is never loaded.
+            if has_home and probe(user) == 0:
+                raise NativeLibraryNotFoundError(
+                    f"The HkdfGuard native library is not installed system-wide, at '{cls.system_path()}'. There is a per-user copy at '{user}', "
+                    "but it is not loaded: anything running as this user could replace it between its verification and its loading. Install the "
+                    "native package system-wide. (On a developer's own machine only, call hkdfguard.native.interop.allow_mac_user_install() "
+                    "before the library is first used.)")
+            raise NativeLibraryNotFoundError(f"The HkdfGuard native library is not installed. Install it system-wide, at '{cls.system_path()}'; "
+                                             "it is never loaded from anywhere else.")
+
+        if has_home and cls._is_present(user, probe, "per-user"):
             return PathChoice(user, False)
 
         raise NativeLibraryNotFoundError(f"The HkdfGuard native library is not installed. Install it at '{cls.system_path()}' "
-                                         f"(system-wide) or '{user}' (this user); it is never loaded from anywhere else.")
+                                         f"(system-wide) or '{user}' (this user; allowed by allow_mac_user_install); it is never loaded from "
+                                         "anywhere else.")
 
     @staticmethod
     def _is_present(path: str, probe: Callable[[str], int], kind: str) -> bool:
@@ -485,17 +521,18 @@ class MacOsNativeLibraryLoader:
             raise PermissionError(f"'{path}' is writable by every user; the HkdfGuard native library is only loaded from a location only its "
                                   "owner can modify.")
 
-        if status.mode & stat.S_IWGRP and not (status.owner_id == 0 and status.group_id in cls._ADMINISTRATIVE_GROUPS
+        if status.mode & stat.S_IWGRP and not (status.owner_id == 0 and status.mode & stat.S_ISVTX
+                                               and status.group_id in cls._ADMINISTRATIVE_GROUPS
                                                and path in cls._SHARED_SYSTEM_DIRECTORIES):
             raise PermissionError(f"'{path}' is writable by group {status.group_id}; the HkdfGuard native library is only loaded from a location "
-                                  "only its owner can modify (administrators may also write only to the system directories above an install: "
-                                  f"{', '.join(sorted(cls._SHARED_SYSTEM_DIRECTORIES))}).")
+                                  "only its owner can modify (administrators may also write to the system directories above an install, but only if sticky: "
+                                  f"{', '.join(sorted(cls._SHARED_SYSTEM_DIRECTORIES))}). Remove group write (chmod g-w).")
 
-        # An extended ACL entry grants what the mode bits don't show; the same rule applies to it.
+        # An extended ACL entry grants what the mode bits don't show, so only a trusted owner may hold one.
+        # A group never may, not even an administrative one on a shared system directory: the entry can
+        # grant deleting what is in it, whatever the sticky bit says.
         for grant in status.acl_write_grants:
-            allowed = (grant.id in cls._ADMINISTRATIVE_GROUPS and path in cls._SHARED_SYSTEM_DIRECTORIES if grant.is_group
-                       else grant != AclWriteGrant.UNKNOWN and grant.id in trusted_owners)
-            if not allowed:
+            if grant.is_group or grant == AclWriteGrant.UNKNOWN or grant.id not in trusted_owners:
                 raise PermissionError(f"'{path}' has an access control list entry that lets {grant} change it; the HkdfGuard native library is "
                                       "only loaded from a location only its owner can modify. Remove the entry (chmod -a).")
 

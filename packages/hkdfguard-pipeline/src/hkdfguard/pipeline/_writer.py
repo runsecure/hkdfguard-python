@@ -23,12 +23,13 @@ from hkdfguard.abstractions import (
     AsyncBinaryDestination,
     BinaryDestination,
     KeyNotFoundError,
-    PipelineDataProtector,
+    PipelineValueEncryptor,
     Utf8,
     WritableBuffer,
 )
 from hkdfguard.abstractions._streams import write_all
 from hkdfguard.cache import FilePerSecretCache, InvalidSecretDataError, SecretJsonBody, SecretValueReceiver
+from hkdfguard.securefile import verify_private_folder, verify_private_parent
 
 _KEY_SEPARATOR: Final = "#"
 _FILE_NAME_SEPARATOR: Final = "__"
@@ -108,9 +109,9 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
     FILE_NAME_SEPARATOR: ClassVar[str] = _FILE_NAME_SEPARATOR
     """Replaces each ``/`` and ``#`` of a secret name in its file name."""
 
-    def __init__(self, protector: PipelineDataProtector, secret_names: Sequence[str], is_valid_secret_name: Callable[[str], bool],
+    def __init__(self, protector: PipelineValueEncryptor, secret_names: Sequence[str], is_valid_secret_name: Callable[[str], bool],
                  default_key: str | None = None, *, allow_partial: bool = False) -> None:
-        """:param protector: encrypts every value read. Owned by the caller: the writer never closes it.
+        """:param protector: encrypts every value read: a ``PipelineDataProtector`` or a ``PipelineAgent``. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a name with the key to read after ``#`` if
             any. Copied: a later change to the sequence isn't seen.
         :param is_valid_secret_name: whether the store can hold a secret by a name, before any ``#``
@@ -224,7 +225,9 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
 
         Only encrypted values are written, but FilePerSecretCache refuses a folder or file anyone but
         administrators and the principals it trusts can modify: write them where the deployment can
-        set that, or set it once they're written.
+        set that. The folder must already be one only this user and administrators can change, all
+        the way up: on Windows, one made directly under a drive's root usually lets every signed-in
+        user modify it, and is refused.
 
         :param folder_path: the folder to write to, absolute or relative to the working directory
         :param replace_existing: whether a file already there by a secret's name is replaced (the
@@ -235,7 +238,7 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
             writer doesn't allow partial sets
         :raises FileExistsError: ``replace_existing`` is false and a file is already there; the
             message names every one found
-        :raises PermissionError: the folder is a link or junction, or belongs to another user
+        :raises PermissionError: the folder is a link or junction, or another user could change it
         :raises OSError: the folder or a file couldn't be written
         """
         if folder_path is None:
@@ -276,7 +279,7 @@ class SecretPipelineWriter(abstractions.SecretPipelineWriter):
         :raises ValueError: ``file_path`` is empty
         :raises RuntimeError: no pull has completed, or the last one left secrets missing and the
             writer doesn't allow partial sets
-        :raises PermissionError: the folder is a link or junction, or belongs to another user
+        :raises PermissionError: the folder is a link or junction, or another user could change it
         :raises OSError: the folder or the file couldn't be written
         """
         if file_path is None:
@@ -551,6 +554,19 @@ def _ambiguous_file_name_reason(secret_name: str, name: str, key: str | None) ->
     return None
 
 
+def _make_folders(path: str) -> None:
+    # os.makedirs gives its mode to the last folder only: the ones above it would take the umask's, and
+    # one that leaves the group's write permission (002) would have the folder just created refused.
+    above = os.path.dirname(path)
+    if above != path and not os.path.exists(above):
+        _make_folders(above)
+    try:
+        os.mkdir(path, _FOLDER_MODE)
+    except OSError:
+        if not os.path.isdir(path):
+            raise
+
+
 class _Folder:
     """A folder the writer writes into, checked once and then written through. On Linux and macOS it is
     opened (``O_DIRECTORY | O_NOFOLLOW``) and every file is created, renamed and removed relative to
@@ -558,24 +574,32 @@ class _Folder:
     Windows has no such calls, so its path is used, in extended-length form.
 
     Refused: a folder that is a symbolic link or junction - one planted there would send the writes
-    elsewhere - and, on Linux and macOS, one owned by anyone but the current user or root, who could
-    otherwise swap its files. A folder that doesn't exist is created ``rwxr-xr-x`` (less the umask)."""
+    elsewhere - and one anyone but the current user and administrators could change, or swap for
+    another (:func:`hkdfguard.securefile.verify_private_folder`): on Linux and macOS owned by someone
+    else, writable by its group or others, or under a folder that is, a root-owned sticky one such as
+    /tmp aside; on Windows by its owner and access control list, and those of the folders above it. A
+    folder that doesn't exist is created ``rwxr-xr-x`` (less the umask), once the folders above it that do
+    exist have passed."""
 
     def __init__(self, path: str) -> None:
         """:param path: the folder, absolute
-        :raises PermissionError: it is a link, or (POSIX) owned by someone else
+        :raises PermissionError: it is a link, or someone else could change it
         :raises NotADirectoryError: it isn't a folder
         :raises OSError: it couldn't be created or opened
         """
         self.path = path
         self._fd: int | None = None
-        os.makedirs(path, mode=_FOLDER_MODE, exist_ok=True)
+        if not os.path.lexists(_extended_length(path)):
+            # Before anything is made: through a link of someone else's, folders would be created wherever it leads.
+            verify_private_parent(path)
+            _make_folders(path)
         if sys.platform == "win32":
             info = os.lstat(path)
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
                 raise PermissionError(f"'{path}' is a link or junction: the secrets are written only into a folder itself.")
             if not stat.S_ISDIR(info.st_mode):
                 raise NotADirectoryError(f"'{path}' isn't a folder.")
+            verify_private_folder(path)
             return
         try:
             self._fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -588,6 +612,9 @@ class _Folder:
             if info.st_uid not in {os.geteuid(), 0}:
                 raise PermissionError(f"'{path}' belongs to another user (uid {info.st_uid}), who could replace the secrets' files: "
                                       "write them into a folder of this user's or root's.")
+            # Checked once open, so that what the path names then is known to be the folder opened.
+            if not os.path.samestat(os.stat(verify_private_folder(path)), info):
+                raise PermissionError(f"'{path}' was replaced while it was opened: nothing was written.")
         except BaseException:
             self.close()
             raise

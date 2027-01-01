@@ -14,8 +14,9 @@ a pipeline in one language can deliver a DEK to a host running the other.
 ### Host requirements
 
 - **The native library 0.9.4 or later** on every host: Linux, macOS and Windows. The loaders
-  refuse anything older on Windows and macOS. On Linux, an older library lacks the functions this
-  release calls, so it fails with `PlatformNotSupportedError`.
+  refuse anything older. On Linux the version is the one the library states itself, which it does from
+  0.9.5 on. For 0.9.4 it is the installed dpkg or RPM package's, so a 0.9.4 library copied from the
+  container overlay image or the tarball is refused; 0.9.5's loads.
 - **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file
   or protected-secret file written by an earlier build fails with `InvalidKeyFileError` (status
   -35, "must be wrapped again"). Deliver the DEK to `hkdfguard wrap` again, or redeploy.
@@ -39,9 +40,10 @@ a pipeline in one language can deliver a DEK to a host running the other.
 | `hkdfguard-keywrapping-v1` | **`hkdfguard-native-interop`** (`hkdfguard.native.interop`) | Loads the native library, with its load protections, and binds its C API: `HkdfGuardNative`, `NativeCapabilities`, `NativeStatus` |
 | (new) | **`hkdfguard-native`** (`hkdfguard.native`) | `NativeCryptoProviderFactory` (key files and native ephemeral keys) and `NativeSecretSource` |
 | `hkdfguard-cryptoprovider-aesgcm256` | **`hkdfguard-cryptoprovider-managed`** (`hkdfguard.cryptoprovider.managed`) | In-memory keys: `InMemoryCryptoProvider` and `ManagedCryptoProviderFactory` for managed ephemeral keys, and the pipeline's `PipelineDataProtector` |
+| (new) | **`hkdfguard-cryptoprovider-pipelineagent`** (`hkdfguard.cryptoprovider.pipelineagent`) | `PipelineAgent`: on Linux, a pipeline's secrets encrypted and its DEK sealed by the native `hkdfguard-pipeline` tool (0.9.5 or later), so the DEK never enters Python |
 | `hkdfguard-keywrapping-awskms`, `-azurekeyvault`, `-googlekms`, `-hashicorpvault` | removed | A DEK reaches a host only through `hkdfguard wrap` |
 
-The `hkdfguard` metapackage now installs twenty-two distributions. The removed and renamed
+The `hkdfguard` metapackage now installs twenty-three distributions. The removed and renamed
 distributions stay on PyPI at 0.9.2 and get no further releases; uninstall them when upgrading.
 
 Every dependency on a sibling distribution is now pinned to the release exactly
@@ -139,6 +141,20 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   (16), encryption limit reached (17), past `encrypt_max_age_seconds` (18) and past
   `max_age_seconds` (19). Events 3-5 and 11-12, logged by the removed refresh loop and key-file
   age check, are not reused.
+- **Certificate thumbprints.** `CertificateOptions.thumbprint` pins the certificate to load by its
+  SHA-1 or SHA-256 hash (case, spaces, `:` and `-` ignored), wherever it comes from. With it, a
+  store's `subject` may be left out. A certificate that isn't the one pinned is refused with
+  `ThumbprintMismatchError`. As in .NET.
+- **The secret-store caches remember a missing secret for 5 seconds.** Every lookup of a name the
+  store doesn't hold, or of a key its secret lacks, used to call the store again. Now one call
+  answers for `miss_lifetime`, an argument of every remote cache: 5 seconds by default, at most an
+  hour, and `timedelta(0)` for the old behaviour. So a secret created after a lookup missed it can
+  take up to 5 seconds to appear. A failed fetch is never remembered, and at most 1,024 names are.
+  As in every port.
+- **Log fields have the other ports' names.** A record's event id is `event.id` (was
+  `hkdfguard_event_id`, and `event_id` in the Vault client), and its .NET name is the new
+  `event.name`. `BACKGROUND_TASK_TERMINATED` is event 22 (was 13). Update any log query or alert
+  that uses them. A managed key's encrypt and decrypt spans now carry `hkdfguard.algorithm`.
 
 ### Fixes
 
@@ -207,7 +223,9 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   a failed tag. Managed keys (`InMemoryCryptoProvider.create`, `PipelineDataProtector`) are generated
   straight into their `bytearray`, from `/dev/urandom` or `BCryptGenRandom`, rather than through an
   immutable `bytes`. A value's version longer than 11 characters is `EncryptedFormatError`, where a
-  raised `max_encrypted_length` let `int()` raise its own `ValueError`.
+  raised `max_encrypted_length` let `int()` raise its own `ValueError`. Closing a managed key or a
+  `PipelineDataProtector` while another thread is encrypting or decrypting with it zeroes the key when
+  the last such call ends, not under it; `close()` does not wait.
 
 - **AWS and Azure responses must be for the secret asked for.** The caches and pipeline writers
   check the response's secret name (Secrets Manager's `Name`, exactly; the name in Key Vault's
@@ -220,12 +238,24 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   first, so a planted copy can't answer the checks. (Python's `TrustedFile` uses `os` on Linux and
   macOS and never loaded a libc of its own.)
 
+- **macOS: the native loader no longer trusts a folder administrators can rearrange.** `/`, `/Library`,
+  `/Library/Application Support` and `/Users` could be writable by `wheel` or `admin`, so a process
+  of an administrator's could, with no password, rename the install's folder aside between its
+  verification and its loading. **Group write is now accepted there only if the folder is also
+  sticky, and an extended ACL entry for a group is refused on every folder.** The folders macOS
+  27.3 ships pass as they are. If one is refused, run `sudo chmod g-w` on it, or `chmod -a` for an
+  ACL entry.
+
+- **`verify_private_folder` refuses a path holding `..`** on Linux and macOS, with a `ValueError`. It checked the
+  path with `..` removed as text, but the system resolves `..` after following symbolic links, so a
+  caller that then wrote to the path it had passed could write to a folder that wasn't checked. Pass
+  `os.path.abspath`'s result, and write to that same path. The pipeline writers already did.
+
 - **macOS extended ACLs are enforced.** `TrustedFile` and the macOS native library loader read
   only the mode bits, so `chmod +a "user:someone allow write"` gave write access they didn't see.
   Each now reads the path's own ACL: `TrustedFile` refuses an allow entry giving a write right to
   anyone but root, a trusted user or a trusted group; the loader, to anyone but the install's
-  owners (and the admin groups on the shared system folders above an install). Deny entries,
-  read-only grants and inherit-only entries are ignored. **A key file, TLS file or install folder
+  owners. Deny entries, read-only grants and inherit-only entries are ignored. **A key file, TLS file or install folder
   with such an entry is now refused**; remove it with `chmod -a`.
 
 - **Linux POSIX ACLs are enforced, and the opened file must be the one checked.** On Linux,
@@ -237,8 +267,10 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   refused**; remove it with `setfacl -x`. On Linux and macOS the opened file is then matched to the
   checked one (device, inode, owner and mode), and is opened without blocking, so a FIFO swapped in
   can't hang the read. A path that names a file as a folder (`/etc/app/key/`) is refused, as the
-  kernel refuses it. The checks trust what the filesystem reports: keep these files off NFS, SMB and
-  FUSE mounts, whose NFSv4 ACLs and ownership the checks can't vouch for.
+  kernel refuses it. **A file on NFS, SMB, a virtual machine's shared folder, or a
+  macOS volume that ignores ownership is now refused**, since the owners and modes shown there can't be
+  relied on. So is one on a FUSE filesystem or macOS volume, such as a disk image, that anyone but root
+  or a trusted user mounted.
 
 - **Windows `TrustedFile` checks a path's form before looking it up.** A UNC path holding a short
   name (`\\server\share\x~1`) went to `GetLongPathNameW`, which contacts the server, before UNC
@@ -271,9 +303,10 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 
 - **Azure error responses can't carry a secret into an exception.** `SecretClient`'s
   `HttpResponseError` quotes up to 2 KiB of a failed response, and the cache logs it. A hostile
-  endpoint's 203 holding `{"value": ...}` put the value in that text. Both capture policies now blank
-  a top-level `value` in every response they capture, whatever its status, and drop a body that
-  isn't a JSON object.
+  endpoint's 203 holding `{"value": ...}` put the value in that text. Both capture policies now read
+  at most 64 KiB of a response other than a 200, and pass on only Key Vault's own error, a single
+  top-level `error` object. Any other body is replaced by an error with the code `ResponseWithheld`
+  that names only the status, as in .NET and Java.
 - **Azure refuses `verify_challenge_resource`, `connection_verify` and a `vault_url` with a path.**
   With the first turned off, a `vault_url` that isn't Key Vault's received the bearer token. The
   cache and the writer now refuse both options, and a `vault_url` that isn't https, or holds a path,
@@ -281,10 +314,32 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **The AWS writer's own client must use https.** It takes its endpoint from `AWS_ENDPOINT_URL`,
   `AWS_ENDPOINT_URL_SECRETS_MANAGER` or the profile, and now refuses one that isn't https. A client
   you pass is left to you.
-- **Names in error messages are quoted.** The cache's duplicate-name error and the AWS, Azure and
-  Google "answered a request for secret" errors are logged at ERROR, sensitive logging on or off.
-  They now quote names with `repr()`, so CR or LF can't forge a log line, and cut a store-supplied
-  name at 256 characters.
+- **A static Vault token outlives the key it was protected under.** A `StaticVaultToken` was encrypted
+  once, so when the ring retired that key (after about two days with the default rotation and
+  retention), every request failed until a restart. `HashiCorpVaultSecretCache` now has it encrypted
+  again each time the ring rotates. For a `VaultClient`, which has no ring, use the new
+  `StaticVaultToken.keep_current(token_protector, key_ring)`, or pass `key_ring` to
+  `StaticVaultToken.protect` or `VaultClientOptions.from_environment`. The error for a token whose key
+  has retired now says so.
+- **A token lookup no longer returns the token.** `VaultClient` gave the `id` that `auth/token/lookup`
+  and `lookup-self` answer with, the live token, as plain data. It is now overwritten with `*` before
+  the response is parsed, as is any other response's `data.id` that equals the request's token or the
+  client's own. `read_raw` still gives Vault's response as it was sent.
+- **Failures are logged and traced without secrets' names.** The caches, the pipeline's protector and the
+  template collection logged a failure, and recorded it on their spans, with its message as it was,
+  naming the secret even with sensitive logging off. With it off, each name the failure could quote is
+  now replaced with `[redacted]`, however it is escaped, and the log record and span carry the
+  exception's type and message but no traceback or cause. **The exception raised to the caller is
+  unchanged.** `ComponentTelemetry.logged_error` does the same for a cache of your own, and a cache that
+  looks a name up under another has a `logged_names` method
+  (`hkdfguard.diagnostics.NameDeriver`). A failed re-encryption now marks its span as an error.
+- **`VaultClient` logs paths only while sensitive logging is on.** A KV path ends in the secret's name,
+  and events 1 (`Retrying`) and 2 (`FollowingRedirect`) logged it. With sensitive logging off they show
+  `[redacted]` in its place, and a redirect's scheme, host and port alone.
+- **Names in error messages are quoted.** The cache's duplicate-name error and the pipeline writers'
+  "answered a request for secret" errors quote names with `repr()`, so CR or LF can't forge a log
+  line, and cut a store-supplied name at 256 characters. The AWS, Azure and Google caches' errors no
+  longer quote what the store answered with, only "another secret".
 - **Vault timeouts are deadlines.** A socket timeout bounds each read, so a Vault or proxy answering a
   byte at a time held a request far past its timeout (a 1-second timeout returned after 8 seconds).
   The client, the secret cache and the pipeline writer now shut the connection down at the deadline
@@ -314,8 +369,10 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **`write_protected_secret_files` stages every file first.** Every file is written to a temporary
   name and flushed to disk before any is renamed into place, so a run that fails part-way, such as
   on a full disk, leaves the folder's last release as it was. The folder is refused with
-  `PermissionError` if it is a symbolic link or junction, or on Linux and macOS belongs to neither
-  the user writing nor root. A new folder is created `rwxr-xr-x` whatever the umask, and the files
+  `PermissionError` if it is a symbolic link or junction, or if anyone but the user writing and
+  administrators could change it or swap it for another. **On Windows that includes most folders made
+  directly under a drive's root**, which let every signed-in user modify them, and a folder whose permissions let anyone else
+  change only the files created in it. A new folder is created `rwxr-xr-x` whatever the umask, and the files
   are written and renamed relative to the folder opened, so a link swapped in meanwhile can't
   redirect them.
 - **Short writes to a stream are finished.** A raw pipe (`Popen(..., bufsize=0).stdin`) can take
@@ -334,6 +391,12 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
 - **`invalidate` forgets every case spelling.** The collection keeps `conn` and `Conn` apart, and
   `invalidate("conn")` left `Conn` holding the value resolved before a rotation. It now forgets every
   spelling of the name that differs only in ASCII case.
+- **`FilePerSecretCache` matches names ignoring ASCII case on every platform**, as values are bound
+  and as .NET does: `DB-PASSWORD` finds the file `db-password` on Linux too. Every spelling shares one
+  cached value, where a filesystem that ignores case had one cached for each, without limit.
+- **A resolving collection can't cache one value once per spelling of its name.**
+  `ResolvingProtectedCacheCollection` keeps at most eight spellings (`MAX_CACHED_SPELLINGS`) that
+  differ only in ASCII case, forgetting the oldest; it kept every one.
 - **`ConfigurationKeyError` can be pickled**, so it crosses a process pool with its key, code and
   position.
 - **`FilePerSecretCache` refuses names that differ only in case.** A value is bound to its name
@@ -406,6 +469,31 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   be at most 1 MiB (it was 4 MiB); a larger one is still `InvalidCertificateFileError`.
   `hkdfguard-options-certificate` now depends on `hkdfguard-securefile`.
 
+- **A certificate file holding a private key is refused.** A PEM `File.Path` or a
+  `Linux.CertificateFile` with any `... PRIVATE KEY` block in it, encrypted or not, was read for its
+  certificates and the key ignored: a key left where certificates go, checked and protected by
+  nothing. It now raises `InvalidCertificateFileError`. **This refuses a combined certificate-and-key
+  PEM file** (`cat tls.crt tls.key`) as the certificate; split it.
+- **A PKCS#12 file read without a password must be protected too.** With `RequirePrivateKey` off and no
+  `File.PasswordSecretName`, `CertificateOptionsLoader` read a file with no integrity MAC, or with a
+  private key in the clear. It now raises `InvalidCertificateFileError`, as it already did with a
+  password, unless `File.AllowUnprotectedPrivateKey` is set. As in the .NET port. A MAC checked with no
+  password is computed under the empty one, as anyone can: it shows the file is whole, not who wrote it.
+  The file's owner and permissions are what protect the certificate; set `Thumbprint` to pin it.
+- **A Vault key store its password doesn't protect is refused.** `VaultTlsOptions` opened a PKCS#12
+  trust or client key store with no MAC (`openssl pkcs12 -nomac`), or with a private key in the clear
+  (`-keypbe NONE`), whatever password it was given. Each now raises `ValueError`; export the store
+  again with a password. `CertificateOptionsLoader` already refused both.
+- **Linux: the executable's `DT_RPATH` is checked** before the native library loads, as
+  `LD_LIBRARY_PATH` is. The dynamic linker searches it for the library's dependencies when the
+  executable has no `DT_RUNPATH`. **This affects python-build-standalone's Python, which uv installs
+  by default**: its `DT_RPATH` is `$ORIGIN/../lib`, so one installed under a user's home folder is
+  refused with `PermissionError`. Install it as root where only root can write
+  (`UV_PYTHON_INSTALL_DIR=/opt/python`), or use the distribution's Python. The `python` Docker
+  image's has a `DT_RUNPATH`, so it's unaffected.
+- **A Vault 404's `metadata` must be an object.** A KV version 2 404 read as a missing secret when
+  `data.metadata` was `null` or a string, or `errors` was `null`. Each now raises `VaultRequestError`.
+
 - **Cached values outlive their key's retirement.** Once the ring retired a superseded ephemeral
   key, a value cached under it raised `KeyNotFoundError` for the rest of the process. Now
   `ProtectedCache` re-encrypts its values under the new key when the ring rotates, before the old
@@ -415,6 +503,63 @@ padding, or non-zero unused bits) with `EncryptedFormatError`, as the native lib
   `ResolvingProtectedCacheCollection` resolves a template again. `KeyRing.add_rotation_callback`,
   a no-op by default, lets any cache do the same: the ring holds each callback weakly and runs it
   on the thread that added the new key.
+
+- **A Vault 200 without the secret's data is an error.** A body such as `{}`, `{"data":null}` or a
+  proxy's own JSON read as a secret with no keys, so a `ProtectedCacheCollection` went on to answer
+  from its next source. `HashiCorpVaultSecretCache` and `HashiCorpVaultSecretPipelineWriter` now
+  raise `InvalidSecretDataError` unless the body holds `data.metadata` (KV version 2) or `data`
+  (version 1). A version whose `data` is null beside its metadata is still missing.
+  `SecretJsonBody.capture_keys` takes the object to require as `required_object`.
+
+- **Cache decrypts are counted and logged.** Every decrypt of a `ProtectedCache` or a
+  `RemoteSecretCache` counts once in `hkdfguard.cache.operations`, with operation
+  `hkdfguard.cache.decrypt` and result `success`, `not_found` or `error`, so a dashboard that sums the
+  counter without filtering by operation will rise. A value that was found but doesn't decrypt is
+  logged as `OPERATION_FAILED` (event 2). Collections and the file caches count no decrypts.
+
+- **"Completed" (event 1) is logged only once it has.** With sensitive logging on, a cache logged
+  it before the operation ran, so a failed add or fetch logged both "completed" and "failed". It now
+  follows a successful add or add_or_update, or a fetch or file load that returned, whether or not it
+  found the secret; a failure logs only event 2.
+
+### Stricter checks
+
+- **Per-user macOS installs need `allow_mac_user_install()`**, called before the library loads.
+- **Linux checks the native library's version**, as [Host requirements](#host-requirements) says.
+- **A key ring is refused in a forked process.** `KeyRing.get_current()` and in-memory encryption raise
+  `RuntimeError` in a child of `os.fork`: both processes would count one key's encryptions apart.
+  Build the ring in the child, or use the `spawn` start method.
+- **Malformed text is refused.** A `str` with an unpaired surrogate raises `ValueError` instead of being
+  encrypted as U+FFFD, and so does a configuration value that isn't UTF-8. `Utf8.encode` now does this
+  itself, so `Utf8.encode_strict` is gone: call `encode`.
+- **Key versions must be integers**, for the pipeline's protector too.
+- **Folders are checked before one is created below them.** A pipeline writer checks the deepest existing
+  folder first. Private keys briefly written to the temporary folder need one only this user can
+  change, or one with the sticky bit: set `TMPDIR` where `/tmp` is a world-writable mount without it.
+  `verify_private_parent` (`hkdfguard-securefile`) makes the check for any caller.
+- **Trusted files are refused on cluster filesystems too**: Lustre, GPFS, BeeGFS, OCFS2, GFS2, OrangeFS,
+  PanFS, StorNext, ACFS and Ibrix, whose owners and modes another machine can set. Move the file to a
+  local disk.
+- **Vault: a path that could reach Vault's own API is refused.** A mount path with a `sys`, `auth` or
+  `identity` segment raises `ValueError`, and so does such a secret path for KV version 1. If an engine
+  really is mounted there, set the new `allow_reserved_mount_segments`; the mount path's first segment is
+  refused even so. A cache lookup of such a name raises too, rather than reporting the secret missing, so
+  a collection doesn't go on to its next source.
+- **Vault: the environment no longer chooses the CA.** `from_environment` raises `ValueError` while
+  `VAULT_CACERT`, `VAULT_CACERT_BYTES` or `VAULT_CAPATH` is set. `SSL_CERT_FILE` and `SSL_CERT_DIR` are
+  ignored for Vault, with a warning, so a host that finds its CA only through them now fails to connect.
+  Give the certificates in `VaultTlsOptions`, or pass `allow_ca_from_environment=True`, which allows all
+  five and logs each one used. Without `from_environment`, `VaultTlsOptions.allow_environment_trust_store`
+  allows the `SSL_CERT_*` pair.
+- **Vault, also.** The new option `require_https`; an `ssl_context` with `keylog_filename` is refused; at
+  most 64 KiB of an error response is read, so parsing one can't outlast `request_timeout`; a
+  request for a wrapped response is retried only when Vault can't have acted on it.
+- **Certificates.** A context from `LoadedCertificate.create_ssl_context` no longer writes its session keys
+  to the file `SSLKEYLOGFILE` names. Set its `keylog_filename` to debug.
+- **Azure and AWS.** The Azure clients ignore the environment's proxy and CA settings unless
+  `client_options` has `use_env_settings=True`, and always ignore `SSLKEYLOGFILE`. An AWS client with a plain http endpoint off this
+  machine, or with `verify=False`, is refused.
+- **Release tags are signed**, and the README's verification command names the workflow and tag.
 
 ### Pipeline names and template escapes
 

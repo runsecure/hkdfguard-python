@@ -7,6 +7,7 @@ import contextlib
 import logging
 import re
 from collections.abc import Callable, Sequence
+from datetime import timedelta
 from types import TracebackType
 from typing import Any, Final, Self
 
@@ -97,7 +98,8 @@ class GoogleSecretManagerSecretCache(RemoteSecretCache):
     """How long a fetch may take by default, retries included, in seconds: the client's own default."""
 
     def __init__(self, client: SecretManagerServiceClient, project_id: str, key_ring: KeyRing, logger: logging.Logger | None = None, *,
-                 timeout: float = DEFAULT_TIMEOUT) -> None:
+                 timeout: float = DEFAULT_TIMEOUT, miss_lifetime: timedelta = RemoteSecretCache.DEFAULT_MISS_LIFETIME,
+                 clock: Callable[[], float] | None = None) -> None:
         """A cache over a client the caller created, and closes. No call is made until a secret is looked up.
 
         :param client: e.g. ``SecretManagerServiceClient()`` - the global endpoint, signed in with
@@ -107,6 +109,8 @@ class GoogleSecretManagerSecretCache(RemoteSecretCache):
             caller - the cache never closes keys
         :param logger: optional; see :class:`RemoteSecretCache`
         :param timeout: how long a fetch may take, retries included, in seconds
+        :param miss_lifetime: how long a missing secret is remembered, 5 seconds by default; see
+            :class:`~hkdfguard.cache.RemoteSecretCache`, as for ``clock``
         :raises TypeError: ``client``, ``project_id`` or ``key_ring`` is ``None``
         :raises ValueError: ``project_id`` is empty, or holds anything but ASCII letters, digits,
             hyphens, dots and colons; the client's transport isn't gRPC; or ``timeout`` isn't positive
@@ -119,14 +123,15 @@ class GoogleSecretManagerSecretCache(RemoteSecretCache):
         if not isinstance(transport, SecretManagerServiceGrpcTransport):
             raise ValueError("The client's transport must be gRPC (SecretManagerServiceGrpcTransport), so the cache can take the payload out of "
                              f"the response before the client parses it; got {type(transport).__name__}.")
-        super().__init__(key_ring, SecretNameMatching.EXACT, logger)
+        super().__init__(key_ring, SecretNameMatching.EXACT, logger, miss_lifetime=miss_lifetime, clock=clock)
         self._client = client
         self._channel: grpc.Channel = transport.grpc_channel
         self._owns_client = False
 
     @classmethod
     def create(cls, project_id: str, key_ring: KeyRing, logger: logging.Logger | None = None, *, credentials: Credentials | None = None,
-               client_options: ClientOptions | dict[str, Any] | None = None, timeout: float = DEFAULT_TIMEOUT) -> Self:
+               client_options: ClientOptions | dict[str, Any] | None = None, timeout: float = DEFAULT_TIMEOUT,
+               miss_lifetime: timedelta = RemoteSecretCache.DEFAULT_MISS_LIFETIME) -> Self:
         """A cache reading secrets through a new gRPC client, which :meth:`close` closes: by default
         to the global endpoint, signed in with Application Default Credentials.
 
@@ -137,6 +142,7 @@ class GoogleSecretManagerSecretCache(RemoteSecretCache):
         :param credentials: ``None`` for Application Default Credentials
         :param client_options: the client's options, e.g. ``{"api_endpoint": "secretmanager.europe-west1.rep.googleapis.com"}``
         :param timeout: how long a fetch may take, retries included, in seconds
+        :param miss_lifetime: how long a missing secret is remembered; see :class:`RemoteSecretCache`
         :raises TypeError: ``project_id`` or ``key_ring`` is ``None``
         :raises ValueError: as the constructor - checked before a client is created
         :raises google.auth.exceptions.DefaultCredentialsError: no credentials were given or found
@@ -148,7 +154,7 @@ class GoogleSecretManagerSecretCache(RemoteSecretCache):
 
         client = SecretManagerServiceClient(credentials=credentials, transport="grpc", client_options=client_options)
         try:
-            cache = cls(client, project_id, key_ring, logger, timeout=timeout)
+            cache = cls(client, project_id, key_ring, logger, timeout=timeout, miss_lifetime=miss_lifetime)
         except BaseException:
             client.transport.close()  # type: ignore[no-untyped-call]
             raise
@@ -288,7 +294,7 @@ def _check_response(response: AccessedSecretVersion, name: str) -> None:
     # only the secret ID can be compared), and a payload must match its checksum.
     reported = _SECRET_VERSION_NAME.fullmatch(response.name)
     if reported is None or reported.group(1) != name:
-        raise CryptographicError(f"Secret Manager answered a request for secret {name!r} with {str(response.name)[:256]!r}.")
+        raise CryptographicError(f"Secret Manager answered a request for secret {name!r} with another secret.")
     # Secret Manager sends a checksum with every payload: data without one can't be told from data
     # corrupted in transit. No data at all (an empty or absent payload) is a missing secret.
     if response.data and (response.data_crc32c is None or response.data_crc32c != crc32c(response.data)):

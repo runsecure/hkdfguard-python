@@ -62,8 +62,9 @@ class _Attribute:
 
 def _fold(text: str) -> str:
     # Ignoring case as .NET's OrdinalIgnoreCase does: character by character, one for one, so "ß"
-    # doesn't become "SS".
-    return "".join(upper if len(upper := c.upper()) == 1 else c for c in text)
+    # doesn't become "SS". Nor does a letter outside ASCII become one inside it: "\u0131" and "\u017f"
+    # upper-case to "I" and "S", and would let a certificate for one name match a subject for another.
+    return "".join(upper if len(upper := c.upper()) == 1 and (c.isascii() or not upper.isascii()) else c for c in text)
 
 
 class DistinguishedName:

@@ -9,6 +9,7 @@ import re
 import shutil
 import ssl
 import sys
+import tempfile
 import threading
 from collections.abc import Iterator
 from datetime import timedelta
@@ -58,8 +59,10 @@ from hkdfguard.options.certificate import (
     PasswordNotFoundError,
     StoreLocation,
     StoreName,
+    ThumbprintMismatchError,
     UnsupportedCertificateError,
     WrongPasswordError,
+    _files,
 )
 from hkdfguard.options.certificate._private_files import leftover_directories
 from hkdfguard.securefile import KeyFileTrust
@@ -179,11 +182,66 @@ def test_a_store_without_a_key_required_gives_the_newest_valid_one_and_trusts_it
     assert context.get_ca_certs(binary_form=True) == [keyless.der]
 
 
+@pytest.mark.parametrize("purpose", [ssl.Purpose.CLIENT_AUTH, ssl.Purpose.SERVER_AUTH])
+def test_no_tls_context_logs_its_keys_where_the_environment_says(purpose: ssl.Purpose, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    keys = tmp_path / "keys.log"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keys))
+    assert ssl.create_default_context().keylog_filename == str(keys)  # what it would have been
+    with loader(FakePasswords()).load(pfx_options(pfx(tmp_path, rsa_key(), self_signed(rsa_key())))) as with_key:
+        assert with_key.create_ssl_context(purpose).keylog_filename is None
+    without = loader(store=FakeStore(entry(-1, 30, with_key=False))).load(windows(require_private_key=False))
+    assert without.create_ssl_context(purpose).keylog_filename is None
+
+
 def test_a_stores_subject_is_compared_whole_ignoring_case() -> None:
     store = FakeStore(entry(-1, 30, subject="CN=api.example.com, O=Contoso"))
     assert loader(store=store).load(windows("cn=API.example.com; o=CONTOSO")).has_private_key
     with pytest.raises(CertificateNotFoundError, match="holds no certificate whose subject is 'CN=api'"):
         loader(store=store).load(windows("CN=api"))
+
+
+@pytest.mark.parametrize("algorithm", [hashes.SHA1(), hashes.SHA256()])
+@pytest.mark.parametrize("subject", [None, SUBJECT])
+def test_a_thumbprint_pins_a_stores_certificate_with_or_without_its_subject(algorithm: hashes.HashAlgorithm, subject: str | None) -> None:
+    pinned, renewed = entry(-10, 30), entry(-5, 60)
+    options = windows(thumbprint=pinned.certificate.fingerprint(algorithm).hex(":"))
+    assert options.windows is not None
+    options.windows.subject = subject
+    with loader(store=FakeStore(renewed, pinned)).load(options) as loaded:
+        assert loaded.certificate == pinned.certificate
+    assert renewed.closed
+
+
+def test_a_store_without_the_certificate_pinned_says_which_was_meant() -> None:
+    pinned = entry(-1, 30)
+    thumbprint = pinned.certificate.fingerprint(hashes.SHA1()).hex().upper()
+    by_thumbprint = CertificateOptions(windows=CertificateStoreOptions(), thumbprint=thumbprint.lower())
+    with pytest.raises(CertificateNotFoundError) as absent:
+        loader(store=FakeStore(entry(-5, 60))).load(by_thumbprint)
+    assert str(absent.value) == f"The LocalMachine My store holds no certificate whose thumbprint is {thumbprint}."
+    with pytest.raises(CertificateNotFoundError) as another:
+        loader(store=FakeStore(pinned)).load(windows("CN=other", thumbprint=thumbprint))
+    assert str(another.value) == f"The LocalMachine My store holds no certificate whose subject is 'CN=other' and thumbprint {thumbprint}."
+    expired = entry(-30, -1)
+    by_thumbprint.thumbprint = expired.certificate.fingerprint(hashes.SHA1()).hex()
+    with pytest.raises(CertificateNotFoundError, match=r"1 certificate\(s\) whose thumbprint is"):
+        loader(store=FakeStore(expired, entry(-1, 30))).load(by_thumbprint)
+
+
+def test_a_files_certificate_must_have_the_thumbprint_pinned(tmp_path: Path) -> None:
+    key = rsa_key()
+    certificate = self_signed(key)
+    options = pfx_options(pfx(tmp_path, key, certificate))
+    options.thumbprint = certificate.fingerprint(hashes.SHA256()).hex()
+    with loader(FakePasswords()).load(options) as loaded:
+        assert loaded.certificate == certificate
+    options.thumbprint = "00" * 20
+    with pytest.raises(ThumbprintMismatchError) as error:
+        loader(FakePasswords()).load(options)
+    actual = certificate.fingerprint(hashes.SHA1()).hex().upper()
+    assert f"(thumbprint {actual}) isn't the one Thumbprint pins ({options.thumbprint})." in str(error.value)
+    with pytest.raises(ThumbprintMismatchError):
+        asyncio.run(loader(FakePasswords()).load_async(options))
 
 
 def test_a_store_without_a_certificate_to_give_says_why() -> None:
@@ -345,8 +403,11 @@ def test_a_pfx_only_to_be_trusted_drops_its_key_and_pins_its_certificate(tmp_pat
 def test_an_unprotected_pfx_only_to_be_trusted_never_loads_its_key(tmp_path: Path) -> None:
     leaf = fixture_certificate("rsa.crt")
     now = leaf.not_valid_before_utc + timedelta(hours=1)
-    # No password and no AllowUnprotectedPrivateKey: valid only because the key is never kept.
-    with loader(None, now=now).load(pfx_options(copied(tmp_path, "openssl-nopass.pfx"), None, require_private_key=False)) as loaded:
+    path = copied(tmp_path, "openssl-nopass.pfx")
+    # Its key is in the clear: refused, though it would never be kept, unless that is allowed.
+    with pytest.raises(InvalidCertificateFileError, match="holds its key in the clear"):
+        loader(None, now=now).load(pfx_options(path, None, require_private_key=False))
+    with loader(None, now=now).load(pfx_options(path, None, allow_unprotected=True, require_private_key=False)) as loaded:
         assert loaded.certificate == leaf
         assert not loaded.has_private_key
 
@@ -453,6 +514,37 @@ def test_a_pem_or_der_certificate_alone_needs_no_key_or_password(tmp_path: Path)
             assert loaded.certificate == certificate
             assert not loaded.has_private_key
         assert passwords.buffers == []
+
+
+@pytest.mark.parametrize("label", ["PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "TSS2 PRIVATE KEY", "any PRIVATE KEY"])
+def test_a_certificate_file_holding_a_private_key_is_refused_and_wiped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str) -> None:
+    certificate = self_signed(ec_key())
+    block = f"-----BEGIN {label}-----\nBAUG\n-----END {label}-----\n".encode()
+    read: list[bytearray] = []
+    real = _files.read_file
+
+    def recording(path: str, trust: KeyFileTrust) -> bytearray:
+        read.append(real(path, trust))
+        return read[-1]
+
+    monkeypatch.setattr(_files, "read_file", recording)
+    key = write(tmp_path, "tls.key", plain_key(ec_key()))
+    for data in (pem(certificate) + block, block + pem(certificate)):
+        path = write(tmp_path, "both.crt", data)
+        for options in (pem_options(path, None, None, require_private_key=False), pem_options(path, key, None, allow_unprotected=True)):
+            with pytest.raises(InvalidCertificateFileError, match=r"^File\.Path holds a private key\. Give the certificate alone"):
+                loader(FakePasswords()).load(options)
+        linux = CertificateOptions(linux=LinuxOpenSslProviderOptions("pkcs11", "pkcs11:object=tls", str(path)), require_private_key=False)
+        with pytest.raises(InvalidCertificateFileError, match=r"^Linux\.CertificateFile holds a private key\."):
+            loader(platform="linux").load(linux)
+    assert len(read) == 6
+    assert not any(any(data) for data in read)
+
+
+@pytest.mark.parametrize("data", [b"", b"\x30\x03\x02\x01\x00", b"-----BEGIN PRIVATE KEY", b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----",
+                                  b"-----BEGIN PUBLIC KEY-----\nAQID\n-----END PUBLIC KEY-----", b"PRIVATE KEY-----"])
+def test_a_file_without_a_private_key_block_holds_none(data: bytes) -> None:
+    assert not _files.holds_private_key(bytearray(data))
 
 
 def test_a_file_certificate_not_valid_now_or_without_its_key_is_refused(tmp_path: Path) -> None:
@@ -589,3 +681,20 @@ def test_the_private_directory_is_the_accounts_alone_and_is_removed() -> None:
             assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert not os.path.exists(directory.path)
     assert leftover_directories() == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_a_temporary_folder_others_could_change_is_refused_before_anything_is_written(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from hkdfguard.options.certificate._private_files import private_directory
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    monkeypatch.setattr(tempfile, "tempdir", str(shared))
+    with pytest.raises(PermissionError, match=r"^The temporary folder can't be used: .*writable by every user.*Set TMPDIR"), private_directory():
+        pass
+    assert list(shared.iterdir()) == []
+
+    shared.chmod(0o700)
+    with private_directory() as directory:
+        assert Path(directory.path).parent == shared

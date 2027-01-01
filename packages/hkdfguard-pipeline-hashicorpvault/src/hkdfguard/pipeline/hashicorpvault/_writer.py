@@ -7,7 +7,7 @@ import http.client
 from collections.abc import MutableMapping, Sequence
 from typing import ClassVar
 
-from hkdfguard.abstractions import ArrayUtility, ObjectClosedError, PipelineDataProtector
+from hkdfguard.abstractions import ArrayUtility, ObjectClosedError, PipelineValueEncryptor
 from hkdfguard.cache import RemoteSecretCache, SecretJsonBody
 from hkdfguard.integration.hashicorpvault import (
     MAX_TOKEN_LENGTH,
@@ -15,6 +15,7 @@ from hkdfguard.integration.hashicorpvault import (
     VaultTokenSource,
     api_base,
     check_connection_options,
+    check_secret_path_after_mount,
     copy_token_within,
     is_valid_path,
     is_valid_token,
@@ -84,14 +85,14 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
     MAX_SECRET_NAME_LENGTH: ClassVar[int] = 512
     """The longest secret path read."""
 
-    def __init__(self, address: str, token_source: VaultTokenSource, protector: PipelineDataProtector, secret_names: Sequence[str], *,
+    def __init__(self, address: str, token_source: VaultTokenSource, protector: PipelineValueEncryptor, secret_names: Sequence[str], *,
                  options: HashiCorpVaultPipelineOptions | None = None, allow_partial: bool = False) -> None:
         """:param address: Vault's address, e.g. ``https://vault.example.com:8200`` - the same value
             as VAULT_ADDR. Must be https, except on a loopback address (a local Vault Agent or dev
             server). A path, if any, is kept as a prefix (Vault behind a reverse proxy).
         :param token_source: supplies the token every read is made with. Owned by the caller: the
             writer never closes it.
-        :param protector: encrypts every value read. Owned by the caller: the writer never closes it.
+        :param protector: encrypts every value read: a ``PipelineDataProtector`` or a ``PipelineAgent``. Owned by the caller: the writer never closes it.
         :param secret_names: the secrets to pull, each a path with the key to read after ``#`` if
             any. Copied: a later change to the sequence isn't seen.
         :param options: the KV engine read and how to reach it; ``None`` for KV version 2 at
@@ -105,7 +106,8 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
             (with a key), one whose file name isn't one FilePerSecretCache can read, or two with the
             same file name, in any case; ``address`` isn't https (or http on loopback), or holds
             credentials, a query or a fragment; or the mount path, default key or namespace isn't
-            one, the timeout isn't positive, the retry count isn't 3-10, the retry delay isn't zero
+            one, the mount path (or, with KV version 1, a secret's path) could be Vault's own API,
+            the timeout isn't positive, the retry count isn't 3-10, the retry delay isn't zero
             to 10 seconds, or the TLS options can't be read
         """
         if address is None:
@@ -119,8 +121,8 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
         if not isinstance(options, HashiCorpVaultPipelineOptions):
             raise TypeError("options must be HashiCorpVaultPipelineOptions.")
         super().__init__(protector, secret_names, self.is_valid_secret_name, options.default_key, allow_partial=allow_partial)
-        https, host, port, v1_path = api_base(address)
         _check(options)
+        https, host, port, v1_path = api_base(address, require_https=options.require_https)
 
         self._token_source = token_source
         self._timeout = options.timeout
@@ -130,9 +132,14 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
         if options.kv_version is VaultKvVersion.V2:
             self._read_base = f"{v1_path}{options.mount_path}/data/"
             self._data_path: tuple[str, ...] = ("data", "data")
+            self._envelope_path: tuple[str, ...] = ("data", "metadata")
         else:
             self._read_base = f"{v1_path}{options.mount_path}/"
             self._data_path = ("data",)
+            self._envelope_path = ("data",)
+            # Straight after the mount path, where Vault's own API would be if that were a namespace.
+            for path in self._requests:
+                check_secret_path_after_mount(path, allow_reserved_nested_segments=options.allow_reserved_mount_segments)
         # Follows no redirects: one would carry X-Vault-Token wherever it points.
         self._connector = VaultConnector(https, host, port, options.timeout, options.ssl_context, options.tls)
         self._closed = False
@@ -154,7 +161,7 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
     def _read_secret(self, name: str, requests: Sequence[SecretRequest], values: MutableMapping[str, str]) -> None:
         """:raises VaultRequestError: Vault refused the read
         :raises OSError: Vault couldn't be reached, or the read timed out
-        :raises InvalidSecretDataError: the response isn't Vault's JSON, or holds a key twice or a
+        :raises InvalidSecretDataError: the response isn't Vault's JSON, has no secret's data, or holds a key twice or a
             value that isn't UTF-8 text
         :raises RuntimeError: the token source supplied no token
         """
@@ -204,7 +211,10 @@ class HashiCorpVaultSecretPipelineWriter(SecretPipelineWriter):
     def _read_response(self, path: str, status: int, body: DeadlineBody, requests: Sequence[SecretRequest]) -> dict[str, str]:
         values: dict[str, str] = {}
         if 200 <= status < 300:
-            SecretJsonBody.capture_keys(body, self._receiver(requests, values), self._data_path)
+            # Vault answers 200 only with its envelope: a data object, which for KV version 2 holds the
+            # secret's metadata. A body without it ({}, {"data":null}, a proxy's own JSON) is no
+            # secret, not one without keys.
+            SecretJsonBody.capture_keys(body, self._receiver(requests, values), self._data_path, required_object=self._envelope_path)
             return values
 
         # A refusal holds no secret: read whole, up to the limit, and its errors made str.

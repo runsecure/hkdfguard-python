@@ -9,37 +9,45 @@ from typing import Final
 
 class HkdfGuardEventId(IntEnum):
     """The event id of each :class:`HkdfGuardLog` entry - the same number in every port, as .NET's
-    EventId. A log record carries it, as a plain ``int``, in its ``hkdfguard_event_id`` attribute
-    (:attr:`HkdfGuardLog.EVENT_ID_KEY`); compare it with these members to filter on one entry."""
+    EventId. A log record carries it, as a plain ``int``, in its ``event.id`` attribute
+    (:attr:`HkdfGuardLog.EVENT_ID_KEY`), read with ``getattr``; compare it with these members to
+    filter on one entry."""
 
     SENSITIVE_OPERATION_LOGGED = 1
     OPERATION_FAILED = 2
-    # 3-5 (the refresh loop's key refresh failed, key access suspended and resumed) and 11-12 (the
+    # 3-5 (the refresh loop's key refresh failed, key access suspended and resumed) and 11-13 (the
     # key-file age entries) were removed with what logged them; they are not reused.
     EPHEMERAL_KEY_ROTATED = 6
     EPHEMERAL_KEY_ROTATION_FAILED = 7
     EPHEMERAL_KEY_RETIRED = 8
     EPHEMERAL_KEY_RETIREMENT_FAILED = 9
     ENCRYPTION_BUDGET_WARNING = 10
-    BACKGROUND_TASK_TERMINATED = 13
     EPHEMERAL_KEY_ROTATION_STARTED = 14
     NATIVE_KEY_ACCESS_SUSPENDED = 15
     NATIVE_KEY_ACCESS_RESUMED = 16
     NATIVE_ENCRYPTION_LIMIT_REACHED = 17
     NATIVE_KEY_ROTATION_REQUIRED = 18
     NATIVE_PAYLOAD_EXPIRED = 19
+    # 20 and 21 are Java's own. 22 is Java's and Python's; it was 13 in Python, a number .NET had used.
+    BACKGROUND_TASK_TERMINATED = 22
+
+    @property
+    def event_name(self) -> str:
+        """The event's name as .NET and every port write it: ``"OperationFailed"``."""
+        return "".join(word.capitalize() for word in self.name.split("_"))
 
 
 class HkdfGuardLog:
-    """Shared log entries. Each carries its event id (:class:`HkdfGuardEventId`) as the
-    ``hkdfguard_event_id`` attribute of the log record (``extra``), so a structured handler can
+    """Shared log entries. Each carries its event id (:class:`HkdfGuardEventId`) and name as the
+    ``event.id`` and ``event.name`` attributes of the log record (``extra``), so a structured handler can
     filter on it exactly as on a .NET EventId. A ``None`` logger is accepted and ignored.
 
     :meth:`sensitive_operation_logged` is only worth calling while sensitive logging is enabled;
     failures are always worth logging.
     """
 
-    EVENT_ID_KEY: Final = "hkdfguard_event_id"
+    EVENT_ID_KEY: Final = "event.id"
+    EVENT_NAME_KEY: Final = "event.name"
 
     @staticmethod
     def _log(logger: logging.Logger | None, level: int, event_id: HkdfGuardEventId, message: str, *args: object,
@@ -47,7 +55,8 @@ class HkdfGuardLog:
         if logger is None or not logger.isEnabledFor(level):
             return
         exc_info = (type(exception), exception, exception.__traceback__) if exception is not None else None
-        logger.log(level, message, *args, exc_info=exc_info, extra={HkdfGuardLog.EVENT_ID_KEY: int(event_id)}, stacklevel=3)
+        logger.log(level, message, *args, exc_info=exc_info, stacklevel=3,
+                   extra={HkdfGuardLog.EVENT_ID_KEY: int(event_id), HkdfGuardLog.EVENT_NAME_KEY: event_id.event_name})
 
     @staticmethod
     def sensitive_operation_logged(logger: logging.Logger | None, operation_name: str, name: str | None) -> None:

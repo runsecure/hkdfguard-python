@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from datetime import timedelta
 from typing import Any, Final, Protocol
 
 from botocore.exceptions import ClientError
 from hkdfguard.abstractions import CryptographicError, KeyRing
 from hkdfguard.cache import RemoteSecretCache, SecretNameMatching, SecretValueSink
+from hkdfguard.cache._aws_client_rules import check_client
 from hkdfguard.cache.awssecretsmanager import _capture
 
 _NAME_PUNCTUATION: Final = frozenset("/_+=.@-")
@@ -83,22 +85,28 @@ class AwsSecretsManagerSecretCache(RemoteSecretCache):
     MAX_SECRET_NAME_LENGTH: Final = 512
     """The longest name Secrets Manager accepts for a secret."""
 
-    def __init__(self, client: SecretsManagerClient, key_ring: KeyRing, logger: logging.Logger | None = None) -> None:
+    def __init__(self, client: SecretsManagerClient, key_ring: KeyRing, logger: logging.Logger | None = None, *,
+                 miss_lifetime: timedelta = RemoteSecretCache.DEFAULT_MISS_LIFETIME, clock: Callable[[], float] | None = None) -> None:
         """:param client: the Secrets Manager client every call is made through. Not closed by this
             cache; its owner (typically the application) closes it.
         :param key_ring: supplies the key every fetched secret is encrypted under; owned by the
             caller - the cache never closes keys
         :param logger: see :class:`~hkdfguard.cache.RemoteSecretCache`; ``None`` for the
             ``hkdfguard.cache`` logger
+        :param miss_lifetime: how long a missing secret is remembered, 5 seconds by default; see
+            :class:`~hkdfguard.cache.RemoteSecretCache`, as for ``clock``
         :raises TypeError: ``client`` or ``key_ring`` is ``None``, or ``client`` has no botocore
             event system (``meta.events``) to register the capture on
+        :raises ValueError: ``client``'s endpoint is plain http to anywhere but this machine, or
+            ``client`` was made with ``verify=False``
         """
         if client is None:
             raise TypeError("client must not be None.")
         events = getattr(getattr(client, "meta", None), "events", None)
         if events is None or not callable(getattr(events, "register_first", None)):
             raise TypeError("client must be a botocore client: it has no meta.events to take the secret out of each response on.")
-        super().__init__(key_ring, SecretNameMatching.EXACT, logger)
+        check_client(client)
+        super().__init__(key_ring, SecretNameMatching.EXACT, logger, miss_lifetime=miss_lifetime, clock=clock)
         self._client = client
         # Ahead of every handler already registered, so none of them sees the body before it is redacted.
         events.register_first(_capture.EVENT_NAME, _capture.redact_response, unique_id=_capture.HANDLER_ID)
@@ -148,5 +156,5 @@ class AwsSecretsManagerSecretCache(RemoteSecretCache):
         # it, since a fetch's values are kept only once it returns.
         answered = response.get("Name") if isinstance(response, Mapping) else None
         if answered != name:
-            raise CryptographicError(f"Secrets Manager answered a request for secret {name!r} with {str(answered)[:256]!r}.")
+            raise CryptographicError(f"Secrets Manager answered a request for secret {name!r} with another secret.")
 

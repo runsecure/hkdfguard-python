@@ -50,7 +50,8 @@ store, and a client certificate and key from PEM or a PKCS#12 key store - choosi
 `VaultTlsOptions.protect_password(protector, password)`, with
 `key_ring.create_protector(VaultTlsOptions.PASSWORD_PURPOSE)` as `password_protector`; it is
 decrypted into a bytearray only while the store is read, and zeroed. JKS stores are refused: convert
-one with `keytool -importkeystore -deststoretype PKCS12`. Python's `ssl` loads a client key only from
+one with `keytool -importkeystore -deststoretype PKCS12`. So is a store with no MAC, or with a private
+key in the clear, which its password doesn't protect. Python's `ssl` loads a client key only from
 a file, so the key is written PEM-encrypted under a one-time password held only in memory to a
 temporary file, loaded, and deleted at once; it never reaches the disk in the clear.
 
@@ -65,7 +66,11 @@ as `tls_file_trust`. The client key and the key stores are read into a buffer ze
 
 An address must be https, except on loopback (a local Vault Agent or dev server: a loopback IP
 address, or `localhost` when it resolves only to loopback addresses), and must not hold
-credentials, a query or a fragment. Errors never quote a response body that isn't Vault's, a URL's
+credentials, a query or a fragment. The address actually connected to must be loopback too, or nothing
+is sent; `require_https` refuses http altogether. A mount path that is Vault's own API (`sys`, `auth`,
+`identity`) is refused. `SSL_CERT_FILE`, `SSL_CERT_DIR`, `VAULT_CACERT`, `VAULT_CACERT_BYTES` and
+`VAULT_CAPATH` choose who is trusted as Vault only when the application allows it, and then a warning
+names the variable. Errors never quote a response body that isn't Vault's, a URL's
 user info, query or fragment, or an environment variable's value. A path is `/`-separated segments of letters, digits, `.`, `_` and
 `-`, none `.` or `..`. A request that fails transiently is retried 3-10 times, waiting from the
 configured delay and doubling up to 10 seconds, plus a random 0-100 ms.

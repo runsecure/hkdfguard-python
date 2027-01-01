@@ -49,9 +49,11 @@ package only reads.
   Its endpoint and trust come from there too: `AWS_ENDPOINT_URL` (or
   `AWS_ENDPOINT_URL_SECRETS_MANAGER`), the profile's `endpoint_url`, and `AWS_CA_BUNDLE`. Whoever
   sets the pipeline's environment chooses where its credentials go and whose answers it trusts, so
-  treat those like credentials. An endpoint that isn't https is refused with `ValueError`.
+  treat those like credentials. botocore also writes its TLS session keys to the file `SSLKEYLOGFILE`
+  names, with which captured traffic can be decrypted: never set it in production. An endpoint that isn't https is refused with `ValueError`.
   Pass `client=` to use your own (`boto3.client("secretsmanager", region_name=...)`), configured with
-  its own timeouts and retries; the writer leaves it open. botocore is synchronous, so
+  its own timeouts and retries; the writer leaves it open. One with a plain http endpoint anywhere but
+  this machine, or made with `verify=False`, is refused. botocore is synchronous, so
   `pull_secrets_async` makes each call in a worker thread.
 
 **A secret never becomes a `str`.** As `hkdfguard-cache-awssecretsmanager` does, the writer

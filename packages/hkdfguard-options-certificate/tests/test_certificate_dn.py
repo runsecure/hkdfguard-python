@@ -74,3 +74,10 @@ def test_a_name_is_rendered_as_dotnet_renders_it() -> None:
                       x509.NameAttribute(x509.ObjectIdentifier("1.2.3.4"), "x"), x509.NameAttribute(NameOID.COMMON_NAME, " padded ")])
     assert str(DistinguishedName.of(name)) == 'CN=" padded ", OID.1.2.3.4=x, O="Contoso, Ltd", C=US'
     assert repr(DistinguishedName.parse("CN=a+O=b")) == "DistinguishedName('CN=a + O=b')"
+
+
+@pytest.mark.parametrize(("configured", "actual"), [("CN=admin", "CN=adm\u0131n"), ("CN=ops", "CN=op\u017f"), ("CN=INGRESS", "CN=\u0131ngre\u017f\u017f")])
+def test_a_letter_outside_ascii_never_matches_one_inside_it(configured: str, actual: str) -> None:
+    assert not DistinguishedName.parse(configured).matches(DistinguishedName.parse(actual))
+    assert not DistinguishedName.parse(actual).matches(DistinguishedName.parse(configured))
+    assert DistinguishedName.parse(actual).matches(DistinguishedName.parse(actual))

@@ -629,6 +629,7 @@ def _path_expression(operation: Operation, mount: Parameter | None, paths: list[
     # with options' or the default - as vault-client-go's strings.Replace(..., url.PathEscape(...)).
     parts: list[str] = []
     text = "/v1"
+    after_mount = False
     for match in _PLACEHOLDER.finditer(operation.path + "{}"):
         text += match.group(1)
         placeholder = match.group(2)
@@ -636,14 +637,23 @@ def _path_expression(operation: Operation, mount: Parameter | None, paths: list[
             break
         if text:
             parts.append(literal(text))
-        text = ""
+        text_before, text = text, ""
         if mount is not None and placeholder == mount.name:
-            parts.append(f"_client.escape_path_segment(_client.mount_path_or(options, {literal(_mount_default(operation, mount))}))")
+            # A secrets engine's mount path straight after /v1/ could name Vault's own API; an auth method's is under /v1/auth/.
+            is_engine = text_before == "/v1/"
+            mount_path_or = "secrets_mount_path_or" if is_engine else "mount_path_or"
+            parts.append(f"_client.escape_path_segment(_client.{mount_path_or}(options, {literal(_mount_default(operation, mount))}))")
+            after_mount = is_engine
             continue
         parameter = next((p for p in paths if p.parameter.name == placeholder), None)
         if parameter is None:
             raise ValueError(f"Operation {operation.id}'s path {operation.path} has a placeholder {{{placeholder}}} with no parameter.")
-        parts.append(f"_client.escape_path_segment({parameter.name})")
+        if after_mount and text_before == "/":
+            # Straight after the mount path (KV version 1), where a namespace's API would be too.
+            parts.append(f"_client.escape_secret_path({parameter.name}, options)")
+        else:
+            parts.append(f"_client.escape_path_segment({parameter.name})")
+        after_mount = False
     if text:
         parts.append(literal(text))
     return parts
