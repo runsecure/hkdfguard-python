@@ -1,4 +1,7 @@
-"""What a Secrets Manager client must not be: one that reads secrets where others can read or change them."""
+"""What a Secrets Manager client must not be: one that reads secrets where others can read or change them.
+
+Shared by ``hkdfguard-cache-awssecretsmanager`` and ``hkdfguard-pipeline-awssecretsmanager``: both depend
+on this distribution, and the writer never on the runtime cache."""
 
 from __future__ import annotations
 

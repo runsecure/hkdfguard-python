@@ -326,9 +326,9 @@ class LoadedCertificate:
             with self._condition:
                 if self._closed:
                     raise ObjectClosedError("The certificate has been closed.")
-            return _without_key_log(ssl.create_default_context(purpose, cadata=pem.decode("ascii")))
+            return _without_key_log(ssl.create_default_context(purpose, cadata=pem.decode("ascii")))  # NOSONAR - clients verify; a server's default, see above
         with self._use() as key:
-            context = _without_key_log(ssl.create_default_context(purpose))
+            context = _without_key_log(ssl.create_default_context(purpose))  # NOSONAR - clients verify; a server's default, see above
             with _private_files.private_directory() as directory:
                 chain_file = directory.write("chain.pem", pem)
                 key.load_tls(context, directory, chain_file)

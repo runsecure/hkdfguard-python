@@ -29,10 +29,10 @@ def normalize(thumbprint: str | None) -> str | None:
 def matches(certificate: x509.Certificate, normalized: str) -> bool:
     """Whether the certificate's hash - SHA-1 or SHA-256, by the normalized thumbprint's length - is it."""
     # SHA-1 because that is what Windows and macOS show as a thumbprint; a SHA-256 one is accepted too.
-    algorithm = hashes.SHA1() if len(normalized) == 40 else hashes.SHA256()  # noqa: S303
+    algorithm = hashes.SHA1() if len(normalized) == 40 else hashes.SHA256()  # noqa: S303  # NOSONAR - see above
     return certificate.fingerprint(algorithm).hex().upper() == normalized
 
 
 def of(certificate: x509.Certificate) -> str:
     """The certificate's SHA-1 thumbprint, as Windows and macOS show it: upper-case hex."""
-    return certificate.fingerprint(hashes.SHA1()).hex().upper()  # noqa: S303
+    return certificate.fingerprint(hashes.SHA1()).hex().upper()  # noqa: S303  # NOSONAR - an identifier, for messages

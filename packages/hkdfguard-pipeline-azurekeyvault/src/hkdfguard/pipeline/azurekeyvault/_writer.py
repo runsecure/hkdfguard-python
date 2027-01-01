@@ -11,9 +11,9 @@ from azure.core.exceptions import HttpResponseError
 from azure.keyvault.secrets import SecretClient
 from hkdfguard.abstractions import CryptographicError, PipelineValueEncryptor
 from hkdfguard.cache import ResponseBody, SecretJsonBody
+from hkdfguard.cache._azure_key_vault_transport import KeyVaultTransport
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
-from hkdfguard.pipeline.azurekeyvault._transport import KeyVaultTransport
 
 _POLICY: Final = SecretCapturePolicy()
 _VALUE_PROPERTY: Final = "value"

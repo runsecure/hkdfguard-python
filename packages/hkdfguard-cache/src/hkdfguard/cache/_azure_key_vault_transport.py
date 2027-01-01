@@ -1,4 +1,8 @@
-"""The HTTP transport of the cache's own SecretClient: azure-core's, without TLS key logging."""
+"""The HTTP transport of the SecretClient that ``hkdfguard-cache-azurekeyvault`` and
+``hkdfguard-pipeline-azurekeyvault`` each make: azure-core's, without TLS key logging.
+
+Here because both depend on this distribution, and the writer never on the runtime cache. Only they
+import it: they require the Azure SDK, which this distribution doesn't."""
 
 from __future__ import annotations
 

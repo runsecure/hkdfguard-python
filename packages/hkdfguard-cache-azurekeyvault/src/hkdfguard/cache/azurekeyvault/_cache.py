@@ -14,8 +14,8 @@ from azure.core.exceptions import HttpResponseError
 from azure.keyvault.secrets import SecretClient
 from hkdfguard.abstractions import CryptographicError, KeyRing
 from hkdfguard.cache import RemoteSecretCache, SecretNameMatching, SecretValueSink
+from hkdfguard.cache._azure_key_vault_transport import KeyVaultTransport
 from hkdfguard.cache.azurekeyvault._capture import CAPTURE_OPTION, Capture, SecretCapturePolicy
-from hkdfguard.cache.azurekeyvault._transport import KeyVaultTransport
 
 _POLICY: Final = SecretCapturePolicy()
 

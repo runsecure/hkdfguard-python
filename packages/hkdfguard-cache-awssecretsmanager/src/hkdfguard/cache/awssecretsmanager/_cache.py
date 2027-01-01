@@ -10,8 +10,8 @@ from typing import Any, Final, Protocol
 from botocore.exceptions import ClientError
 from hkdfguard.abstractions import CryptographicError, KeyRing
 from hkdfguard.cache import RemoteSecretCache, SecretNameMatching, SecretValueSink
+from hkdfguard.cache._aws_client_rules import check_client
 from hkdfguard.cache.awssecretsmanager import _capture
-from hkdfguard.cache.awssecretsmanager._client_rules import check_client
 
 _NAME_PUNCTUATION: Final = frozenset("/_+=.@-")
 _NOT_FOUND: Final = "ResourceNotFoundException"

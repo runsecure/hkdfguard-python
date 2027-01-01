@@ -9,9 +9,9 @@ import botocore.session
 from botocore.exceptions import ClientError
 from hkdfguard.abstractions import CryptographicError, PipelineValueEncryptor
 from hkdfguard.cache import ResponseBody, SecretJsonBody
+from hkdfguard.cache._aws_client_rules import check_client
 from hkdfguard.pipeline import SecretPipelineWriter, SecretRequest
 from hkdfguard.pipeline.awssecretsmanager import _capture
-from hkdfguard.pipeline.awssecretsmanager._client_rules import check_client
 
 _NAME_PUNCTUATION: Final = frozenset("/_+=.@-")
 _NOT_FOUND: Final = "ResourceNotFoundException"
