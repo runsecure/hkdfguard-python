@@ -331,7 +331,7 @@ def test_a_keys_spans_carry_its_algorithm_by_its_dotnet_name(spans: InMemorySpan
     for algorithm in AeadAlgorithm:
         with new_key(algorithm) as key:
             key.decrypt(key.encrypt(bytearray(b"x")), bytearray(4))
-    names = [(s.name, s.attributes[AttributeNames.ALGORITHM]) for s in spans.get_finished_spans()  # type: ignore[index]
+    names = [(s.name, s.attributes[AttributeNames.ALGORITHM]) for s in spans.get_finished_spans()
              if s.name in (SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT, SpanNames.DataProtection.KEY_WRAPPED_KEY_DECRYPT)]
     assert names == [(SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT, "Aes256Gcm"), (SpanNames.DataProtection.KEY_WRAPPED_KEY_DECRYPT, "Aes256Gcm"),
                      (SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT, "ChaCha20Poly1305"),
@@ -1012,7 +1012,7 @@ def test_an_ephemeral_key_at_its_limit_rotates_early_and_the_failing_call_still_
         (started,) = handler.with_event_id(HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_STARTED)
         assert started.levelno == logging.INFO and "version 1 can no longer encrypt" in started.getMessage()
         assert handler.with_event_id(HkdfGuardEventId.EPHEMERAL_KEY_ROTATED)
-    triggers = [s.attributes[AttributeNames.TRIGGER] for s in spans.get_finished_spans()  # type: ignore[index]
+    triggers = [s.attributes[AttributeNames.TRIGGER] for s in spans.get_finished_spans()
                 if s.name == SpanNames.DataProtection.KEY_RING_ROTATE_EPHEMERAL]
     assert triggers == ["limit"]
 
