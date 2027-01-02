@@ -214,7 +214,7 @@ def test_background_task_terminated_writes_a_critical_entry_carrying_the_excepti
     assert getattr(record, "event.name") == "BackgroundTaskTerminated"
     assert record.getMessage() == ("The ephemeral key rotation stopped unexpectedly and will not run again until the process restarts. "
                                    "The current ephemeral key stays in use.")
-    assert record.exc_info is not None and record.exc_info[1] is failure
+    assert record.exc_info and record.exc_info[1] is failure
 
 
 def test_cache_span_names_match_every_port() -> None:
@@ -255,7 +255,7 @@ def test_operation_failed_writes_an_error_entry_carrying_the_exception() -> None
     assert record.levelno == logging.ERROR
     assert _event_id(record) == 2
     assert record.getMessage() == "hkdfguard.cache.add failed."
-    assert record.exc_info is not None and record.exc_info[1] is failure
+    assert record.exc_info and record.exc_info[1] is failure
 
 
 @pytest.mark.parametrize(("log", "event_id", "level", "message"), [

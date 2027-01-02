@@ -331,7 +331,7 @@ def test_a_keys_spans_carry_its_algorithm_by_its_dotnet_name(spans: InMemorySpan
     for algorithm in AeadAlgorithm:
         with new_key(algorithm) as key:
             key.decrypt(key.encrypt(bytearray(b"x")), bytearray(4))
-    names = [(s.name, s.attributes[AttributeNames.ALGORITHM]) for s in spans.get_finished_spans()  # type: ignore[index]
+    names = [(s.name, s.attributes[AttributeNames.ALGORITHM]) for s in spans.get_finished_spans()
              if s.name in (SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT, SpanNames.DataProtection.KEY_WRAPPED_KEY_DECRYPT)]
     assert names == [(SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT, "Aes256Gcm"), (SpanNames.DataProtection.KEY_WRAPPED_KEY_DECRYPT, "Aes256Gcm"),
                      (SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT, "ChaCha20Poly1305"),
@@ -905,7 +905,7 @@ def test_rotate_closes_a_key_it_could_not_add_and_refuses_at_the_last_version() 
         assert not ring._rotate_ephemeral_key(lambda: created.append(1) or TrackingKey(), logger, never_stopping)  # type: ignore[func-returns-value]
         assert created == []
         (entry,) = handler.records
-        assert entry.exc_info is not None and "no higher version" in str(entry.exc_info[1])
+        assert entry.exc_info and "no higher version" in str(entry.exc_info[1])
 
 
 def test_rotate_during_shutdown_reraises_and_still_closes_its_key() -> None:
@@ -962,7 +962,7 @@ def test_rotation_thread_keeps_rotating_after_an_escaping_failure() -> None:
 
     assert not thread.is_alive()
     (failure, *_) = handler.with_event_id(HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_FAILED)
-    assert failure.exc_info is not None and "tracer failed" in str(failure.exc_info[1])
+    assert failure.exc_info and "tracer failed" in str(failure.exc_info[1])
 
 
 def test_rotate_records_a_span_tagged_with_the_new_version_and_its_trigger(spans: InMemorySpanExporter) -> None:
@@ -1012,7 +1012,7 @@ def test_an_ephemeral_key_at_its_limit_rotates_early_and_the_failing_call_still_
         (started,) = handler.with_event_id(HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_STARTED)
         assert started.levelno == logging.INFO and "version 1 can no longer encrypt" in started.getMessage()
         assert handler.with_event_id(HkdfGuardEventId.EPHEMERAL_KEY_ROTATED)
-    triggers = [s.attributes[AttributeNames.TRIGGER] for s in spans.get_finished_spans()  # type: ignore[index]
+    triggers = [s.attributes[AttributeNames.TRIGGER] for s in spans.get_finished_spans()
                 if s.name == SpanNames.DataProtection.KEY_RING_ROTATE_EPHEMERAL]
     assert triggers == ["limit"]
 
