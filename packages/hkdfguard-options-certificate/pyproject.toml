@@ -1,14 +1,14 @@
 [project]
 name = "hkdfguard-options-certificate"
-version = "0.9.4"
+version = "0.9.5"
 description = "Plain-data, validated options naming one X.509 certificate - in the Windows store, a macOS keychain, an OpenSSL provider or a password-protected file - and the loader that opens it without exporting an OS-held key."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-options==0.9.4",
-    "hkdfguard-securefile==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-options==0.9.5",
+    "hkdfguard-securefile==0.9.5",
     "cryptography>=50",
 ]
 classifiers = [

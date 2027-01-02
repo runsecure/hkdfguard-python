@@ -1,15 +1,15 @@
 [project]
 name = "hkdfguard-pipeline-hashicorpvault"
-version = "0.9.4"
+version = "0.9.5"
 description = "The end of a provisioning pipeline over HashiCorp Vault's KV secrets engine: pulls a fixed list of secrets, taking each out of the response before it can become a str, encrypts it at once with a pipeline data protector and writes one encrypted file per secret."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-cache==0.9.4",
-    "hkdfguard-pipeline==0.9.4",
-    "hkdfguard-integration-hashicorpvault==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-cache==0.9.5",
+    "hkdfguard-pipeline==0.9.5",
+    "hkdfguard-integration-hashicorpvault==0.9.5",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

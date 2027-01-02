@@ -1,15 +1,15 @@
 [project]
 name = "hkdfguard-native"
-version = "0.9.4"
+version = "0.9.5"
 description = "The native HkdfGuard runtime: key files and native ephemeral keys held in the native library's protected memory, and protected certificate passwords."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-native-interop==0.9.4",
-    "hkdfguard-cryptoprovider-managed==0.9.4",
-    "hkdfguard-diagnostics==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-native-interop==0.9.5",
+    "hkdfguard-cryptoprovider-managed==0.9.5",
+    "hkdfguard-diagnostics==0.9.5",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

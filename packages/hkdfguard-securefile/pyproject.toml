@@ -1,12 +1,12 @@
 [project]
 name = "hkdfguard-securefile"
-version = "0.9.4"
+version = "0.9.5"
 description = "Reads a secrets file, a certificate or any other file only from where no untrusted account could have written or replaced it: the native library's location checks, in Python."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

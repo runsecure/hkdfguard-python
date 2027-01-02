@@ -1,13 +1,13 @@
 [project]
 name = "hkdfguard-integration-configurationresolver"
-version = "0.9.4"
+version = "0.9.5"
 description = "Resolves the ${name} items in a template - a connection string, a configuration file - from HkdfGuard's protected caches, and caches resolved templates encrypted: the port of HkdfGuard.Integration.ConfigurationResolver, with the parts of ConfigurationResolver it uses."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-diagnostics==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-diagnostics==0.9.5",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

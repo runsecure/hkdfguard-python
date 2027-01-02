@@ -1,12 +1,12 @@
 [project]
 name = "hkdfguard-dataencryptionkey"
-version = "0.9.4"
+version = "0.9.5"
 description = "Versioned key rings of data encryption keys, string data protectors, and the enc::v{version}::{base64} format."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

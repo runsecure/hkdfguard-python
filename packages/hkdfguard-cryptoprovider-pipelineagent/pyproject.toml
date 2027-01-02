@@ -1,14 +1,14 @@
 [project]
 name = "hkdfguard-cryptoprovider-pipelineagent"
-version = "0.9.4"
+version = "0.9.5"
 description = "Encrypts a pipeline's secrets under a DEK held by the native hkdfguard-pipeline agent, never by the Python process (Linux)."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-dataencryptionkey==0.9.4",
-    "hkdfguard-diagnostics==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-dataencryptionkey==0.9.5",
+    "hkdfguard-diagnostics==0.9.5",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

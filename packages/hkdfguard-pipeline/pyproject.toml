@@ -1,14 +1,14 @@
 [project]
 name = "hkdfguard-pipeline"
-version = "0.9.4"
+version = "0.9.5"
 description = "The shared base of the secret pipeline writers: pull a fixed list of secrets, encrypt each at once with a pipeline data protector bound to its file name, and write one encrypted file per secret, the layout FilePerSecretCache reads."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-cache==0.9.4",
-    "hkdfguard-securefile==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-cache==0.9.5",
+    "hkdfguard-securefile==0.9.5",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

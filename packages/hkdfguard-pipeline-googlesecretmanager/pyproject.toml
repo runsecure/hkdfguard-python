@@ -1,14 +1,14 @@
 [project]
 name = "hkdfguard-pipeline-googlesecretmanager"
-version = "0.9.4"
+version = "0.9.5"
 description = "The end of a provisioning pipeline over Google Cloud Secret Manager: pulls a fixed list of secrets, taking each payload out of the response before the client can parse it, encrypts it at once with a pipeline data protector and writes one encrypted file per secret."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-cache==0.9.4",
-    "hkdfguard-pipeline==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-cache==0.9.5",
+    "hkdfguard-pipeline==0.9.5",
     "google-cloud-secret-manager>=2.31",
 ]
 classifiers = [

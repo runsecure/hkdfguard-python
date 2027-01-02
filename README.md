@@ -16,7 +16,7 @@ On a host, the native HkdfGuard library (0.9.4 or later) holds every key file's 
 protected memory: Python hands it the path and never reads the key file or sees the DEK. A
 deployment pipeline encrypts the secrets under a DEK of its own and delivers that DEK to the host's
 `hkdfguard` tool, which wraps it into a key file - see
-[Deliver a DEK from a pipeline to a host](docs/how-to/deliver-a-dek.md). What changed in 0.9.4, and
+[Deliver a DEK from a pipeline to a host](docs/how-to/deliver-a-dek.md). What changed in 0.9.5, and
 what a host needs, is in the [release notes](docs/release-notes.md).
 
 ## Packages
@@ -861,9 +861,9 @@ safe is that the environment accepts only `main`, and `main` accepts only pull r
 3. **Trusted publishers.** For each of the twenty-four projects (including `hkdfguard`), a
    [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) (or a pending
    publisher for a new project) with owner `runsecure`, repository `hkdfguard-python`, workflow
-   `release.yml` and environment `pypi`. 0.9.4 adds four projects that need a pending publisher before
+   `release.yml` and environment `pypi`. 0.9.5 adds four projects that need a pending publisher before
    its first release: `hkdfguard-native-interop`, `hkdfguard-native`, `hkdfguard-cryptoprovider-managed`
-   and `hkdfguard-cryptoprovider-pipelineagent`. The projects 0.9.4 removed (`hkdfguard-keywrapping-v1`,
+   and `hkdfguard-cryptoprovider-pipelineagent`. The projects 0.9.5 removed (`hkdfguard-keywrapping-v1`,
    the four `hkdfguard-keywrapping-*` KMS wrappers and `hkdfguard-cryptoprovider-aesgcm256`) stay at
    0.9.2 and get no further releases.
 4. **Release app.** In the organization's settings (Developer settings > GitHub Apps), an app that can be

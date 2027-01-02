@@ -1,15 +1,15 @@
 [project]
 name = "hkdfguard-cache-jsonsecretsfile"
-version = "0.9.4"
+version = "0.9.5"
 description = "A protected read-only cache over one JSON file holding every secret, already encrypted, as a secret pipeline writes it: read through TrustedFile on the first lookup, every value authenticated under its name, and kept still encrypted."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-cache==0.9.4",
-    "hkdfguard-diagnostics==0.9.4",
-    "hkdfguard-securefile==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-cache==0.9.5",
+    "hkdfguard-diagnostics==0.9.5",
+    "hkdfguard-securefile==0.9.5",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

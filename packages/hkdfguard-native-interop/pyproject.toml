@@ -1,12 +1,12 @@
 [project]
 name = "hkdfguard-native-interop"
-version = "0.9.4"
+version = "0.9.5"
 description = "The verified ctypes layer over the platform's native HkdfGuard library: its functions, loaders, status codes and process hardening."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
     "cryptography>=50",
 ]
 classifiers = [

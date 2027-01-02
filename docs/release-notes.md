@@ -1,6 +1,9 @@
 # Release notes
 
-## 0.9.4 (pre-release)
+## 0.9.5 (pre-release)
+
+The first release since 0.9.2: the Python packages had no 0.9.4. Where these notes say 0.9.4, they mean
+the native library or hkdfguard-dotnet.
 
 The native HkdfGuard libraries now do the encryption and decryption. On a host, every data
 encryption key (DEK) stays inside the native library, in protected memory: Python hands the
@@ -35,7 +38,7 @@ a pipeline in one language can deliver a DEK to a host running the other.
 
 ### Packages
 
-| 0.9.2 | 0.9.4 | |
+| 0.9.2 | 0.9.5 | |
 |---|---|---|
 | `hkdfguard-keywrapping-v1` | **`hkdfguard-native-interop`** (`hkdfguard.native.interop`) | Loads the native library, with its load protections, and binds its C API: `HkdfGuardNative`, `NativeCapabilities`, `NativeStatus` |
 | (new) | **`hkdfguard-native`** (`hkdfguard.native`) | `NativeCryptoProviderFactory` (key files and native ephemeral keys) and `NativeSecretSource` |
@@ -47,7 +50,7 @@ The `hkdfguard` metapackage now installs twenty-three distributions. The removed
 distributions stay on PyPI at 0.9.2 and get no further releases; uninstall them when upgrading.
 
 Every dependency on a sibling distribution is now pinned to the release exactly
-(`hkdfguard-cache==0.9.4`). The distributions are released and tested together: upgrading the
+(`hkdfguard-cache==0.9.5`). The distributions are released and tested together: upgrading the
 metapackage, or any one component, now upgrades every sibling it needs, where before
 `pip install -U hkdfguard` left installed siblings at their old versions. Mixing components from
 different releases is refused by the installer; upgrade them together.

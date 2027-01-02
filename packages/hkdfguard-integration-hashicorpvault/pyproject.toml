@@ -1,14 +1,14 @@
 [project]
 name = "hkdfguard-integration-hashicorpvault"
-version = "0.9.4"
+version = "0.9.5"
 description = "A HashiCorp Vault client - a port of vault-client-go, its typed API generated from Vault's OpenAPI spec - holding tokens only protected by the key ring; and what every HkdfGuard Vault integration shares: the address, path and token checks, TLS, the retry limits and backoff, the token sources, and the errors Vault's refusals are reported as."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-diagnostics==0.9.4",
-    "hkdfguard-securefile==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-diagnostics==0.9.5",
+    "hkdfguard-securefile==0.9.5",
     "cryptography>=50",
 ]
 classifiers = [

@@ -1,35 +1,35 @@
 # The workspace root is also a metapackage for installing all twenty-three distributions.
 [project]
 name = "hkdfguard"
-version = "0.9.4"
+version = "0.9.5"
 description = "Install all HkdfGuard components for Python."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-diagnostics==0.9.4",
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-cryptoprovider-managed==0.9.4",
-    "hkdfguard-cryptoprovider-pipelineagent==0.9.4",
-    "hkdfguard-native-interop==0.9.4",
-    "hkdfguard-native==0.9.4",
-    "hkdfguard-securefile==0.9.4",
-    "hkdfguard-integration-hashicorpvault==0.9.4",
-    "hkdfguard-dataencryptionkey==0.9.4",
-    "hkdfguard-cache==0.9.4",
-    "hkdfguard-cache-jsonsecretsfile==0.9.4",
-    "hkdfguard-options==0.9.4",
-    "hkdfguard-options-certificate==0.9.4",
-    "hkdfguard-cache-awssecretsmanager==0.9.4",
-    "hkdfguard-cache-azurekeyvault==0.9.4",
-    "hkdfguard-cache-googlesecretmanager==0.9.4",
-    "hkdfguard-cache-hashicorpvault==0.9.4",
-    "hkdfguard-pipeline==0.9.4",
-    "hkdfguard-pipeline-awssecretsmanager==0.9.4",
-    "hkdfguard-pipeline-azurekeyvault==0.9.4",
-    "hkdfguard-pipeline-googlesecretmanager==0.9.4",
-    "hkdfguard-pipeline-hashicorpvault==0.9.4",
-    "hkdfguard-integration-configurationresolver==0.9.4",
+    "hkdfguard-diagnostics==0.9.5",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-cryptoprovider-managed==0.9.5",
+    "hkdfguard-cryptoprovider-pipelineagent==0.9.5",
+    "hkdfguard-native-interop==0.9.5",
+    "hkdfguard-native==0.9.5",
+    "hkdfguard-securefile==0.9.5",
+    "hkdfguard-integration-hashicorpvault==0.9.5",
+    "hkdfguard-dataencryptionkey==0.9.5",
+    "hkdfguard-cache==0.9.5",
+    "hkdfguard-cache-jsonsecretsfile==0.9.5",
+    "hkdfguard-options==0.9.5",
+    "hkdfguard-options-certificate==0.9.5",
+    "hkdfguard-cache-awssecretsmanager==0.9.5",
+    "hkdfguard-cache-azurekeyvault==0.9.5",
+    "hkdfguard-cache-googlesecretmanager==0.9.5",
+    "hkdfguard-cache-hashicorpvault==0.9.5",
+    "hkdfguard-pipeline==0.9.5",
+    "hkdfguard-pipeline-awssecretsmanager==0.9.5",
+    "hkdfguard-pipeline-azurekeyvault==0.9.5",
+    "hkdfguard-pipeline-googlesecretmanager==0.9.5",
+    "hkdfguard-pipeline-hashicorpvault==0.9.5",
+    "hkdfguard-integration-configurationresolver==0.9.5",
 ]
 
 [project.urls]

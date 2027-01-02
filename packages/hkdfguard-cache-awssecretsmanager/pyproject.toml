@@ -1,14 +1,14 @@
 [project]
 name = "hkdfguard-cache-awssecretsmanager"
-version = "0.9.4"
+version = "0.9.5"
 description = "A protected read-only cache over AWS Secrets Manager: each secret is read on its first lookup, taken out of the response before botocore can make it a str, encrypted under the key ring's current key and cached only as ciphertext."
 license = "MPL-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "hkdfguard-abstractions==0.9.4",
-    "hkdfguard-cache==0.9.4",
-    "hkdfguard-diagnostics==0.9.4",
+    "hkdfguard-abstractions==0.9.5",
+    "hkdfguard-cache==0.9.5",
+    "hkdfguard-diagnostics==0.9.5",
     "botocore>=1.40",
 ]
 classifiers = [
