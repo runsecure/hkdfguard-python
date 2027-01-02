@@ -1,29 +1,101 @@
 name: Release
 
-# Publishes hkdfguard and the twenty-three hkdfguard-* distributions together.
+# Publishes hkdfguard and the twenty-three hkdfguard-* distributions together, to PyPI and as one
+# GitHub Release, and creates the version's signed tag and its release/<version> branch. The same
+# design as hkdfguard-dotnet's release.yml.
 #
-#   * Push a tag "vX.Y.Z" that is on main and signed by a key .github/release-signers lists: tests, builds, checks, creates a GitHub Release with
-#     signed provenance, and publishes the wheels and sdists to PyPI using trusted publishing.
-#     The tag must equal the version in the root and every packages/*/pyproject.toml, and every
-#     sibling dependency must be pinned to it (python scripts/set-version.py X.Y.Z writes both).
-#   * Run manually (Actions > Release > Run workflow): tests, builds and checks only; nothing is published.
+# Started by hand, from main, never by pushing a tag. Merge the version (python
+# scripts/set-version.py X.Y.Z, uv lock, and its heading in docs/release-notes.md), then:
 #
-# No PyPI API token is stored in this workflow.
+#   gh workflow run release.yml --ref main -f version=X.Y.Z
+#
+# A pushed tag would run the tagged commit's own copy of this file, so whoever pushed it would
+# control every check here. Instead, the "pypi" environment accepts only runs from main, and GitHub
+# applies that before a job in it starts: only the copy merged into main can publish. That is a
+# repository setting, not something this file can do: see README.md, "One-time setup".
+#
+# To rehearse, add -f testpypi=true: the same build and checks, then an upload to test.pypi.org and
+# nothing else - no tag, no branch, no GitHub Release, no PyPI. It may run from any branch.
+#
+#   version           the version every pyproject.toml and the release notes are prepared for, which
+#                     no tag and no file on PyPI has yet.
+#   ci                ci.yml, as every pull request runs it.
+#   build             builds the distributions, and records their digest.
+#   check-metadata    twine check, on a machine of its own.
+#   verify            checks the distributions where no build code ran, and attests them.
+#   testpypi          a rehearsal's end.
+#   publish *         waits for approval. Creates the signed tag and the branch, then uploads to PyPI.
+#   github-release    last, when everything it describes exists.
+#   verify-published  waits for PyPI to serve every file, and checks each is the one built here.
+#
+# If a job fails, use "Re-run failed jobs" on the same run, never a new run once the tag exists: a
+# re-run keeps the files already built, and passes over what is already published after checking it
+# is the same. See README.md, "If a release fails".
+#
+# The distributions pass between jobs by artifact id, never by name, and every job checks them
+# against the build job's digest before it uses them: any job in the run can replace an artifact.
+#
+# No PyPI API token and no signing key is stored.
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to release, without the v: 1.0.0, or 1.0.0rc1"
+        required: true
+        type: string
+      testpypi:
+        description: "Rehearse: upload to TestPyPI only, and release nothing"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# One release at a time, whatever its version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      # Says early what the pypi environment's deployment rule enforces.
+      - name: Require main
+        if: ${{ !inputs.testpypi }}
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          [ "$REF" = refs/heads/main ] \
+            || { echo "::error::Releases run only from main; this run is on $REF. Run it with --ref main."; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # every tag, for the check below
+          persist-credentials: false
+      - name: Check the version
+        id: version
+        env:
+          VERSION: ${{ inputs.version }}
+          REHEARSAL: ${{ inputs.testpypi && '--rehearsal' || '' }}
+        run: python3 scripts/check-release.py version "$VERSION" ${REHEARSAL:+"$REHEARSAL"}
+      - name: Require a version with no tag
+        if: ${{ !inputs.testpypi }}
+        env:
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          [ -z "$(git tag --list "$TAG")" ] \
+            || { echo "::error::$TAG already exists. If its release failed part way, re-run that run's failed jobs; otherwise use a new version."; exit 1; }
+
   ci:
+    needs: version
     uses: ./.github/workflows/ci.yml
 
   build:
-    needs: ci
+    needs: [version, ci]
     runs-on: ubuntu-latest
     outputs:
       dist-id: ${{ steps.upload.outputs.artifact-id }}
@@ -31,7 +103,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # the tag's commit is compared with main
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -39,80 +110,24 @@ jobs:
           # wrote could hold an unpacked build backend that --require-hashes never re-hashes.
           enable-cache: false
 
-      - name: A release tag must be on main
-        if: github.ref_type == 'tag'
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          git merge-base --is-ancestor "refs/tags/${TAG}" refs/remotes/origin/main \
-            || { echo "::error::Tag ${TAG} is not on main; refusing to release it."; exit 1; }
-
-      # The tag is fetched again as itself: on a tag push, checkout can leave it as a plain ref
-      # without its tag object, and so without its signature. The allowed signers come from main,
-      # never from the tagged commit, so a tag can't bring its own key. (The workflow file itself
-      # still comes from the tagged commit; the tag ruleset and the environments' reviewers are what
-      # stop someone who can push tags and edits this step out.) The token is passed to this one
-      # fetch only, since checkout keeps no credentials.
-      #
-      # verify-tag checks the signature on whatever tag object the ref points at, so two more checks
-      # bind that object to this release: its own "tag" header must name this tag, and it must
-      # resolve to the commit being built. Without them, a new ref pointing at an old release's
-      # signed tag object would pass and publish old code as a new version.
-      - name: Require a tag signed by a release signer
-        if: github.ref_type == 'tag'
-        env:
-          TAG: ${{ github.ref_name }}
-          COMMIT: ${{ github.sha }}
-          TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=$auth" \
-            fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
-          [ "$(git cat-file -t "refs/tags/$TAG")" = tag ] \
-            || { echo "::error::$TAG is not an annotated, signed tag"; exit 1; }
-          signers="$RUNNER_TEMP/release-signers"
-          git show refs/remotes/origin/main:.github/release-signers > "$signers" \
-            || { echo "::error::main has no .github/release-signers"; exit 1; }
-          # git picks the verifier from the signature itself, not from gpg.format: OpenPGP's and
-          # X.509's are replaced with a program that always fails, so only an SSH signature passes.
-          git -c gpg.format=ssh -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false \
-            -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$TAG" \
-            || { echo "::error::$TAG is not signed by a key in main's .github/release-signers"; exit 1; }
-          named="$(git cat-file tag "refs/tags/$TAG" | sed -n '/^$/q; s/^tag //p')"
-          [ "$named" = "$TAG" ] \
-            || { echo "::error::$TAG points at the signed tag object for '$named', not for $TAG"; exit 1; }
-          [ "$(git rev-parse --verify "refs/tags/$TAG^{commit}")" = "$COMMIT" ] \
-            || { echo "::error::$TAG does not resolve to the commit being built ($COMMIT)"; exit 1; }
-          echo "$TAG is signed by a release signer and names $COMMIT."
-
       # The backend that builds what gets attested and published is pinned by version and hash
       # (build-constraints.txt); uv.lock doesn't reach uv build's isolated build environment.
       - run: uv build --all-packages --out-dir dist --build-constraints build-constraints.txt --require-hashes
 
-      - name: Check the distributions (versions, licence, namespace, tag)
-        env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: python3 scripts/check-dist.py dist ${TAG:+--tag "$TAG"}
-
-      # Every later job compares what it downloads with this before it uses it, so a stored artifact
-      # that was replaced or added to is not attested, released or published.
+      # uv build writes a .gitignore into dist, which isn't uploaded.
       - name: Record the distributions' digest
         id: digest
-        working-directory: dist
         run: |
           set -euo pipefail
-          printf '%s\0' *.whl *.tar.gz | LC_ALL=C sort -z | xargs -0 sha256sum -- | tee /dev/stderr \
-            | sha256sum | sed 's/ .*//; s/^/sha256=/' >> "$GITHUB_OUTPUT"
+          rm -f dist/.gitignore
+          sha256="$(python3 scripts/check-release.py digest dist)"
+          echo "sha256=$sha256" | tee -a "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: dist
-          path: |
-            dist/*.whl
-            dist/*.tar.gz
+          path: dist/
           if-no-files-found: error
 
   # A job of its own, so twine and what it installs run on another machine than the one whose files
@@ -132,90 +147,241 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.dist-id }}
           path: dist
       - name: Require the files the build job made, and no others
-        working-directory: dist
         env:
           EXPECTED: ${{ needs.build.outputs.dist-sha256 }}
-        run: |
-          set -euo pipefail
-          actual="$(find . -mindepth 1 ! -type d -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum -- | tee /dev/stderr | sha256sum | sed 's/ .*//')"
-          [ -n "$EXPECTED" ] && [ "$actual" = "$EXPECTED" ] \
-            || { echo "::error::dist is not what the build job made ($actual, not $EXPECTED)"; exit 1; }
+        run: python3 scripts/check-release.py digest dist --expect "$EXPECTED"
       # twine is pinned by uv.lock (with hashes), never resolved fresh from PyPI at release time.
       - run: uv run --locked --no-build --only-group dist twine check --strict dist/*.whl dist/*.tar.gz
 
-  github-release:
-    name: GitHub release with signed provenance
-    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: [build, check-metadata]
+  # Runs no build or third-party package code, so neither can influence the checks or the attestation.
+  verify:
+    needs: [version, build, check-metadata]
     runs-on: ubuntu-latest
-    environment:
-      name: github-release
     permissions:
-      contents: write # create the release and upload the files
+      contents: read
       id-token: write # Sigstore signs with this run's OIDC identity
       attestations: write # store the signed provenance with the repository
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build.outputs.dist-id }}
           path: dist
       - name: Require the files the build job made, and no others
-        working-directory: dist
         env:
           EXPECTED: ${{ needs.build.outputs.dist-sha256 }}
-        run: |
-          set -euo pipefail
-          actual="$(find . -mindepth 1 ! -type d -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum -- | tee /dev/stderr | sha256sum | sed 's/ .*//')"
-          [ -n "$EXPECTED" ] && [ "$actual" = "$EXPECTED" ] \
-            || { echo "::error::dist is not what the build job made ($actual, not $EXPECTED)"; exit 1; }
-      # Signs every file with a keyless Sigstore certificate naming this repository, workflow and
-      # tag. The release notes below give the command that checks all three.
+        run: python3 scripts/check-release.py digest dist --expect "$EXPECTED"
+      - name: Check the distributions (version, pins, licence, namespace)
+        env:
+          TAG: v${{ needs.version.outputs.version }}
+        run: python3 scripts/check-dist.py dist --tag "$TAG"
+      # Signs every file with a keyless Sigstore certificate naming this repository, workflow, branch
+      # and commit. README.md, "Releasing", gives the command that checks them all.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !inputs.testpypi }}
         with:
           subject-path: |
             dist/*.whl
             dist/*.tar.gz
+
+  testpypi:
+    name: Publish to TestPyPI (rehearsal)
+    if: ${{ inputs.testpypi }}
+    needs: [version, build, verify]
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/hkdfguard/
+    permissions:
+      contents: read
+      id-token: write # exchange the GitHub OIDC identity for a short-lived TestPyPI token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.dist-id }}
+          path: dist
+      - name: Require the files the build job made, and no others
+        env:
+          EXPECTED: ${{ needs.build.outputs.dist-sha256 }}
+        run: python3 scripts/check-release.py digest dist --expect "$EXPECTED"
+      # skip-existing alone would pass over any file of the same name. After this, only the same file.
+      - name: Require anything already on TestPyPI to be the same
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: python3 scripts/check-release.py published dist "$VERSION" --index testpypi
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  # Everything that can't be undone, behind one approval. Builds nothing.
+  publish:
+    name: Publish to PyPI
+    if: ${{ !inputs.testpypi }}
+    needs: [version, build, verify]
+    runs-on: ubuntu-latest
+    # PyPI's trusted publishers and the release app's workload federation policy both trust this
+    # environment. Restrict it to main, with a required reviewer, in the repository settings.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/hkdfguard/
+    permissions:
+      contents: read # checkout; the tag and the branch use the release app's token
+      attestations: read # check the distributions' provenance
+      id-token: write # the release app, the tag's signature and PyPI sign-in (OIDC)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # tags and history, for release-tag.sh
+          persist-credentials: false
+      # By id, then checked: this job can wait days for approval.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.dist-id }}
+          path: dist
+      - name: Require the files the build job made, and no others
+        env:
+          EXPECTED: ${{ needs.build.outputs.dist-sha256 }}
+        run: python3 scripts/check-release.py digest dist --expect "$EXPECTED"
+
+      # Signed by this workflow's own identity, so it holds even against something that could replace
+      # an artifact and its digest.
+      - name: Check the distributions' provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for file in dist/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref refs/heads/main --source-digest "$COMMIT" --deny-self-hosted-runners > /dev/null \
+              || { echo "::error::$file has no valid attestation from this workflow at $COMMIT"; exit 1; }
+            echo "$file: provenance verified"
+          done
+
+      # skip-existing below alone would pass over any file of the same name, whoever had uploaded it.
+      # After this, only the same file. Before the tag, so a version that can't be completed gets none.
+      - name: Require anything already on PyPI to be the same
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: python3 scripts/check-release.py published dist "$VERSION"
+
+      # Pinned by version and SHA-256. To update, take the new version's
+      # gitsign_<version>_linux_amd64 line from its release's checksums.txt.
+      - name: Get gitsign
+        env:
+          GITSIGN_VERSION: 0.18.0
+          GITSIGN_SHA256: 2bc625472a08fea3bb6a57982c7d8b4978d1032251d305ceef3bf2ded0ca4483
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gitsign"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 -o "$RUNNER_TEMP/gitsign/gitsign" \
+            "https://github.com/sigstore/gitsign/releases/download/v$GITSIGN_VERSION/gitsign_${GITSIGN_VERSION}_linux_amd64"
+          echo "$GITSIGN_SHA256  $RUNNER_TEMP/gitsign/gitsign" | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/gitsign/gitsign"
+          echo "$RUNNER_TEMP/gitsign" >> "$GITHUB_PATH"
+
+      # The only identity the v* tag ruleset lets create a tag. No key is stored: the app trusts this
+      # workflow, on main, in this environment. The token is for this repository's contents only, and
+      # is revoked when the job ends.
+      - name: Sign in as the release app
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          permission-contents: write
+
+      # Before PyPI: if GitHub refuses the tag, nothing has been published.
+      - name: Create the signed tag and the release branch
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          COMMIT: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          TOKEN: ${{ steps.app.outputs.token }}
+          APP: ${{ steps.app.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          git config user.name "${APP}[bot]"
+          git config user.email "${APP}[bot]@users.noreply.github.com"
+          scripts/release-tag.sh
+
+      # Uploads every file, each with a PEP 740 attestation. An upload isn't atomic: skip-existing
+      # lets a re-run of one that stopped part way upload the rest.
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
+
+  # The tag exists, so this needs no more than the repository's own token.
+  github-release:
+    name: GitHub release
+    needs: [version, build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload the files
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.dist-id }}
+          path: dist
+      - name: Require the files the build job made, and no others
+        env:
+          EXPECTED: ${{ needs.build.outputs.dist-sha256 }}
+        run: python3 scripts/check-release.py digest dist --expect "$EXPECTED"
+      # gh uploads every file to a draft and only then publishes it. A failed attempt can leave that
+      # draft behind, so a re-run deletes it; a published release is never touched.
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: v${{ needs.version.outputs.version }}
+          COMMIT: ${{ github.sha }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
-          # A version with a pre-release segment (dev, a, b, rc) is marked as a pre-release.
+          set -euo pipefail
+          if draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            [ "$draft" = true ] || { echo "::error::$TAG already has a published GitHub Release."; exit 1; }
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          # A 0.x version, or one with an a, b, rc or dev part, is never shown as the latest release.
           prerelease=""
-          if [[ "${TAG}" =~ (dev|a|b|rc)[0-9]*$ ]]; then prerelease="--prerelease"; fi
+          if [ "$PRERELEASE" = true ]; then prerelease="--prerelease"; fi
           # --repo alone would accept anything any workflow or branch of the repository attested.
           notes="Verify a downloaded file before you use it:
 
           \`\`\`
           gh attestation verify <file> --repo ${GITHUB_REPOSITORY} \\
             --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release.yml \\
-            --source-ref refs/tags/${TAG}
+            --source-ref refs/heads/main --source-digest ${COMMIT}
           \`\`\`"
-          gh release create "${TAG}" dist/*.whl dist/*.tar.gz \
-            --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" --notes "${notes}" --generate-notes ${prerelease}
+          gh release create "$TAG" dist/*.whl dist/*.tar.gz \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "$notes" --generate-notes ${prerelease}
 
-  pypi-publish:
-    name: Publish to PyPI
-    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: [build, github-release]
+  # A failure here undoes nothing; it says what PyPI serves isn't, or isn't yet, what was built.
+  verify-published:
+    needs: [version, build, publish]
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/
-    permissions:
-      id-token: write # exchange the GitHub OIDC identity for a short-lived PyPI token
+    timeout-minutes: 30
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build.outputs.dist-id }}
           path: dist
       - name: Require the files the build job made, and no others
-        working-directory: dist
         env:
           EXPECTED: ${{ needs.build.outputs.dist-sha256 }}
-        run: |
-          set -euo pipefail
-          actual="$(find . -mindepth 1 ! -type d -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum -- | tee /dev/stderr | sha256sum | sed 's/ .*//')"
-          [ -n "$EXPECTED" ] && [ "$actual" = "$EXPECTED" ] \
-            || { echo "::error::dist is not what the build job made ($actual, not $EXPECTED)"; exit 1; }
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        run: python3 scripts/check-release.py digest dist --expect "$EXPECTED"
+      - name: Compare with what PyPI serves
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: python3 scripts/check-release.py published dist "$VERSION" --wait 20

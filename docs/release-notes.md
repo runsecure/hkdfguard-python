@@ -52,6 +52,10 @@ metapackage, or any one component, now upgrades every sibling it needs, where be
 `pip install -U hkdfguard` left installed siblings at their old versions. Mixing components from
 different releases is refused by the installer; upgrade them together.
 
+Releases are now built from `main` by a workflow started by hand, which also creates the version's tag.
+To verify a file of this version or later, pass `gh attestation verify` the option `--source-ref
+refs/heads/main`, where 0.9.2 and earlier need `--source-ref refs/tags/v<version>`.
+
 The sdists now hold only each package's source, `pyproject.toml`, `README.md` and `LICENSE`. Tests,
 which couldn't run from an sdist, and their test data (certificates and keys among it) are no longer
 shipped, and the metapackage's sdist no longer carries every component's metadata files.

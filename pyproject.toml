@@ -124,6 +124,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # Tests deliberately use confusable characters and import platform-only modules lazily.
 "packages/*/tests/*" = ["S", "PLR", "N802", "B017", "SIM117", "RUF001", "PLC0415"]
+"scripts/tests/*" = ["S", "PLR"]
 
 [tool.mypy]
 strict = true

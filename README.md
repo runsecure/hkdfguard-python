@@ -750,27 +750,92 @@ uv build --all-packages --build-constraints build-constraints.txt --require-hash
 
 ## Releasing
 
-`.github/workflows/ci.yml` tests every push and pull request on Linux, Windows and macOS with Python
-3.12 to 3.14, lints, and builds and checks the packages. `.github/workflows/release.yml` creates a
-GitHub Release with Sigstore-signed build provenance, then publishes the metapackage and all
-twenty-three component distributions to PyPI using trusted publishing, without a stored PyPI token.
+`.github/workflows/ci.yml` tests every pull request, and every push to `main`, on Linux, Windows and
+macOS with Python 3.12 to 3.14, lints, and builds and checks the packages.
+`.github/workflows/release.yml` publishes the metapackage and all twenty-three component distributions
+to PyPI, and as a GitHub Release, with Sigstore-signed build provenance. It is started by hand, from
+`main`, never by pushing a tag, as hkdfguard-dotnet's is, and no PyPI token or signing key is stored.
 
-To release: run `python scripts/set-version.py <version>` (then `uv lock`), which sets the version in
-the root and every `packages/*/pyproject.toml` and pins every dependency on a sibling distribution to
-exactly that version; merge to `main`, then push a signed tag: `git tag -s v1.0.0 -m v1.0.0`, with
-`gpg.format=ssh` and a key `.github/release-signers` on `main` lists. The
-workflow refuses a tag that is not on `main`, not signed by such a key, or that differs from any package's version, and a build
-in which any sibling dependency is not pinned to the build's version. Running it by hand from the Actions tab builds and checks only.
-Every job after the build checks the files' SHA-256 digest against the build's before using them.
+### Cutting a release
 
-Verify a downloaded file against the workflow and tag that made it, since `--repo` alone accepts
+1. Run `python scripts/set-version.py <version>`, then `uv lock`. That sets the version in the root and
+   every `packages/*/pyproject.toml`, and pins every dependency on a sibling distribution to exactly
+   that version. Add a `## <version>` heading with the release's notes to `docs/release-notes.md`, and
+   merge it all to `main`.
+2. Start the **Release** workflow from `main`, on GitHub (Actions > Release > Run workflow) or with:
+
+   ```bash
+   gh workflow run release.yml --ref main -f version=1.0.0
+   ```
+
+3. Approve the `pypi` environment when asked. Check the version and commit first: nothing after this
+   can be undone.
+
+Never create the `v<version>` tag or the `release/<version>` branch by hand: the workflow creates both.
+It refuses a version other than the one every `pyproject.toml` has, one without release notes, and one
+that already has a tag or a file on PyPI. It runs CI, builds, and checks and attests the distributions.
+Once approved, it checks them again, creates the signed tag and the branch in one push, and uploads to
+PyPI. Then it publishes the GitHub Release, and checks that PyPI serves the files it built. Every job
+after the build checks the files' SHA-256 digest against the build's before using them. Versions `0.x`,
+and any with an `a`, `b`, `rc` or `dev` part, are published as GitHub pre-releases.
+
+The `release/<version>` branch marks what was released, and is a place to prepare a fix for it.
+Releases themselves are only ever cut from `main`.
+
+### Rehearsing on TestPyPI
+
+Tick **Rehearse** when starting the workflow, or add `-f testpypi=true`. It runs the same build and
+checks and uploads to [test.pypi.org](https://test.pypi.org), and does nothing else: no tag, no branch,
+no GitHub Release and no PyPI. It can run from any branch, and needs no release notes.
+
+```bash
+gh workflow run release.yml --ref develop -f version=1.0.0.dev1 -f testpypi=true
+```
+
+A file on TestPyPI can't be replaced either, so once the code has changed, rehearse it under a new
+version: `1.0.0.dev2`, set on a branch with `scripts/set-version.py`.
+
+### If a release fails
+
+Use **Re-run failed jobs** on the same run. That keeps the files already built. Don't start a new run
+for the same version once its tag exists; it is refused.
+
+| Failed in | What exists | What to do |
+|---|---|---|
+| Any job before publish | Nothing public | Re-run the failed jobs, or fix `main` and start a new run. |
+| publish, before the tag | Nothing public | The same. If GitHub refuses the tag because `main`'s workflows have changed since the run started, start a new run. |
+| publish, after the tag | The tag, the branch, perhaps some files on PyPI | Re-run the failed jobs and approve again. A tag, branch or file already there is checked and kept, never replaced. |
+| github-release | Everything on PyPI | Re-run the failed jobs. |
+| verify-published | Everything on PyPI | If it timed out, re-run it later. If a file differs, yank it on PyPI and investigate. |
+
+PyPI uploads are not atomic, so one can stop part way. The re-run uploads only what is missing, and only
+after checking that every file already there is, byte for byte, the one this run built. If a tagged
+version can't be completed, leave its tag and release a new version.
+
+### Verifying a release
+
+Verify a downloaded file against the workflow that made it, run from `main`, since `--repo` alone accepts
 anything any workflow or branch of the repository attested:
 
 ```bash
 gh attestation verify <file> --repo runsecure/hkdfguard-python \
   --signer-workflow runsecure/hkdfguard-python/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0
+  --source-ref refs/heads/main
 ```
+
+Add `--source-digest <commit>` to pin it to the commit the version's tag points at. Versions up to 0.9.2
+were released from their tag: use `--source-ref refs/tags/v<version>` for those.
+
+The tag is signed by the release workflow's own identity, through Sigstore, whose signatures GitHub may
+label "Unverified". Check it with [gitsign](https://github.com/sigstore/gitsign):
+
+```bash
+gitsign verify-tag v1.0.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/runsecure/hkdfguard-python/.github/workflows/release.yml@refs/heads/main
+```
+
+### Building and checking locally
 
 `python scripts/check-dist.py dist --tag v1.0.0` runs the same checks locally after the `uv build` above: one wheel and
 sdist per distribution, one version, exact sibling pins, each wheel installing only its own subpackage, and each
@@ -782,24 +847,42 @@ The build backend, hatchling, and everything it installs are pinned by version a
 whatever PyPI serves that day (`uv.lock` doesn't cover the isolated build environment). The file's
 header says how to regenerate it for a newer hatchling.
 
-One-time setup, before the first release:
+### One-time setup
 
-In the GitHub repository settings, create the environment `github-release`. Add required reviewers, so
-a pushed tag still waits for a person before the release is created.
+These are GitHub and PyPI settings, not code, and the release depends on every one. PyPI and the release
+app trust the environment's and the workflow file's *names*, not the file's contents. What makes that
+safe is that the environment accepts only `main`, and `main` accepts only pull requests that pass CI.
 
-Create a GitHub environment named `pypi` and configure its protection rules as needed. For each of the
-twenty-four projects (including `hkdfguard`), configure a [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
-(or a pending publisher for a new project) with owner `runsecure`, repository `hkdfguard-python`,
-workflow `release.yml`, and environment `pypi`. Every project must authorize this publisher.
-0.9.4 adds four projects that need a pending publisher before its first release:
-`hkdfguard-native-interop`, `hkdfguard-native`, `hkdfguard-cryptoprovider-managed` and
-`hkdfguard-cryptoprovider-pipelineagent`. The projects
-0.9.4 removed (`hkdfguard-keywrapping-v1`, the four `hkdfguard-keywrapping-*` KMS wrappers and
-`hkdfguard-cryptoprovider-aesgcm256`) stay at 0.9.2 and get no further releases.
+1. **Main ruleset.** A ruleset for `main` that requires a pull request and CI's status checks, and blocks
+   force pushes and deletion, with an empty bypass list. Check it applies: `gh api
+   repos/runsecure/hkdfguard-python/rules/branches/main` must list those rules.
+2. **Environment `pypi`** (Settings > Environments): deployment branches limited to `main` and no tags,
+   you as a required reviewer, and administrators not allowed to bypass.
+3. **Trusted publishers.** For each of the twenty-four projects (including `hkdfguard`), a
+   [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) (or a pending
+   publisher for a new project) with owner `runsecure`, repository `hkdfguard-python`, workflow
+   `release.yml` and environment `pypi`. 0.9.4 adds four projects that need a pending publisher before
+   its first release: `hkdfguard-native-interop`, `hkdfguard-native`, `hkdfguard-cryptoprovider-managed`
+   and `hkdfguard-cryptoprovider-pipelineagent`. The projects 0.9.4 removed (`hkdfguard-keywrapping-v1`,
+   the four `hkdfguard-keywrapping-*` KMS wrappers and `hkdfguard-cryptoprovider-aesgcm256`) stay at
+   0.9.2 and get no further releases.
+4. **Release app.** In the organization's settings (Developer settings > GitHub Apps), an app that can be
+   installed only on this account, with no webhook and one repository permission: Contents, read and
+   write. Install it on this repository. Under Credentials > Workload federation, add a policy for this
+   repository, workflow file `.github/workflows/release.yml`, branch `main`, event `workflow_dispatch`,
+   and the extra claim `environment` = `pypi`. Set the repository variable `RELEASE_APP_CLIENT_ID` to its
+   client ID. Don't create a private key: the workflow signs in without one.
+5. **Tag rulesets.** Two for `v*` tags: one that restricts creations, with the release app alone on its
+   bypass list, and one that restricts updates and deletions and blocks force pushes, with an empty
+   bypass list. A bypass covers a whole ruleset, so with only one the app could also move or delete a tag.
+6. **Release branch ruleset.** One for `release/**` branches that blocks force pushes and deletion, with
+   an empty bypass list.
+7. **To rehearse:** an environment `testpypi`, and on test.pypi.org the same publishers as in step 3, with
+   environment `testpypi`.
 
-PyPI uploads are not atomic: if publishing fails, the GitHub Release and some PyPI files may already
-exist. Inspect the PyPI projects and workflow logs before recovering; existing files cannot be
-overwritten, and rerunning the whole workflow may fail because the GitHub Release already exists.
+With a sole maintainer, leave the main ruleset's required approvals at 0 and **Prevent self-review** off:
+GitHub doesn't let you approve your own pull requests. That stops a mistake, a stray tag and a workflow
+that was never merged. It doesn't stop someone who takes over the maintainer's account.
 
 ## Pipeline agent tests
 
