@@ -242,7 +242,7 @@ def test_a_failed_release_is_logged_and_the_payload_still_zeroed() -> None:
 
     [entry] = records.records
     assert getattr(entry, HkdfGuardLog.EVENT_ID_KEY) == HkdfGuardEventId.OPERATION_FAILED
-    assert entry.exc_info is not None and type(entry.exc_info[1]) is CryptographicError
+    assert entry.exc_info and type(entry.exc_info[1]) is CryptographicError
     assert provider._payload_is_zeroed
 
 
@@ -259,7 +259,7 @@ def test_a_release_that_raises_is_logged_and_the_payload_still_zeroed() -> None:
     provider.close()
 
     [entry] = records.records
-    assert entry.exc_info is not None and type(entry.exc_info[1]) is NativeLibraryNotFoundError
+    assert entry.exc_info and type(entry.exc_info[1]) is NativeLibraryNotFoundError
     assert provider._payload_is_zeroed
 
 

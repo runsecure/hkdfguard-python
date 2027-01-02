@@ -674,7 +674,7 @@ def test_with_sensitive_logging_a_fetch_logs_the_name_only_and_a_failure_logs_an
     records = handler.records
     assert any(r.levelno == logging.DEBUG and getattr(r, HkdfGuardLog.EVENT_ID_KEY) == HkdfGuardEventId.SENSITIVE_OPERATION_LOGGED
                and "prod/Item" in r.getMessage() for r in records)
-    assert any(r.levelno == logging.ERROR and r.exc_info is not None and isinstance(r.exc_info[1], client.exceptions.InternalServiceError)
+    assert any(r.levelno == logging.ERROR and r.exc_info and isinstance(r.exc_info[1], client.exceptions.InternalServiceError)
                for r in records)
     assert not any("never-logged" in r.getMessage() for r in records)
 

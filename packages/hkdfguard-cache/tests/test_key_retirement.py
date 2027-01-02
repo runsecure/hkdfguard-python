@@ -301,7 +301,7 @@ def test_a_value_that_cannot_be_re_encrypted_is_logged_and_keeps_its_key(ring: D
     errors = [r for r in handler.records if r.levelno == logging.ERROR]
     assert len(errors) == 1
     assert getattr(errors[0], HkdfGuardLog.EVENT_ID_KEY) == HkdfGuardEventId.OPERATION_FAILED
-    assert errors[0].exc_info is not None and str(errors[0].exc_info[1]) == "boom"
+    assert errors[0].exc_info and str(errors[0].exc_info[1]) == "boom"
 
     retire(ring, 1)
     assert read(cache, "good") == "fine"

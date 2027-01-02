@@ -905,7 +905,7 @@ def test_rotate_closes_a_key_it_could_not_add_and_refuses_at_the_last_version() 
         assert not ring._rotate_ephemeral_key(lambda: created.append(1) or TrackingKey(), logger, never_stopping)  # type: ignore[func-returns-value]
         assert created == []
         (entry,) = handler.records
-        assert entry.exc_info is not None and "no higher version" in str(entry.exc_info[1])
+        assert entry.exc_info and "no higher version" in str(entry.exc_info[1])
 
 
 def test_rotate_during_shutdown_reraises_and_still_closes_its_key() -> None:
@@ -962,7 +962,7 @@ def test_rotation_thread_keeps_rotating_after_an_escaping_failure() -> None:
 
     assert not thread.is_alive()
     (failure, *_) = handler.with_event_id(HkdfGuardEventId.EPHEMERAL_KEY_ROTATION_FAILED)
-    assert failure.exc_info is not None and "tracer failed" in str(failure.exc_info[1])
+    assert failure.exc_info and "tracer failed" in str(failure.exc_info[1])
 
 
 def test_rotate_records_a_span_tagged_with_the_new_version_and_its_trigger(spans: InMemorySpanExporter) -> None:
